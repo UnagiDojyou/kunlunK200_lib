@@ -25,8 +25,9 @@ SwiGLU, common-Q4 activation quantization and SDNN Q6 can change numerical outpu
 Set W8 and V7 flags before uploading model weights. W8 stores an extra INT8
 representation for prompt processing and is also used by the Q6 output path.
 V7 changes the packed Q4 bytes used by single-row F32 decode for eligible
-shapes. Set `KUNLUN_V7_GEMV=0` before loading weights when using the legacy
-Q4 layout or standalone F16 activation. See the
+shapes. A fallback that needs the legacy Q4 layout reconstructs and caches
+it on first use. Set `KUNLUN_V7_GEMV=0` before loading weights to select the
+legacy layout at upload. See the
 [P100 integration review](docs/p100-integration-review.ja.md) for measured
 performance, memory requirements and API limitations.
 

@@ -472,7 +472,7 @@ bool swiglu(Kernel &kernel,int id,void *y,size_t y_bytes,const void *gate,size_t
         p.gate_stride >= p.width * 4 && p.output_stride == p.width * 4 &&
         (!std::getenv("KUNLUN_XDNN_SWIGLU") || std::strcmp(std::getenv("KUNLUN_XDNN_SWIGLU"), "0") != 0);
     if (xdnn_sg_ok) {
-        if (p.gate_stride == p.width * 4 && !ua && (yp >= uptr + us || uptr >= yp + ys)) {
+        if ((p.gate_stride == p.width * 4 || p.rows == 1) && !ua && (yp >= uptr + us || uptr >= yp + ys)) {
             select(id);
             if (!kernel.impl_->vendor) {
                 kernel.impl_->vendor = xdnn::create_context();
@@ -492,9 +492,13 @@ bool swiglu(Kernel &kernel,int id,void *y,size_t y_bytes,const void *gate,size_t
                 require(kernel.impl_->vendor);
                 kernel.impl_->vendor->set_ncluster(4);
             }
-            int stride_elems = p.gate_stride / 4;
-            int total = stride_elems * p.rows;
-            size_t need = aligned((size_t)total * 4);
+            const int stride_elems = p.gate_stride / 4;
+            // Use the full tile only when both inputs contain its padding.
+            // XDNN slice still needs a rectangular private scratch buffer.
+            const size_t rectangle = (size_t)p.rows * p.gate_stride;
+            const size_t input_span = gate_bytes >= rectangle && up_bytes >= rectangle ? rectangle : gs;
+            const int total = (int)(input_span / sizeof(float));
+            const size_t need = aligned(rectangle);
             if (kernel.impl_->scratch_size < need) {
                 release(id, kernel.impl_->scratch, kernel.impl_->scratch_size);
                 kernel.impl_->scratch = allocate(id, need);

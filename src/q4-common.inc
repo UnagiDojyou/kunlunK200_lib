@@ -27,6 +27,35 @@ static bool v7_gemv_enabled() {
 static bool v7_weight_eligible(int k, int n) {
     return v7_gemv_enabled() && n <= 16384 && n >= 64 && (n % 64) == 0 && k >= 32 && (k % 32) == 0;
 }
+template<typename Visit>
+static void visit_v7_chunks(int nt, int kb, bool super96, Visit visit) {
+    int t_arr[96], k_arr[96];
+    if (super96) {
+        for (int pair = 0; pair < nt / 2; ++pair) {
+            int tA = pair * 2, tB = tA + 1;
+            size_t base_blk = (size_t)tA * 128;
+            for (int b = 0; b < 96; ++b) { t_arr[b] = tA; k_arr[b] = b; }
+            for (int port = 0; port < 2; ++port) visit(port, base_blk + 0, 96, t_arr, k_arr);
+            for (int b = 0; b < 32; ++b) { t_arr[b] = tA; k_arr[b] = 96 + b; }
+            for (int b = 0; b < 64; ++b) { t_arr[32 + b] = tB; k_arr[32 + b] = b; }
+            for (int port = 0; port < 2; ++port) visit(port, base_blk + 96, 96, t_arr, k_arr);
+            for (int b = 0; b < 64; ++b) { t_arr[b] = tB; k_arr[b] = 64 + b; }
+            for (int port = 0; port < 2; ++port) visit(port, base_blk + 192, 64, t_arr, k_arr);
+        }
+    } else {
+        int cb = (kb <= 96) ? kb : ((kb + 1) / 2);
+        if (cb > 96) cb = 96;
+        for (int gtile = 0; gtile < nt; ++gtile) {
+            for (int kb0 = 0; kb0 < kb; kb0 += cb) {
+                int cnt = std::min(cb, kb - kb0);
+                for (int b = 0; b < cnt; ++b) { t_arr[b] = gtile; k_arr[b] = kb0 + b; }
+                size_t blk_off = (size_t)gtile * kb + kb0;
+                for (int port = 0; port < 2; ++port) visit(port, blk_off, cnt, t_arr, k_arr);
+            }
+        }
+    }
+}
+
 struct CommonQ4Weight::Impl {
     CommonQ4Info info;
     std::unique_ptr<Buffer> owned;
@@ -36,6 +65,7 @@ struct CommonQ4Weight::Impl {
     bool w8_ready = false;
     bool v7_ready = false;
     bool v7_super96 = false;
+    mutable std::unique_ptr<Buffer> legacy_layout;
     CommonQ4WeightStatistics stats{};
 };
 CommonQ4Weight::CommonQ4Weight(int id, int k, int n, void * storage, size_t bytes): impl_(new Impl{}) {
@@ -56,6 +86,53 @@ void * CommonQ4Weight::data() const { return impl_->storage; }
 CommonQ4WeightStatistics CommonQ4Weight::statistics() const { std::lock_guard<std::recursive_mutex> lock(mutex); return impl_->stats; }
 bool CommonQ4Weight::v7_ready() const { return impl_ && impl_->ready && impl_->v7_ready; }
 bool CommonQ4Weight::v7_super96() const { return impl_ && impl_->v7_super96; }
+// The fast path retains one W4 payload. Recover the original GGUF bytes
+// and cache the common layout only when an older kernel needs it.
+static const void * common_legacy_storage(const CommonQ4Weight::Impl & w) {
+    if (!w.v7_ready) return w.storage;
+    if (w.legacy_layout) return w.legacy_layout->data();
+
+    const CommonQ4Info & a = w.info;
+    const int nt = a.n / 64, kb = a.k / 32;
+    const size_t weight_half = (size_t)nt * kb * 512;
+    const size_t scale_half = (size_t)nt * kb * 64;
+    std::vector<unsigned char> v7(2 * (weight_half + scale_half));
+    select(a.device);
+    check(xpu_memcpy(v7.data(), w.storage, v7.size(), XPU_DEVICE_TO_HOST));
+    check(xpu_wait());
+
+    std::vector<unsigned char> raw((size_t)a.n * kb * 18);
+    visit_v7_chunks(nt, kb, w.v7_super96, [&](int port, size_t block, int count, const int * tiles, const int * k_blocks) {
+        const auto * base = v7.data() + port * (weight_half + scale_half);
+        const auto * values = base + block * 512;
+        const auto * scales = base + weight_half + block * 64;
+        for (int b = 0; b < count; ++b) {
+            for (int c = 0; c < 32; ++c) {
+                const int col = tiles[b] * 64 + port * 32 + c;
+                auto * gguf = raw.data() + ((size_t)col * kb + k_blocks[b]) * 18;
+                std::memcpy(gguf, scales + b * 64 + c * 2, 2);
+                const auto * packed = values + (c & 15) * count * 32 + b * 32 + (c >> 4) * 16;
+                // V7 uses adjacent signed nibbles. GGUF pairs K and K+16
+                // with a zero point of 8.
+                for (int j = 0; j < 16; ++j) {
+                    const int shift = (j & 1) * 4;
+                    const unsigned lo = ((packed[j / 2] >> shift) & 15) ^ 8;
+                    const unsigned hi = ((packed[8 + j / 2] >> shift) & 15) ^ 8;
+                    gguf[2 + j] = lo | (hi << 4);
+                }
+            }
+        }
+    });
+
+    common_q4::Pack packed(raw.data(), raw.size(), a.k, a.n,
+                          common_q4::Layout::Micro32Bank, common_q4::ScaleOrder::KMajor, false);
+    auto storage = std::make_unique<Buffer>(a.device, a.payload_bytes);
+    check(xpu_memcpy(storage->data(), packed.bytes.data(), a.payload_bytes, XPU_HOST_TO_DEVICE));
+    check(xpu_wait());
+    w.legacy_layout = std::move(storage);
+    return w.legacy_layout->data();
+}
+
 void CommonQ4Weight::upload(const void * raw, size_t bytes) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     auto & s=*impl_; auto a=s.info;
@@ -97,31 +174,7 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes) {
                 }
             }
         };
-        int t_arr[96], k_arr[96];
-        if (super96) {
-            for (int pair = 0; pair < nt / 2; ++pair) {
-                int tA = pair * 2, tB = tA + 1;
-                size_t base_blk = (size_t)tA * 128;
-                for (int b = 0; b < 96; ++b) { t_arr[b] = tA; k_arr[b] = b; }
-                for (int port = 0; port < 2; ++port) pack_chunk(port, base_blk + 0, 96, t_arr, k_arr);
-                for (int b = 0; b < 32; ++b) { t_arr[b] = tA; k_arr[b] = 96 + b; }
-                for (int b = 0; b < 64; ++b) { t_arr[32 + b] = tB; k_arr[32 + b] = b; }
-                for (int port = 0; port < 2; ++port) pack_chunk(port, base_blk + 96, 96, t_arr, k_arr);
-                for (int b = 0; b < 64; ++b) { t_arr[b] = tB; k_arr[b] = 64 + b; }
-                for (int port = 0; port < 2; ++port) pack_chunk(port, base_blk + 192, 64, t_arr, k_arr);
-            }
-        } else {
-            int cb = (kb <= 96) ? kb : ((kb + 1) / 2);
-            if (cb > 96) cb = 96;
-            for (int gtile = 0; gtile < nt; ++gtile) {
-                for (int kb0 = 0; kb0 < kb; kb0 += cb) {
-                    int cnt = std::min(cb, kb - kb0);
-                    for (int b = 0; b < cnt; ++b) { t_arr[b] = gtile; k_arr[b] = kb0 + b; }
-                    size_t blk_off = (size_t)gtile * kb + kb0;
-                    for (int port = 0; port < 2; ++port) pack_chunk(port, blk_off, cnt, t_arr, k_arr);
-                }
-            }
-        }
+        visit_v7_chunks(nt, kb, super96, pack_chunk);
         s.stats.pack_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
         select(a.device); check(xpu_wait()); begin=std::chrono::steady_clock::now();
         check(xpu_memcpy(s.storage,v7buf.data(),total_v7,XPU_HOST_TO_DEVICE)); check(xpu_wait());
@@ -136,6 +189,7 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes) {
         s.stats.upload_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
         ++s.stats.uploads; s.stats.upload_bytes+=a.payload_bytes; s.ready=true;
     }
+    s.legacy_layout.reset();
     s.w8_ready = false;
     if (w8_pp_enabled() && a.k % 32 == 0) {
         const int blocks = a.k / 32;
@@ -639,6 +693,8 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
         ++s.stats.calls; ++matmuls[id];
         return true;
     }
+    if (prepared && (prepared->storage->v7_m1 || prepared->storage->w8_pp)) return false;
+    const void * legacy_weights = common_legacy_storage(w);
     int bytes=type==InputType::f16?2:4,dtype=bytes==2;
     size_t chunk_index=0;
     for (int first=0;first<m;) {
@@ -652,8 +708,8 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
         bool crop=!s.tp_padded_output && (a.n!=a.np || rows!=padded || (uintptr_t)out%64);
         if (crop) { native_reserve(s.output,id,(size_t)padded*a.np*4); out=s.output->data(); }
         const auto * chunk=prepared ? &prepared->chunks[chunk_index++] : nullptr;
-        if (m == 1) { if (!common_gemv(s,out,a,w.storage,x,dtype,chunk)) return false; }
-        else common_gemm(s,out,a,w.storage,x,padded,dtype,chunk,m==128 && rows==128 && a.k==a.kp && a.n==a.np);
+        if (m == 1) { if (!common_gemv(s,out,a,legacy_weights,x,dtype,chunk)) return false; }
+        else common_gemm(s,out,a,legacy_weights,x,padded,dtype,chunk,m==128 && rows==128 && a.k==a.kp && a.n==a.np);
         if(crop && s.submit_only) {
             auto finish=s.pending;
             s.pending=[&,finish,y,first,a,out,rows]() {

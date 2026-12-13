@@ -82,6 +82,15 @@ void kv_max_mark_rows(int id,void *data,const int64_t *rows,size_t count){
  std::lock_guard<std::recursive_mutex>lock(mutex);auto *r=kv_find(id,data,0);if(!r||r->data!=data)return;
  for(size_t j=0;j<count;++j){require(rows[j]>=0&&rows[j]<r->rows);if(r->pending==rows[j])r->pending=-1;r->add_dirty(rows[j],rows[j]+1);r->event("row-write",rows[j],rows[j]+1);}++kv_stats[id].invalidations;
 }
+// Tracked writes update one matrix. Validate the last addressed source
+// value and index before either the cast or the ordinary rows kernel.
+static bool kv_row_inputs_fit(const SetRowsLayout & p, size_t source_bytes, size_t index_bytes) {
+ return p.rows>0 && p.width>0 && p.source_stride[0]>0 && p.source_stride[1]>0 && p.index_stride[0]>0 &&
+        (p.source_bytes==2 || p.source_bytes==4) && (p.index_bytes==4 || p.index_bytes==8) &&
+        (size_t)(p.rows-1)*p.source_stride[1]+(size_t)(p.width-1)*p.source_stride[0]+p.source_bytes<=source_bytes &&
+        (size_t)(p.rows-1)*p.index_stride[0]+p.index_bytes<=index_bytes;
+}
+
 static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const void *src,size_t sb,const void *indices,size_t ib,
                                  const SetRowsLayout &p,const int64_t *targets,size_t count,KVRowsPending *pending){
  std::lock_guard<std::recursive_mutex>lock(mutex);auto *r=kv_find(id,dst,db);
@@ -102,12 +111,14 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
   bool contig=true;
   for(size_t i=0;i<count;++i)if(targets[i]!=targets[0]+(int64_t)i){contig=false;break;}
   if(contig){
+   const size_t elements = (size_t)p.rows * p.width;
+   if(elements > INT_MAX / sizeof(float))return false;
    select(id);
    r->ensure_engine();
    auto &e=*r->engine;
    if(!e.vendor){e.vendor=xdnn::create_context();require(e.vendor);e.vendor->set_ncluster(4);}
    void *dst_ptr=(char*)dst+(size_t)targets[0]*(size_t)p.destination_stride[0];
-   int rc=xdnn::cast<float,float16>(e.vendor,(const float*)src,(float16*)dst_ptr,p.rows*p.width);
+   int rc=xdnn::cast<float,float16>(e.vendor,(const float*)src,(float16*)dst_ptr,(int)elements);
    for(size_t i=0;i<count;++i)r->zero[targets[i]]=0;
    int lo=(int)targets[0], hi=(int)(targets[0]+count);
    auto commit=[r,lo,hi](bool){
@@ -205,6 +216,7 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
 
 bool kv_max_set_rows(Kernel &kernel,int id,void *dst,size_t db,const void *src,size_t sb,const void *indices,size_t ib,
                      const SetRowsLayout &p,const int64_t *targets,size_t count){
+ if(!kv_row_inputs_fit(p,sb,ib))return false;
  return kv_max_set_rows_impl(kernel,id,dst,db,src,sb,indices,ib,p,targets,count,nullptr);
 }
 
@@ -216,7 +228,8 @@ bool kv_set_rows_pair(const KVRowUpdate (&jobs)[2],const int64_t *targets,size_t
     targets[0]<0 || targets[count-1]>=jobs[0].layout.destination_rows)return false;
  for(const auto & j:jobs)if(!j.kernel || !j.dst || !j.src || !j.indices ||
      j.layout.rows!=(int)count || j.layout.dim2!=1 || j.layout.dim3!=1 || j.layout.cache_features ||
-     j.layout.index_extent[0]!=1 || j.layout.index_extent[1]!=1)return false;
+     j.layout.index_extent[0]!=1 || j.layout.index_extent[1]!=1 ||
+     !kv_row_inputs_fit(j.layout,j.src_bytes,j.index_bytes))return false;
  KVRowsPending pending[2];
  bool ok=true;
  for(int d=0;d<2;++d){
