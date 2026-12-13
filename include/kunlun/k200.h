@@ -40,7 +40,7 @@ private:
 
 // q6_k requires Q6KWeight + q6_k_matmul; legacy raw matmul does not accept it.
 enum class WeightType { f32 = 0, f16 = 1, q4_0 = 2, rowwise_i8 = 3, q6_k = 4 };
-enum class ElementwiseOp { add = 0, multiply = 1, silu = 2, rms_norm = 3, scale = 4 };
+enum class ElementwiseOp { add = 0, multiply = 1, silu = 2, rms_norm = 3, scale = 4 , rms_norm_mul = 5 };
 
 struct ElementwiseSubmitOptions {
     bool exact_alias = false;
@@ -312,6 +312,8 @@ public:
     CommonQ4Weight & operator=(const CommonQ4Weight &) = delete;
     CommonQ4Info info() const;
     CommonQ4WeightStatistics statistics() const;
+    bool v7_ready() const;
+    bool v7_super96() const;
     void * data() const;
     void upload(const void * q4, size_t bytes);
     struct Impl;
@@ -556,4 +558,48 @@ bool flash_attention_prepare(Kernel &,int,void *,size_t,const void *,size_t,cons
 bool flash_attention_resume(Kernel &,int);
 // components: 3=K+V, 1/2 are diagnostic ablations. No tensor payload is gathered.
 bool flash_attention_share_maxima(Kernel &,Kernel &,int components=3);
+}
+
+namespace kunlun {
+class M1DecodeWorkspace {
+public:
+    M1DecodeWorkspace();
+    ~M1DecodeWorkspace();
+    M1DecodeWorkspace(const M1DecodeWorkspace &) = delete;
+    M1DecodeWorkspace & operator=(const M1DecodeWorkspace &) = delete;
+    struct Impl;
+    Impl * impl_;
+};
+bool m1_v7_weight_ready(const CommonQ4Weight & w, bool * super96 = nullptr);
+void * m1_peer_recv_buffer(M1DecodeWorkspace & ws, int id);
+void * m1_gate_buf(M1DecodeWorkspace & ws, int id, int which);
+void * m1_partial_buf(M1DecodeWorkspace & ws, int id);
+void m1_peer_copy_direct(int dst, void * dp, int src, const void * sp, size_t bytes);
+void m1_wait_device(int id);
+void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
+                          void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
+                          const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv,
+                          void * k_cache, void * v_cache, const void * pos_ptr, int pos_host, int kv_stride_elems,
+                          float scale, float freq_base, float freq_scale,
+                          void * wo_out, const CommonQ4Weight * wwo);
+void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
+                         void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
+                         const CommonQ4Weight * wg, const CommonQ4Weight * wu, bool swap_glu,
+                         void * down_out, const CommonQ4Weight * wd);
+void m1_quant_q8_submit(M1DecodeWorkspace & ws, int id, const void * x, int n, int slot = 0);
+void m1_gemv_submit(M1DecodeWorkspace & ws, int id, void * y0, void * y1, void * y2,
+                    const CommonQ4Weight * w0, const CommonQ4Weight * w1, const CommonQ4Weight * w2,
+                    int n_mats, int act_slot = 0);
+void m1_sum_res_rms_mul_q8_submit(M1DecodeWorkspace & ws, int id,
+                                  void * res_out, void * norm_out,
+                                  const void * partial, const void * peer,
+                                  const void * residual, const void * norm_w,
+                                  float eps, bool write_q8 = true, int act_slot = 0);
+void m1_swiglu_q8_submit(M1DecodeWorkspace & ws, int id, const void * gate, const void * up, int n, int act_slot = 0);
+void m1_attn_submit(M1DecodeWorkspace & ws, int id, int layer_idx,
+                    void * attn_out, void * k_cache, void * v_cache,
+                    const void * q_in, const void * k_in, const void * v_in,
+                    const void * pos_ptr, int pos_host, int kv_stride_elems,
+                    float scale, float freq_base, float freq_scale,
+                    bool write_wo_q8 = true, int wo_slot = 0);
 }

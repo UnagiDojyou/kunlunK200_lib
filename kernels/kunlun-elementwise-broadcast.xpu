@@ -1,3 +1,162 @@
+#include "xpu/kernel/cluster_header.h"
+#include "xpu/kernel/simd.h"
+#include "xpu/kernel/math.h"
+
+#ifndef KUNLUN_VECTOR_BROADCAST
 #define KUNLUN_VECTOR_BROADCAST 1
-#define kunlun_elementwise kunlun_elementwise_broadcast
-#include "kunlun-elementwise.xpu"
+#endif
+
+__global__ void kunlun_elementwise_broadcast(float * y, const float * a, const float * b,
+                                  int n, int width, int bn, int op, float eps) {
+    __local__ __attribute__((aligned(64))) float av[512];
+    __local__ __attribute__((aligned(64))) float bv[512];
+    __local__ __attribute__((aligned(64))) float ov[512];
+    __local__ __attribute__((aligned(64))) float acc[8];
+    __local__ __attribute__((aligned(64))) float prod[8];
+    __local__ __attribute__((aligned(64))) float scalar[16];
+    int tid = cluster_id() * core_num() + core_id();
+    int threads = cluster_num() * core_num();
+    if (op == 5) {
+        for (int row = tid; row * width < n; row += threads) {
+            for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
+            for (int base = 0; base < width; base += 512) {
+                int len = width - base; if (len > 512) len = 512;
+                GM2LM(a + (long long)row * width + base, av, len * 4);
+                int j = 0;
+                for (; j + 8 <= len; j += 8) {
+                    _x256_vvmul_ls(av + j, av + j, prod);
+                    _x256_vvadd_ls(acc, prod, acc);
+                }
+                for (; j < len; ++j) acc[0] += av[j] * av[j];
+            }
+            float sum = acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
+            float scale = 1.0f / sqrt(sum / width + eps);
+            for (int base = 0; base < width; base += 512) {
+                int len = width - base; if (len > 512) len = 512;
+                GM2LM(a + (long long)row * width + base, av, len * 4);
+                GM2LM(b + base, bv, len * 4);
+                int j = 0;
+                for (; j + 8 <= len; j += 8) {
+                    _x256_svmul_ls(scale, av + j, ov + j);
+                    _x256_vvmul_ls(ov + j, bv + j, ov + j);
+                }
+                for (; j < len; ++j) ov[j] = av[j] * scale * bv[j];
+                LM2GM(ov, y + (long long)row * width + base, len * 4);
+            }
+        }
+        return;
+    }
+    if (op == 3) {
+        for (int row = tid; row * width < n; row += threads) {
+            for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+            float tail = 0.0f;
+            for (int base = 0; base < width; base += 512) {
+                int len = width - base; if (len > 512) len = 512;
+                GM2LM(a + (long long)row * width + base, av, len * 4);
+                int j = 0;
+                for (; j + 8 <= len; j += 8) {
+                    _x256_vvmul_ls(av + j, av + j, prod);
+                    _x256_vvadd_ls(acc, prod, acc);
+                }
+                for (; j < len; ++j) tail += av[j] * av[j];
+            }
+            float sum = tail + acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
+            float scale = 1.0f / sqrt(sum / width + eps);
+            for (int base = 0; base < width; base += 512) {
+                int len = width - base; if (len > 512) len = 512;
+                GM2LM(a + (long long)row * width + base, av, len * 4);
+                int j = 0;
+                for (; j + 8 <= len; j += 8) {
+                    _x256_svmul_ls(scale, av + j, ov + j);
+                }
+                for (; j < len; ++j) ov[j] = av[j] * scale;
+                LM2GM(ov, y + (long long)row * width + base, len * 4);
+            }
+        }
+        return;
+    }
+    if (op == 0) {
+        for (int base = tid * 512; base < n; base += threads * 512) {
+            int len = n - base; if (len > 512) len = 512;
+            GM2LM(a + base, av, len * 4);
+            if (bn == n) {
+                GM2LM(b + base, bv, len * 4);
+            } else {
+#if KUNLUN_VECTOR_BROADCAST
+                if (bn % 512 == 0) {
+                    GM2LM(b + (base % bn), bv, len * 4);
+                } else if (bn % 256 == 0) {
+                    int off0 = base % bn;
+                    int l0 = len > 256 ? 256 : len;
+                    GM2LM(b + off0, bv, l0 * 4);
+                    if (len > 256) GM2LM(b + ((base + 256) % bn), bv + 256, (len - 256) * 4);
+                } else
+#endif
+                {
+                    int offset = base % bn;
+                    for (int j = 0; j < len; ++j) {
+                        GM2LM(b + offset, scalar, 4);
+                        bv[j] = scalar[0];
+                        if (++offset == bn) offset = 0;
+                    }
+                }
+            }
+            int j = 0;
+            for (; j + 8 <= len; j += 8) _x256_vvadd_ls(av + j, bv + j, ov + j);
+            for (; j < len; ++j) ov[j] = av[j] + bv[j];
+            LM2GM(ov, y + base, len * 4);
+        }
+        return;
+    }
+    if (op == 1) {
+        for (int base = tid * 512; base < n; base += threads * 512) {
+            int len = n - base; if (len > 512) len = 512;
+            GM2LM(a + base, av, len * 4);
+            if (bn == n) {
+                GM2LM(b + base, bv, len * 4);
+            } else {
+#if KUNLUN_VECTOR_BROADCAST
+                if (bn % 512 == 0) {
+                    GM2LM(b + (base % bn), bv, len * 4);
+                } else if (bn % 256 == 0) {
+                    int off0 = base % bn;
+                    int l0 = len > 256 ? 256 : len;
+                    GM2LM(b + off0, bv, l0 * 4);
+                    if (len > 256) GM2LM(b + ((base + 256) % bn), bv + 256, (len - 256) * 4);
+                } else
+#endif
+                {
+                    int offset = base % bn;
+                    for (int j = 0; j < len; ++j) {
+                        GM2LM(b + offset, scalar, 4);
+                        bv[j] = scalar[0];
+                        if (++offset == bn) offset = 0;
+                    }
+                }
+            }
+            int j = 0;
+            for (; j + 8 <= len; j += 8) _x256_vvmul_ls(av + j, bv + j, ov + j);
+            for (; j < len; ++j) ov[j] = av[j] * bv[j];
+            LM2GM(ov, y + base, len * 4);
+        }
+        return;
+    }
+    if (op == 4) {
+        for (int base = tid * 512; base < n; base += threads * 512) {
+            int len = n - base; if (len > 512) len = 512;
+            GM2LM(a + base, av, len * 4);
+            int j = 0;
+            for (; j + 8 <= len; j += 8) _x256_svmul_ls(eps, av + j, ov + j);
+            for (; j < len; ++j) ov[j] = av[j] * eps;
+            LM2GM(ov, y + base, len * 4);
+        }
+        return;
+    }
+    // op == 2 (silu)
+    for (int base = tid * 512; base < n; base += threads * 512) {
+        int len = n - base; if (len > 512) len = 512;
+        GM2LM(a + base, av, len * 4);
+        for (int j = 0; j < len; ++j) ov[j] = av[j] / (1.0f + expf(-av[j]));
+        LM2GM(ov, y + base, len * 4);
+    }
+}

@@ -1,0 +1,187 @@
+#include "q4-q8-common.h"
+
+template<int cid>
+static __device__ __attribute__((noinline)) void run_generic(
+    const MatDesc *mats, int n_mats, int nt_per_mat, int k_blocks, int chunk_b,
+    const float *lm_act_s, int cl, int nc)
+{
+    const int total_tiles = n_mats * nt_per_mat;
+    const int k_chunks = (k_blocks + chunk_b - 1) / chunk_b;
+    const int my_tiles = (total_tiles + nc - 1 - cl) / nc;
+    const int total_steps = my_tiles * k_chunks;
+    const int engine = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==2)?MAC :
+                       (cid==3)?DS_0    : (cid==4)?DS_1    : (cid==5)?EW  :
+                       (cid==6)?RS      : DMAOUT;
+    const int delay = (cid==3||cid==4)?1 : (cid==2)?2 : (cid==5)?3 : (cid==6)?4 : (cid==7)?5 : 0;
+
+    const long long tile_w_bytes = (long long)k_blocks * 512LL;
+    const long long tile_s_bytes = (long long)k_blocks * 64LL;
+
+    int held = 0, tile_idx = 0, c_idx = 0, sslot = 0;
+    for (int step = 0; step < total_steps + 5; ++step) {
+        if (held) { xfence_unlock(engine); held = 0; }
+        sync();
+        int t = step - delay;
+        if (t < 0 || t >= total_steps) continue;
+
+        int gtile_all = cl + tile_idx * nc;
+        int m_idx = 0, gtile = gtile_all;
+        if (n_mats > 1) {
+            while (gtile >= nt_per_mat) { gtile -= nt_per_mat; ++m_idx; }
+        }
+        int kb0 = c_idx * chunk_b;
+        int cnt = k_blocks - kb0; if (cnt > chunk_b) cnt = chunk_b;
+        int buf = t & 1;
+        int is_first = (c_idx == 0);
+        int is_last  = (c_idx == k_chunks - 1);
+        int out_slot = tile_idx & 3;
+        int c2 = cnt * 2;
+
+        if (cid == 0) {
+            xfence_lock(DMAIN_0);
+            auto p = gptr_i8(mats[m_idx].w0, (long long)gtile * tile_w_bytes + (long long)kb0 * 512LL);
+            dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(p), 0.f);
+            dma_i((int8_t *)(buf * 49152), lowptr(p), cnt * 512);
+            auto sp = gptr_u16(mats[m_idx].s0, (long long)gtile * tile_s_bytes + (long long)kb0 * 64LL);
+            dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(sp), 0.f);
+            dma_i((float *)(98304 + buf * 12288), lowptr(sp), cnt * 64);
+            held = 1;
+        } else if (cid == 1) {
+            xfence_lock(DMAIN_1);
+            auto p = gptr_i8(mats[m_idx].w1, (long long)gtile * tile_w_bytes + (long long)kb0 * 512LL);
+            dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(p), 0.f);
+            dma_i((int8_t *)(buf * 49152), lowptr(p), cnt * 512);
+            auto sp = gptr_u16(mats[m_idx].s1, (long long)gtile * tile_s_bytes + (long long)kb0 * 64LL);
+            dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(sp), 0.f);
+            dma_i((float *)(98304 + buf * 12288), lowptr(sp), cnt * 64);
+            held = 1;
+        } else if (cid == 3) {
+            xfence_lock(DS_0);
+            ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_cfg_blkx(cnt * 16);
+            ds_shuffle_batch(&((v32i8 *)0)[buf * 3072][0], (int8_t *)(buf * 49152), cnt * 16, DS_L1W);
+            ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16);
+            ds_shuffle_coa(c2, &((v16f32 *)0)[768 + sslot * 384][0], (float *)(98304 + buf * 12288), DS_L1E);
+            held = 1;
+        } else if (cid == 4) {
+            xfence_lock(DS_1);
+            ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_cfg_blkx(cnt * 16);
+            ds_shuffle_batch(&((v32i8 *)0)[buf * 3072 + 1536][0], (int8_t *)(buf * 49152), cnt * 16, DS_L1W);
+            ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16);
+            ds_shuffle_coa(c2, &((v16f32 *)0)[768 + sslot * 384 + c2][0], (float *)(98304 + buf * 12288), DS_L1E);
+            held = 1;
+        } else if (cid == 2) {
+            xfence_lock(MAC);
+            v16f32 *e0 = &((v16f32 *)0)[buf * 384];
+            v16f32 *e1 = &((v16f32 *)0)[buf * 384 + c2];
+            v32i8 *w0 = &((v32i8 *)0)[buf * 3072];
+            v32i8 *w1 = &((v32i8 *)0)[buf * 3072 + 1536];
+            v32i8 *a  = &((v32i8 *)0)[kb0 * 32];
+            mm_cfg_stride(1); mm_cfg_basic_int8(32, 1, 1);
+            int b = 0;
+            for (; b + 8 <= cnt; b += 8) {
+                mm_cfg_dequant_scale(lm_act_s[kb0 + b + 0]); mm_int4(&e0[(b+0)*2], &a[(b+0)*32], &w0[(b+0)*16], MAC_INT8_D8W4); mm_int4(&e1[(b+0)*2], &a[(b+0)*32], &w1[(b+0)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[kb0 + b + 1]); mm_int4(&e0[(b+1)*2], &a[(b+1)*32], &w0[(b+1)*16], MAC_INT8_D8W4); mm_int4(&e1[(b+1)*2], &a[(b+1)*32], &w1[(b+1)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[kb0 + b + 2]); mm_int4(&e0[(b+2)*2], &a[(b+2)*32], &w0[(b+2)*16], MAC_INT8_D8W4); mm_int4(&e1[(b+2)*2], &a[(b+2)*32], &w1[(b+2)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[kb0 + b + 3]); mm_int4(&e0[(b+3)*2], &a[(b+3)*32], &w0[(b+3)*16], MAC_INT8_D8W4); mm_int4(&e1[(b+3)*2], &a[(b+3)*32], &w1[(b+3)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[kb0 + b + 4]); mm_int4(&e0[(b+4)*2], &a[(b+4)*32], &w0[(b+4)*16], MAC_INT8_D8W4); mm_int4(&e1[(b+4)*2], &a[(b+4)*32], &w1[(b+4)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[kb0 + b + 5]); mm_int4(&e0[(b+5)*2], &a[(b+5)*32], &w0[(b+5)*16], MAC_INT8_D8W4); mm_int4(&e1[(b+5)*2], &a[(b+5)*32], &w1[(b+5)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[kb0 + b + 6]); mm_int4(&e0[(b+6)*2], &a[(b+6)*32], &w0[(b+6)*16], MAC_INT8_D8W4); mm_int4(&e1[(b+6)*2], &a[(b+6)*32], &w1[(b+6)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[kb0 + b + 7]); mm_int4(&e0[(b+7)*2], &a[(b+7)*32], &w0[(b+7)*16], MAC_INT8_D8W4); mm_int4(&e1[(b+7)*2], &a[(b+7)*32], &w1[(b+7)*16], MAC_INT8_D8W4);
+            }
+            for (; b < cnt; ++b) {
+                mm_cfg_dequant_scale(lm_act_s[kb0 + b]);
+                mm_int4(&e0[b*2], &a[b*32], &w0[b*16], MAC_INT8_D8W4);
+                mm_int4(&e1[b*2], &a[b*32], &w1[b*16], MAC_INT8_D8W4);
+            }
+            held = 1;
+        } else if (cid == 5) {
+            xfence_lock(EW);
+            v16f32 *e    = &((v16f32 *)0)[buf * 384];
+            v16f32 *s    = &((v16f32 *)0)[768 + sslot * 384];
+            v16f32 *t0   = &((v16f32 *)0)[1920];
+            v16f32 *t1   = &((v16f32 *)0)[1920 + c2];
+            v16f32 *acc0 = &((v16f32 *)0)[2304];
+            v16f32 *acc1 = &((v16f32 *)0)[2304 + chunk_b * 2];
+            ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+            ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+            ew_cfg_stream_size(cnt * 4);
+            if (is_first && !is_last) {
+                ew_dsmul(acc0, e, s, EW_L1E);
+            } else {
+                ew_dsmul(t0, e, s, EW_L1E);
+                xfence();
+                ew_cfg_coeff_scalar(1.f, 1.f, 0.f);
+                if (!is_first) {
+                    if (cnt == chunk_b) {
+                        ew_cfg_stream_size(chunk_b * 4);
+                        ew_dsmadd(acc0, acc0, t0, EW_L1E);
+                    } else {
+                        ew_cfg_stream_size(c2);
+                        ew_dsmadd(acc0, acc0, t0, EW_L1E);
+                        ew_dsmadd(acc1, acc1, t1, EW_L1E);
+                    }
+                    if (!is_last) { held = 1; goto ew_done_g; }
+                    xfence();
+                    ew_reduce_pair(&((v16f32 *)0)[out_slot * 4 + 0], &((v16f32 *)0)[out_slot * 4 + 2], acc0, acc1, chunk_b);
+                } else {
+                    ew_reduce_pair(&((v16f32 *)0)[out_slot * 4 + 0], &((v16f32 *)0)[out_slot * 4 + 2], t0, t1, cnt);
+                }
+            }
+            held = 1;
+        ew_done_g: ;
+        } else if (cid == 6) {
+            if (is_last) {
+                xfence_lock(RS);
+                rs_row_cfg_stride(1, 1); rs_row_cfg_loop(4);
+                rs_row_batch(&((v16f32 *)0)[out_slot * 4][0], &((v16f32 *)0)[out_slot * 4][0], NBANKS);
+                held = 1;
+            }
+        } else if (cid == 7) {
+            if (is_last) {
+                xfence_lock(DMAOUT);
+                auto yp = gptr_f32(mats[m_idx].y, (long long)gtile * 64LL);
+                dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
+                dma_o(lowptr(yp), (v16f32 *)(out_slot * 256), 256);
+                held = 1;
+            }
+        }
+        if (++sslot == 3) sslot = 0;
+        if (++c_idx == k_chunks) { c_idx = 0; ++tile_idx; }
+    }
+    if (held) { xfence_unlock(engine); }
+}
+
+__global__ void q4_q8_gemv_gen(
+    float *y0, float *y1, float *y2,
+    const int8_t *W0, const int8_t *W1, const int8_t *W2,
+    const int8_t *act_q, const float *act_s,
+    int n_mats, int n_per_mat, int k)
+{
+    int cid = core_id(), cl = cluster_id(), nc = cluster_num();
+    const int k_blocks = k / 32;
+    const int nt_per_mat = n_per_mat / 64;
+    long long w_half = (long long)nt_per_mat * k_blocks * 512LL;
+    long long s_half = (long long)nt_per_mat * k_blocks * 64LL;
+
+    __local__ __attribute__((aligned(64))) MatDesc mats[3];
+    mats[0] = {y0, W0, gptr_i8(W0, w_half + s_half), gptr_i8(W0, w_half), gptr_i8(W0, 2 * w_half + s_half)};
+    if (n_mats >= 2) mats[1] = {y1, W1, gptr_i8(W1, w_half + s_half), gptr_i8(W1, w_half), gptr_i8(W1, 2 * w_half + s_half)};
+    if (n_mats >= 3) mats[2] = {y2, W2, gptr_i8(W2, w_half + s_half), gptr_i8(W2, w_half), gptr_i8(W2, 2 * w_half + s_half)};
+
+    __local__ __attribute__((aligned(64))) float lm_act_s[512];
+    load_act_to_l1d(cid, act_q, act_s, lm_act_s, k_blocks);
+
+    int chunk_b = (k_blocks <= 96) ? k_blocks : ((k_blocks + 1) / 2);
+    if (chunk_b > 96) chunk_b = 96;
+    if      (cid == 0) run_generic<0>(mats, n_mats, nt_per_mat, k_blocks, chunk_b, lm_act_s, cl, nc);
+    else if (cid == 1) run_generic<1>(mats, n_mats, nt_per_mat, k_blocks, chunk_b, lm_act_s, cl, nc);
+    else if (cid == 2) run_generic<2>(mats, n_mats, nt_per_mat, k_blocks, chunk_b, lm_act_s, cl, nc);
+    else if (cid == 3) run_generic<3>(mats, n_mats, nt_per_mat, k_blocks, chunk_b, lm_act_s, cl, nc);
+    else if (cid == 4) run_generic<4>(mats, n_mats, nt_per_mat, k_blocks, chunk_b, lm_act_s, cl, nc);
+    else if (cid == 5) run_generic<5>(mats, n_mats, nt_per_mat, k_blocks, chunk_b, lm_act_s, cl, nc);
+    else if (cid == 6) run_generic<6>(mats, n_mats, nt_per_mat, k_blocks, chunk_b, lm_act_s, cl, nc);
+    else if (cid == 7) run_generic<7>(mats, n_mats, nt_per_mat, k_blocks, chunk_b, lm_act_s, cl, nc);
+    sync();
+}

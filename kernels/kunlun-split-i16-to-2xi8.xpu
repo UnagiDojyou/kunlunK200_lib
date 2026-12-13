@@ -1,0 +1,45 @@
+#include "xpu/kernel/cluster_header.h"
+
+__global__ void kunlun_split_i16_to_2xi8(int8_t *q_hi, int8_t *q_lo, float *scales,
+                                         const short *q16, const float *dmax, int n) {
+    __local__ __attribute__((aligned(64))) unsigned int in32[512];
+    __local__ __attribute__((aligned(64))) unsigned int out_hi[256];
+    __local__ __attribute__((aligned(64))) unsigned int out_lo[256];
+
+    const int tid = cluster_id() * core_num() + core_id();
+    const int threads = cluster_num() * core_num();
+    (void)scales;
+    (void)dmax;
+
+    for (int base = tid * 1024; base < n; base += threads * 1024) {
+        int len = n - base; if (len > 1024) len = 1024;
+        GM2LM(q16 + base, in32, len * 2);
+        int words = len >> 2;
+        for (int w = 0; w < words; ++w) {
+            unsigned int p0 = in32[w * 2 + 0];
+            unsigned int p1 = in32[w * 2 + 1];
+            int s0 = ((int)(p0 << 16)) >> 16;
+            int s1 = ((int)p0) >> 16;
+            int s2 = ((int)(p1 << 16)) >> 16;
+            int s3 = ((int)p1) >> 16;
+            int v0 = (s0 + ((s0 >> 31) & 1)) >> 1;
+            int v1 = (s1 + ((s1 >> 31) & 1)) >> 1;
+            int v2 = (s2 + ((s2 >> 31) & 1)) >> 1;
+            int v3 = (s3 + ((s3 >> 31) & 1)) >> 1;
+            int h0 = v0 >> 7; int l0 = v0 & 127;
+            int h1 = v1 >> 7; int l1 = v1 & 127;
+            int h2 = v2 >> 7; int l2 = v2 & 127;
+            int h3 = v3 >> 7; int l3 = v3 & 127;
+            out_hi[w] = ((unsigned int)(h0 & 255)) |
+                        (((unsigned int)(h1 & 255)) << 8) |
+                        (((unsigned int)(h2 & 255)) << 16) |
+                        (((unsigned int)(h3 & 255)) << 24);
+            out_lo[w] = ((unsigned int)l0) |
+                        (((unsigned int)l1) << 8) |
+                        (((unsigned int)l2) << 16) |
+                        (((unsigned int)l3) << 24);
+        }
+        LM2GM(out_hi, q_hi + base, len);
+        LM2GM(out_lo, q_lo + base, len);
+    }
+}

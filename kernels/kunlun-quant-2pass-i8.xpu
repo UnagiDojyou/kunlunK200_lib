@@ -1,0 +1,101 @@
+#include "xpu/kernel/cluster_header.h"
+#include "xpu/kernel/simd.h"
+
+static inline __device__ int clamp_i8(float v) {
+    int q = (int)(v + (v >= 0.0f ? 0.5f : -0.5f));
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    return q;
+}
+
+__global__ void kunlun_quant_2pass_i8(int8_t *q, float *scales, const float *x, int m, int k) {
+    __local__ __attribute__((aligned(64))) float xv[256];
+    __local__ __attribute__((aligned(64))) float qf[256];
+    __local__ __attribute__((aligned(64))) float rv[256];
+    __local__ __attribute__((aligned(64))) unsigned int pack[64];
+    __local__ __attribute__((aligned(64))) float sc_out[8];
+
+    int tid = cluster_id() * core_num() + core_id();
+    int threads = cluster_num() * core_num();
+
+    for (int row = tid; row < m; row += threads) {
+        _global_ptr_ const float *xr = x + (long long)row * k;
+        _global_ptr_ int8_t *q0 = q + (long long)row * k;
+        _global_ptr_ int8_t *q1 = q + (long long)(m + row) * k;
+
+        // Pass 1: find absmax0
+        float max0 = 0.0f;
+        for (int base = 0; base < k; base += 256) {
+            int len = k - base; if (len > 256) len = 256;
+            GM2LM(xr + base, xv, len * 4);
+            for (int j = 0; j < len; ++j) {
+                float a = xv[j]; if (a < 0.0f) a = -a;
+                if (a > max0) max0 = a;
+            }
+        }
+        float s0 = max0 > 0.0f ? (max0 * (1.0f / 127.0f)) : 0.0f;
+        float inv0 = max0 > 0.0f ? (127.0f / max0) : 0.0f;
+
+        // Pass 2: quantize q0, write q0, and compute absmax1 of residual (x - q0 * s0)
+        float max1 = 0.0f;
+        for (int base = 0; base < k; base += 256) {
+            int len = k - base; if (len > 256) len = 256;
+            GM2LM(xr + base, xv, len * 4);
+            int words = len >> 2;
+            for (int w = 0; w < words; ++w) {
+                int i = w << 2;
+                int v0 = clamp_i8(xv[i + 0] * inv0);
+                int v1 = clamp_i8(xv[i + 1] * inv0);
+                int v2 = clamp_i8(xv[i + 2] * inv0);
+                int v3 = clamp_i8(xv[i + 3] * inv0);
+                qf[i + 0] = (float)v0; qf[i + 1] = (float)v1;
+                qf[i + 2] = (float)v2; qf[i + 3] = (float)v3;
+                pack[w] = ((unsigned int)(v0 & 255)) |
+                          (((unsigned int)(v1 & 255)) << 8) |
+                          (((unsigned int)(v2 & 255)) << 16) |
+                          (((unsigned int)(v3 & 255)) << 24);
+            }
+            LM2GM(pack, q0 + base, len);
+            int j = 0;
+            for (; j + 8 <= len; j += 8) {
+                _x256_svmul_ls(s0, qf + j, qf + j);
+                _x256_vvsub_ls(xv + j, qf + j, rv + j);
+            }
+            for (; j < len; ++j) rv[j] = xv[j] - qf[j] * s0;
+            for (int i = 0; i < len; ++i) {
+                float a = rv[i]; if (a < 0.0f) a = -a;
+                if (a > max1) max1 = a;
+            }
+        }
+        float s1 = max1 > 0.0f ? (max1 * (1.0f / 127.0f)) : 0.0f;
+        float inv1 = max1 > 0.0f ? (127.0f / max1) : 0.0f;
+
+        // Pass 3: quantize residual q1
+        for (int base = 0; base < k; base += 256) {
+            int len = k - base; if (len > 256) len = 256;
+            GM2LM(xr + base, xv, len * 4);
+            int words = len >> 2;
+            for (int w = 0; w < words; ++w) {
+                int i = w << 2;
+                float r0 = xv[i + 0] - (float)clamp_i8(xv[i + 0] * inv0) * s0;
+                float r1 = xv[i + 1] - (float)clamp_i8(xv[i + 1] * inv0) * s0;
+                float r2 = xv[i + 2] - (float)clamp_i8(xv[i + 2] * inv0) * s0;
+                float r3 = xv[i + 3] - (float)clamp_i8(xv[i + 3] * inv0) * s0;
+                int v0 = clamp_i8(r0 * inv1);
+                int v1 = clamp_i8(r1 * inv1);
+                int v2 = clamp_i8(r2 * inv1);
+                int v3 = clamp_i8(r3 * inv1);
+                pack[w] = ((unsigned int)(v0 & 255)) |
+                          (((unsigned int)(v1 & 255)) << 8) |
+                          (((unsigned int)(v2 & 255)) << 16) |
+                          (((unsigned int)(v3 & 255)) << 24);
+            }
+            LM2GM(pack, q1 + base, len);
+        }
+
+        sc_out[0] = s0;
+        LM2GM(sc_out, scales + row, 4);
+        sc_out[0] = s1;
+        LM2GM(sc_out, scales + m + row, 4);
+    }
+}

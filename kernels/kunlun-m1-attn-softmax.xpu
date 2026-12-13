@@ -1,0 +1,48 @@
+#include "xpu/kernel/cluster_header.h"
+#include "xpu/kernel/simd.h"
+#include "xpu/kernel/math.h"
+
+__global__ void kunlun_m1_attn_softmax(
+    _global_ptr_ float *probs,          // [16, s_aligned] (may alias scores!)
+    _global_ptr_ const float *scores,   // [16, s_aligned]
+    _global_ptr_ const int *pos_ptr,    // device int32 pos (nullptr => pos_arg)
+    int pos_arg,
+    int s_aligned,                      // multiple of 32, <= 1024
+    float scale)
+{
+    __local__ __attribute__((aligned(64))) float v[1024];
+    __local__ __attribute__((aligned(64))) int pos_lm[4];
+
+    const int cl = cluster_id();
+    const int cid = core_id();
+    if (cid >= 4) return;
+    const int h = cl * 4 + cid; // 16 heads across 4 clusters (4 heads/cluster)
+
+    int pos = pos_arg;
+    if (pos_ptr != nullptr) {
+        GM2LM(pos_ptr, pos_lm, 4);
+        pos = pos_lm[0];
+    }
+    const int valid = (pos + 1 < s_aligned) ? (pos + 1) : s_aligned;
+
+    GM2LM(scores + h * s_aligned, v, s_aligned * 4);
+    for (int j = 0; j < s_aligned; j += 8) {
+        _x256_svmul_ls(scale, v + j, v + j);
+    }
+    float mx = -1e30f;
+    for (int j = 0; j < valid; ++j) {
+        if (v[j] > mx) mx = v[j];
+    }
+    float sum = 0.0f;
+    for (int j = 0; j < valid; ++j) {
+        float e = expf(v[j] - mx);
+        v[j] = e;
+        sum += e;
+    }
+    for (int j = valid; j < s_aligned; ++j) v[j] = 0.0f;
+    float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+    for (int j = 0; j < s_aligned; j += 8) {
+        _x256_svmul_ls(inv, v + j, v + j);
+    }
+    LM2GM(v, probs + h * s_aligned, s_aligned * 4);
+}

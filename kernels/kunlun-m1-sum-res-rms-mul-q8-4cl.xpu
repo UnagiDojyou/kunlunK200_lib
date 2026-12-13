@@ -1,0 +1,121 @@
+#include "xpu/kernel/cluster_header.h"
+#include "xpu/kernel/simd.h"
+#include "xpu/kernel/math.h"
+
+static inline __device__ void lm2sm_off(const void* srcptr, unsigned int sm_off, int size) {
+    __asm__ volatile("s_lm2sm %0, %1, 0(%2) \t\n mfence" :: "r"(size), "r"(srcptr), "r"(sm_off) : "memory");
+}
+static inline __device__ void sm2lm_off(unsigned int sm_off, void* dstptr, int size) {
+    __asm__ volatile("l_sm2lm %0, %1, 0(%2) \t\n mfence" :: "r"(size), "r"(dstptr), "r"(sm_off) : "memory");
+}
+
+union F32Vec64 { float f[64]; unsigned int u[64]; int i[64]; };
+union F32Vec256 { float f[256]; unsigned int u[256]; int i[256]; };
+
+// 4-cluster (64 cores): each cluster computes full sum_sq across 4096 (16 cores x 256 floats, 1 sync),
+// then each core writes ONLY its 64 floats (2 Q8_0 blocks) of res_out, norm_out, act_q, act_s!
+// Safe whenever res_out != partial && res_out != peer && res_out != residual!
+__global__ void kunlun_m1_sum_res_rms_mul_q8_4cl(
+    _global_ptr_ float *res_out,
+    _global_ptr_ float *norm_out,
+    _global_ptr_ int8_t *act_q,
+    _global_ptr_ float *act_s,
+    _global_ptr_ const float *partial,
+    _global_ptr_ const float *peer,
+    _global_ptr_ const float *residual,
+    _global_ptr_ const float *norm_w,
+    float eps)
+{
+    __local__ __attribute__((aligned(64))) F32Vec256 a;
+    __local__ __attribute__((aligned(64))) float b[256];
+    __local__ __attribute__((aligned(64))) float c[256];
+    __local__ __attribute__((aligned(64))) float sum8[8];
+    __local__ __attribute__((aligned(64))) float prod8[8];
+    __local__ __attribute__((aligned(64))) float sm_val[8];
+    __local__ __attribute__((aligned(64))) float sm_all[128];
+    __local__ __attribute__((aligned(64))) F32Vec64 mine;
+    __local__ __attribute__((aligned(64))) F32Vec64 qtmp;
+    __local__ __attribute__((aligned(64))) unsigned int q8_pack[16];
+    __local__ __attribute__((aligned(64))) float q8_sc[4];
+
+    const int cl = cluster_id();
+    const int cid = core_id();
+    const int off = cid * 256;
+
+    GM2LM(residual + off, a.f, 1024);
+    if (partial != nullptr) {
+        GM2LM(partial + off, b, 1024);
+        GM2LM(peer + off, c, 1024);
+        for (int j = 0; j < 256; j += 8) {
+            _x256_vvadd_ls(b + j, c + j, b + j);
+            _x256_vvadd_ls(a.f + j, b + j, a.f + j);
+        }
+    }
+    for (int j = 0; j < 8; ++j) sum8[j] = 0.0f;
+    for (int j = 0; j < 256; j += 8) {
+        _x256_vvmul_ls(a.f + j, a.f + j, prod8);
+        _x256_vvadd_ls(sum8, prod8, sum8);
+    }
+    sm_val[0] = (sum8[0] + sum8[1]) + (sum8[2] + sum8[3]) + (sum8[4] + sum8[5]) + (sum8[6] + sum8[7]);
+    lm2sm_off(sm_val, (unsigned int)(cid * 32), 32);
+    __asm__ volatile("" ::: "memory");
+    sync();
+    __asm__ volatile("" ::: "memory");
+
+    sm2lm_off(0u, sm_all, 512);
+    float total_ss = 0.0f;
+    for (int k = 0; k < 16; ++k) total_ss += sm_all[k * 8];
+    float inv_rms = 1.0f / sqrt(total_ss * (1.0f / 4096.0f) + eps);
+
+    // My 64-float slice is inside my own 256-float buffer at cl * 64!
+    // Wait: global offset = cid * 256 + cl * 64 (so all 64 cores partition 0..4095 cleanly with ZERO extra GM2LM!)
+    const int my_sub = cl * 64;
+    const int g_off = off + my_sub;
+    for (int j = 0; j < 64; ++j) mine.f[j] = a.f[my_sub + j];
+
+    if (partial != nullptr && res_out != nullptr) {
+        LM2GM(mine.f, res_out + g_off, 256);
+    }
+    GM2LM(norm_w + g_off, b, 256);
+    for (int j = 0; j < 64; j += 8) {
+        _x256_svmul_ls(inv_rms, mine.f + j, mine.f + j);
+        _x256_vvmul_ls(mine.f + j, b + j, mine.f + j);
+    }
+    if (norm_out != nullptr) {
+        LM2GM(mine.f, norm_out + g_off, 256);
+    }
+    if (act_q != nullptr && act_s != nullptr) {
+        const float MAGIC = 12582912.0f;
+        const int MAGIC_I = 0x4B400000;
+        for (int blk = 0; blk < 2; ++blk) {
+            int bo = blk * 32;
+            unsigned int amax_u = 0;
+            for (int j = 0; j < 32; ++j) {
+                unsigned int au = mine.u[bo + j] & 0x7fffffffu;
+                if (au > amax_u) amax_u = au;
+            }
+            union { unsigned int u; float f; } mu; mu.u = amax_u;
+            float amax = mu.f;
+            float d = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+            float id = amax > 0.0f ? (126.999f / amax) : 0.0f;
+            q8_sc[blk] = d;
+            for (int j = 0; j < 32; j += 8) {
+                _x256_svmul_ls(id, mine.f + bo + j, qtmp.f + j);
+                _x256_svadd_ls(MAGIC, qtmp.f + j, qtmp.f + j);
+            }
+            for (int w = 0; w < 8; ++w) {
+                int i = w * 4;
+                int q0 = qtmp.i[i + 0] - MAGIC_I;
+                int q1 = qtmp.i[i + 1] - MAGIC_I;
+                int q2 = qtmp.i[i + 2] - MAGIC_I;
+                int q3 = qtmp.i[i + 3] - MAGIC_I;
+                q8_pack[blk * 8 + w] = ((unsigned int)(q0 & 255)) |
+                                       (((unsigned int)(q1 & 255)) << 8) |
+                                       (((unsigned int)(q2 & 255)) << 16) |
+                                       (((unsigned int)(q3 & 255)) << 24);
+            }
+        }
+        LM2GM(q8_pack, act_q + g_off, 64);
+        LM2GM(q8_sc, act_s + (g_off >> 5), 8);
+    }
+}

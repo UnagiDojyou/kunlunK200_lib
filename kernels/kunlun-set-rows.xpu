@@ -82,6 +82,48 @@ __global__ void kunlun_set_rows(unsigned char * dst, const unsigned char * src,
         }
         return;
     }
+    if (p[2]==1 && p[3]==1 && p[4]==p[16] && p[0]>=64 && p[1]>=1) {
+        if (p[1] >= 16) {
+            // Parallelize across rows (each core handles whole rows -> 64x less index DMA, 100% core utilization!)
+            for (int row = tid; row < p[1]; row += threads) {
+                GM2LM(indices + row * p[11], ids, p[17]);
+                int target = ids[0];
+                if (target < 0 || target >= p[18] || (p[17]==8 && ids[1]!=0)) { LM2GM(error, status, 4); continue; }
+                int input = row * p[5], dest = target * p[8];
+                for (int base = 0; base < p[0]; base += 256) {
+                    int len = p[0] - base; if (len > 256) len = 256;
+                    if (p[16] == 4) {
+                        GM2LM(src + input + base * 4, cache_values, len * 4);
+                        for (int j = 0; j < len; ++j) cache_output[j] = to_half(cache_values[j]);
+                        LM2GM(cache_output, dst + dest + base * 2, len * 2);
+                    } else {
+                        GM2LM(src + input + base * 2, cache_halves, len * 2);
+                        LM2GM(cache_halves, dst + dest + base * 2, len * 2);
+                    }
+                }
+            }
+            return;
+        } else {
+            // Small rows (e.g. M=1 TG): parallelize across width in 32-elem chunks so all 64 cores work on width=2048!
+            for (int row = 0; row < p[1]; ++row) {
+                GM2LM(indices + row * p[11], ids, p[17]);
+                int target = ids[0];
+                if (target < 0 || target >= p[18] || (p[17]==8 && ids[1]!=0)) { LM2GM(error, status, 4); continue; }
+                int input = row * p[5], dest = target * p[8];
+                for (int base = tid * 32; base < p[0]; base += threads * 32) {
+                    int len = p[0] - base; if (len > 32) len = 32;
+                    if (p[16] == 4) {
+                        GM2LM(src + input + base * 4, values, len * 4);
+                        for (int j = 0; j < len; ++j) halves[j] = to_half(values[j]);
+                    } else {
+                        GM2LM(src + input + base * 2, halves, len * 2);
+                    }
+                    LM2GM(halves, dst + dest + base * 2, len * 2);
+                }
+            }
+            return;
+        }
+    }
     for (int i3=0;i3<p[3];++i3) for (int i2=0;i2<p[2];++i2) {
         int j2=i2,j3=i3;
         while (j2>=p[14]) j2-=p[14];

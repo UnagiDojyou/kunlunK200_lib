@@ -266,7 +266,7 @@ const char * attention_rope_reason(const Rope4Layout &p) {
 }
 bool attention_rope_impl(Kernel &kernel,int id,void *y,size_t yb,const void *x,size_t xb,const int32_t *positions,size_t pb,const Rope4Layout &p,bool defer) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    if(defer && (p.x.ne[0]!=128 || p.x.ne[1]!=16 || (p.x.ne[2]!=1 && p.x.ne[2]!=128) || p.mode!=0 || p.n_offs!=0 || p.n_dims!=128))return false;
+    if(defer && (p.x.ne[0]!=128 || p.x.ne[1]!=16 || (p.x.ne[2]!=1 && p.x.ne[2]!=128 && p.x.ne[2]!=256 && p.x.ne[2]!=512) || p.mode!=0 || p.n_offs!=0 || p.n_dims!=128))return false;
     if(kernel.impl_->tp_rope_pending)return false;
     if(*attention_rope_reason(p) || id<0 || id>1 || (kernel.impl_->id!=-1 && kernel.impl_->id!=id))return false;
     if(!tensor4_pointer(y,yb,p.y) || !tensor4_pointer(x,xb,p.x) || !positions || (uintptr_t)positions%4 || pb<(size_t)p.x.ne[2]*4 || (uintptr_t)positions+pb<(uintptr_t)positions)return false;
@@ -281,11 +281,24 @@ bool attention_rope_impl(Kernel &kernel,int id,void *y,size_t yb,const void *x,s
     auto &rotate=attention_program(*kernel.impl_,&Kernel::Impl::attention_rope,id);
     size_t size=(size_t)p.n_dims*p.x.ne[2]*4;
     if(phase.scratch_size<size){release(id,phase.scratch,phase.scratch_size);phase.scratch=allocate(id,size);phase.scratch_size=size;require(phase.scratch);}
-    if(host_trig) {
-        std::vector<float> trig((size_t)p.n_dims*p.x.ne[2]);
-        for(int t=0;t<p.x.ne[2];++t){float theta=(float)pos[t];for(int j=0;j<p.n_dims/2;++j){float angle=theta*p.freq_scale;trig[(size_t)t*p.n_dims+2*j]=std::cos(angle)*p.attn_factor;trig[(size_t)t*p.n_dims+2*j+1]=std::sin(angle)*p.attn_factor;theta*=cfg.theta_scale;}}
-        select(id);check(xpu_memcpy(phase.scratch,trig.data(),size,XPU_HOST_TO_DEVICE));check(xpu_wait());++kernel.impl_->attention_host_trig;
-    } else attention_launch(phase,id,"kunlun-attention-rope-phase",cfg,{phase.scratch,positions});
+    bool phase_hit = !kernel.impl_->rope_pos_cache.empty() &&
+        kernel.impl_->rope_dims_cache == p.n_dims &&
+        kernel.impl_->rope_fb_cache == p.freq_base &&
+        kernel.impl_->rope_fs_cache == p.freq_scale &&
+        kernel.impl_->rope_af_cache == p.attn_factor &&
+        kernel.impl_->rope_pos_cache == pos;
+    if (!phase_hit) {
+        if(host_trig) {
+            std::vector<float> trig((size_t)p.n_dims*p.x.ne[2]);
+            for(int t=0;t<p.x.ne[2];++t){float theta=(float)pos[t];for(int j=0;j<p.n_dims/2;++j){float angle=theta*p.freq_scale;trig[(size_t)t*p.n_dims+2*j]=std::cos(angle)*p.attn_factor;trig[(size_t)t*p.n_dims+2*j+1]=std::sin(angle)*p.attn_factor;theta*=cfg.theta_scale;}}
+            select(id);check(xpu_memcpy(phase.scratch,trig.data(),size,XPU_HOST_TO_DEVICE));check(xpu_wait());++kernel.impl_->attention_host_trig;
+        } else attention_launch(phase,id,"kunlun-attention-rope-phase",cfg,{phase.scratch,positions});
+        kernel.impl_->rope_pos_cache = pos;
+        kernel.impl_->rope_dims_cache = p.n_dims;
+        kernel.impl_->rope_fb_cache = p.freq_base;
+        kernel.impl_->rope_fs_cache = p.freq_scale;
+        kernel.impl_->rope_af_cache = p.attn_factor;
+    }
     attention_launch(rotate,id,"kunlun-attention-rope",cfg,{y,x,phase.scratch});if(defer)kernel.impl_->tp_rope_pending=true;else check(xpu_wait());++kernel.impl_->attention_calls[3];return true;
 }
 AttentionStatistics attention_statistics(const Kernel &kernel) {

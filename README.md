@@ -153,7 +153,7 @@ The validated F32 row-gather API copies selected rows directly on XPU. GGML inte
 Runtime defaults updated 2026-11-04: see docs/RUNTIME_DEFAULTS.md.
 ## Current recommended defaults
 
-See [DEFAULTS.md](DEFAULTS.md). Common Q4, new SDNN Q6, Q4/F32 GET_ROWS and pure-token graph specialization are enabled when unset. Large PP remains disabled. Explicit 0 preserves rollback. This table supersedes dated opt-in reports.
+See [DEFAULTS.md](DEFAULTS.md). Common Q4, new SDNN Q6, Q4/F32 GET_ROWS and pure-token graph specialization are enabled when unset. The library enables Large PP when unset and accepts `KUNLUN_LARGE_PP=0` to disable it. The [P100 integration review](docs/p100-integration-review.ja.md) records the measured configuration and dispatch limitations.
 
 ### 0.7.15
 

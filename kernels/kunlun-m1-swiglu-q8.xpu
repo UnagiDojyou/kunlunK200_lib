@@ -1,0 +1,64 @@
+#include "xpu/kernel/cluster_header.h"
+#include "xpu/kernel/simd.h"
+#include "xpu/kernel/math.h"
+
+union F32Vec32 {
+    float f[32];
+    unsigned int u[32];
+    int i[32];
+};
+
+__global__ void kunlun_m1_swiglu_q8(
+    _global_ptr_ int8_t *act_q,
+    _global_ptr_ float *act_s,
+    _global_ptr_ const float *gate,
+    _global_ptr_ const float *up,
+    int n)
+{
+    __local__ __attribute__((aligned(64))) F32Vec32 gv;
+    __local__ __attribute__((aligned(64))) F32Vec32 uv;
+    __local__ __attribute__((aligned(64))) F32Vec32 hv;
+    __local__ __attribute__((aligned(64))) unsigned int q8_pack[8];
+    __local__ __attribute__((aligned(64))) float sc[8];
+
+    const int tid = cluster_id() * 16 + core_id();
+    const int n_blocks = n >> 5;
+    const float MAGIC = 12582912.0f;
+    const int MAGIC_I = 0x4B400000;
+
+    for (int blk = tid; blk < n_blocks; blk += 64) {
+        int off = blk * 32;
+        GM2LM(gate + off, gv.f, 128);
+        GM2LM(up + off, uv.f, 128);
+        unsigned int amax_u = 0;
+        for (int j = 0; j < 32; ++j) {
+            float g = gv.f[j];
+            float h = (g / (1.0f + expf(-g))) * uv.f[j];
+            hv.f[j] = h;
+            unsigned int au = hv.u[j] & 0x7fffffffu;
+            if (au > amax_u) amax_u = au;
+        }
+        union { unsigned int u; float f; } mu; mu.u = amax_u;
+        float amax = mu.f;
+        float d = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+        float id = amax > 0.0f ? (126.999f / amax) : 0.0f;
+        sc[0] = d;
+        for (int j = 0; j < 32; j += 8) {
+            _x256_svmul_ls(id, hv.f + j, gv.f + j);
+            _x256_svadd_ls(MAGIC, gv.f + j, gv.f + j);
+        }
+        for (int w = 0; w < 8; ++w) {
+            int i = w * 4;
+            int q0 = gv.i[i + 0] - MAGIC_I;
+            int q1 = gv.i[i + 1] - MAGIC_I;
+            int q2 = gv.i[i + 2] - MAGIC_I;
+            int q3 = gv.i[i + 3] - MAGIC_I;
+            q8_pack[w] = ((unsigned int)(q0 & 255)) |
+                         (((unsigned int)(q1 & 255)) << 8) |
+                         (((unsigned int)(q2 & 255)) << 16) |
+                         (((unsigned int)(q3 & 255)) << 24);
+        }
+        LM2GM(q8_pack, act_q + off, 32);
+        LM2GM(sc, act_s + blk, 4);
+    }
+}

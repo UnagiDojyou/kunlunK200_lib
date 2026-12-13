@@ -1,0 +1,183 @@
+#include "q4-q8-common.h"
+
+static inline __device__ _global_ptr_ const float *gptr_f32c(_global_ptr_ const float *p, long long off) {
+    return (_global_ptr_ const float *)((uint64_t)p + (uint64_t)(off * 4LL));
+}
+
+// Fast 4-SDNN W8 x Q8_0 GEMV for lm_head (K=4096, N multiple of 64, e.g. 16000/PD).
+// L1E layout (256 KB = 4096 v16f32):
+//   0 .. 511    : MAC output double buffer (buf 0: 0..255 [e0=0..127, e1=128..255]; buf 1: 256..511)
+//   512 .. 767  : EW accumulator acc0 (512..639), acc1 (640..767)
+//   1024 .. 2047: preloaded w_scales for my_tiles (up to 256 tiles x 4 v16f32 = 1024 v16f32 = 64 KB)
+template<int cid>
+static __device__ __attribute__((noinline)) void run_lmhead_w8(
+    _global_ptr_ float *y, _global_ptr_ const int8_t *w0_base, _global_ptr_ const int8_t *w1_base,
+    const float *lm_act_s, int nt, int cl, int nc)
+{
+    const int my_tiles = (nt + nc - 1 - cl) / nc;
+    const int total_steps = my_tiles * 2;
+    const int engine = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==2)?MAC :
+                       (cid==3)?DS_0    : (cid==4)?DS_1    : (cid==5)?EW  :
+                       (cid==6)?RS      : DMAOUT;
+    const int delay = (cid==3||cid==4)?1 : (cid==2)?2 : (cid==5)?3 : (cid==6)?4 : (cid==7)?5 : 0;
+
+    int held = 0, t_idx = 0, ch = 0;
+    for (int step = 0; step < total_steps + 5; ++step) {
+        if (held) { xfence_unlock(engine); held = 0; }
+        sync();
+        int t = step - delay;
+        if (t < 0 || t >= total_steps) continue;
+
+        int gtile = cl + t_idx * nc;
+        int buf = t & 1;
+        int out_slot = t_idx & 7;
+
+        if (cid == 0) {
+            xfence_lock(DMAIN_0);
+            auto p = gptr_i8(w0_base, ((long long)gtile * 2LL + ch) * 65536LL);
+            dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(p), 0.f);
+            dma_i((int8_t *)(buf * 65536), lowptr(p), 65536);
+            held = 1;
+        } else if (cid == 1) {
+            xfence_lock(DMAIN_1);
+            auto p = gptr_i8(w1_base, ((long long)gtile * 2LL + ch) * 65536LL);
+            dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(p), 0.f);
+            dma_i((int8_t *)(buf * 65536), lowptr(p), 65536);
+            held = 1;
+        } else if (cid == 3) {
+            xfence_lock(DS_0);
+            ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS); ds_shuffle_cfg_blkx(2048);
+            ds_shuffle_batch(&((v32i8 *)0)[buf * 4096][0], (int8_t *)(buf * 65536), 2048, DS_L1W);
+            held = 1;
+        } else if (cid == 4) {
+            xfence_lock(DS_1);
+            ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS); ds_shuffle_cfg_blkx(2048);
+            ds_shuffle_batch(&((v32i8 *)0)[buf * 4096 + 2048][0], (int8_t *)(buf * 65536), 2048, DS_L1W);
+            held = 1;
+        } else if (cid == 2) {
+            xfence_lock(MAC);
+            v16f32 *e0 = &((v16f32 *)0)[buf * 256];
+            v16f32 *e1 = &((v16f32 *)0)[buf * 256 + 128];
+            v32i8 *w0 = &((v32i8 *)0)[buf * 4096];
+            v32i8 *w1 = &((v32i8 *)0)[buf * 4096 + 2048];
+            int kb0 = ch * 64;
+            mm_cfg_stride(1); mm_cfg_basic_int8(32, 1, 1);
+            for (int b = 0; b < 64; b += 8) {
+                mm_cfg_dequant_scale(lm_act_s[kb0+b+0]); mm_int8(&e0[(b+0)*2], &((v32i8 *)0)[(kb0+b+0)*32], &w0[(b+0)*32]); mm_int8(&e1[(b+0)*2], &((v32i8 *)0)[(kb0+b+0)*32], &w1[(b+0)*32]);
+                mm_cfg_dequant_scale(lm_act_s[kb0+b+1]); mm_int8(&e0[(b+1)*2], &((v32i8 *)0)[(kb0+b+1)*32], &w0[(b+1)*32]); mm_int8(&e1[(b+1)*2], &((v32i8 *)0)[(kb0+b+1)*32], &w1[(b+1)*32]);
+                mm_cfg_dequant_scale(lm_act_s[kb0+b+2]); mm_int8(&e0[(b+2)*2], &((v32i8 *)0)[(kb0+b+2)*32], &w0[(b+2)*32]); mm_int8(&e1[(b+2)*2], &((v32i8 *)0)[(kb0+b+2)*32], &w1[(b+2)*32]);
+                mm_cfg_dequant_scale(lm_act_s[kb0+b+3]); mm_int8(&e0[(b+3)*2], &((v32i8 *)0)[(kb0+b+3)*32], &w0[(b+3)*32]); mm_int8(&e1[(b+3)*2], &((v32i8 *)0)[(kb0+b+3)*32], &w1[(b+3)*32]);
+                mm_cfg_dequant_scale(lm_act_s[kb0+b+4]); mm_int8(&e0[(b+4)*2], &((v32i8 *)0)[(kb0+b+4)*32], &w0[(b+4)*32]); mm_int8(&e1[(b+4)*2], &((v32i8 *)0)[(kb0+b+4)*32], &w1[(b+4)*32]);
+                mm_cfg_dequant_scale(lm_act_s[kb0+b+5]); mm_int8(&e0[(b+5)*2], &((v32i8 *)0)[(kb0+b+5)*32], &w0[(b+5)*32]); mm_int8(&e1[(b+5)*2], &((v32i8 *)0)[(kb0+b+5)*32], &w1[(b+5)*32]);
+                mm_cfg_dequant_scale(lm_act_s[kb0+b+6]); mm_int8(&e0[(b+6)*2], &((v32i8 *)0)[(kb0+b+6)*32], &w0[(b+6)*32]); mm_int8(&e1[(b+6)*2], &((v32i8 *)0)[(kb0+b+6)*32], &w1[(b+6)*32]);
+                mm_cfg_dequant_scale(lm_act_s[kb0+b+7]); mm_int8(&e0[(b+7)*2], &((v32i8 *)0)[(kb0+b+7)*32], &w0[(b+7)*32]); mm_int8(&e1[(b+7)*2], &((v32i8 *)0)[(kb0+b+7)*32], &w1[(b+7)*32]);
+            }
+            held = 1;
+        } else if (cid == 5) {
+            xfence_lock(EW);
+            v16f32 *e = &((v16f32 *)0)[buf * 256];
+            v16f32 *acc = &((v16f32 *)0)[512];
+            ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+            if (ch == 0) {
+                // Reduce 64 blocks -> 32 blocks into acc[0..63] (e0) and acc[64..127] (e1)
+                ew_cfg_coeff_scalar(1.f, 1.f, 0.f);
+                ew_cfg_stream_size(64);
+                ew_dsmadd(acc, e, e + 64, EW_L1E);
+                ew_dsmadd(acc + 64, e + 128, e + 192, EW_L1E);
+            } else {
+                // Add ch=1 (reduced 64->32) onto acc, then reduce 32->1, then multiply by ws!
+                ew_cfg_coeff_scalar(1.f, 1.f, 0.f);
+                ew_cfg_stream_size(64);
+                ew_dsmadd(e, e, e + 64, EW_L1E);
+                ew_dsmadd(e + 128, e + 128, e + 192, EW_L1E);
+                xfence();
+                ew_dsmadd(acc, acc, e, EW_L1E);
+                ew_dsmadd(acc + 64, acc + 64, e + 128, EW_L1E);
+                xfence();
+                // Reduce 32 blocks (64 v16f32) -> 2 v16f32 per half into acc[0..1] and acc[64..65]
+                for (int stride = 32; stride >= 2; stride >>= 1) {
+                    ew_cfg_stream_size(stride);
+                    ew_dsmadd(acc, acc, acc + stride, EW_L1E);
+                    ew_dsmadd(acc + 64, acc + 64, acc + 64 + stride, EW_L1E);
+                    xfence();
+                }
+                // Multiply final 4 vectors by preloaded w_scales -> EW_L2E!
+                v16f32 *ws = &((v16f32 *)0)[1024 + t_idx * 4];
+                ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+                ew_cfg_stream_size(2);
+                ew_dsmul(&((v16f32 *)0)[out_slot * 4 + 0], acc, ws, EW_L2E);
+                ew_dsmul(&((v16f32 *)0)[out_slot * 4 + 2], acc + 64, ws + 2, EW_L2E);
+            }
+            held = 1;
+        } else if (cid == 6) {
+            if (ch == 1) {
+                xfence_lock(RS);
+                rs_row_cfg_stride(1, 1); rs_row_cfg_loop(4);
+                rs_row_batch(&((v16f32 *)0)[out_slot * 4][0], &((v16f32 *)0)[out_slot * 4][0], NBANKS);
+                held = 1;
+            }
+        } else if (cid == 7) {
+            if (ch == 1) {
+                xfence_lock(DMAOUT);
+                auto yp = gptr_f32(y, (long long)gtile * 64LL);
+                dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
+                dma_o(lowptr(yp), (v16f32 *)(out_slot * 256), 256);
+                held = 1;
+            }
+        }
+        if (++ch == 2) { ch = 0; ++t_idx; }
+    }
+    if (held) { xfence_unlock(engine); }
+}
+
+__global__ void kunlun_lmhead_w8_m1(
+    float *y, const int8_t *w_packed, const float *w_scales,
+    const int8_t *act_q, const float *act_s, int n)
+{
+    int cid = core_id(), cl = cluster_id(), nc = cluster_num();
+    int nt = n / 64;
+    int my_tiles = (nt + nc - 1 - cl) / nc;
+
+    __local__ __attribute__((aligned(64))) float lm_act_s[128];
+    load_act_to_l1d(cid, act_q, act_s, lm_act_s, 128);
+    if (cid == 3) {
+        xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(32); ds_cfg_output_bank(NBANKS);
+        for (int b = 0; b < 64; ++b) ds_shuffle_batch(&((v32i8 *)0)[b * 32][1], (int8_t *)(b * 512), 32, DS_L1D);
+        xfence_unlock(DS_0);
+    } else if (cid == 4) {
+        xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(32); ds_cfg_output_bank(NBANKS);
+        for (int b = 0; b < 64; ++b) ds_shuffle_batch(&((v32i8 *)0)[(64 + b) * 32][1], (int8_t *)(b * 512), 32, DS_L1D);
+        xfence_unlock(DS_1);
+    }
+    sync();
+
+    // Preload w_scales for my_tiles -> L1E[1024 + t_idx*4]
+    if (cid == 0) {
+        xfence_lock(DMAIN_0);
+        auto sp = gptr_f32c(w_scales, (long long)cl * 64LL);
+        dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(sp), 0.f);
+        dma_cfg_2d(my_tiles, 256, nc * 256);
+        dma_i_2d((float *)0, lowptr(sp), 256);
+        xfence_unlock(DMAIN_0);
+    }
+    sync();
+    if (cid == 3) {
+        xfence_lock(DS_0);
+        ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(NBANKS); ds_shuffle_cfg_blkx(16);
+        ds_shuffle_coa(my_tiles * 4, &((v16f32 *)0)[1024][0], (float *)0, DS_L1E);
+        xfence_unlock(DS_0);
+    }
+    sync();
+
+    _global_ptr_ const int8_t *w0 = w_packed;
+    _global_ptr_ const int8_t *w1 = gptr_i8(w_packed, (long long)nt * 131072LL);
+    if      (cid == 0) run_lmhead_w8<0>(y, w0, w1, lm_act_s, nt, cl, nc);
+    else if (cid == 1) run_lmhead_w8<1>(y, w0, w1, lm_act_s, nt, cl, nc);
+    else if (cid == 2) run_lmhead_w8<2>(y, w0, w1, lm_act_s, nt, cl, nc);
+    else if (cid == 3) run_lmhead_w8<3>(y, w0, w1, lm_act_s, nt, cl, nc);
+    else if (cid == 4) run_lmhead_w8<4>(y, w0, w1, lm_act_s, nt, cl, nc);
+    else if (cid == 5) run_lmhead_w8<5>(y, w0, w1, lm_act_s, nt, cl, nc);
+    else if (cid == 6) run_lmhead_w8<6>(y, w0, w1, lm_act_s, nt, cl, nc);
+    else if (cid == 7) run_lmhead_w8<7>(y, w0, w1, lm_act_s, nt, cl, nc);
+    sync();
+}

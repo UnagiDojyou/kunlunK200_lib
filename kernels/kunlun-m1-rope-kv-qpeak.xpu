@@ -1,0 +1,149 @@
+#include "xpu/kernel/cluster_header.h"
+#include "xpu/kernel/simd.h"
+#include "fp16-device.h"
+
+static inline __device__ void lm2sm_off(const void* srcptr, unsigned int sm_off, int size) {
+    __asm__ volatile("s_lm2sm %0, %1, 0(%2) \t\n mfence" :: "r"(size), "r"(srcptr), "r"(sm_off) : "memory");
+}
+static inline __device__ void sm2lm_off(unsigned int sm_off, void* dstptr, int size) {
+    __asm__ volatile("l_sm2lm %0, %1, 0(%2) \t\n mfence" :: "r"(size), "r"(dstptr), "r"(sm_off) : "memory");
+}
+
+static inline __device__ unsigned int fast_f32_to_f16(float f) {
+    union { float f; unsigned int u; } x;
+    x.f = f;
+    unsigned int mag = x.u & 0x7fffffffu;
+    if (mag >= 0x38800000u && mag < 0x477ff000u) {
+        unsigned int rounded = mag + 0xfffu + ((mag >> 13) & 1u);
+        return ((x.u >> 16) & 0x8000u) | ((rounded - 0x38000000u) >> 13);
+    }
+    return kunlun_to_half(f);
+}
+
+union F32Vec32 {
+    float f[32];
+    unsigned int u[32];
+};
+
+struct M1RopeKvCfg {
+    unsigned long long q_f16;
+    unsigned long long q_ranges;
+    unsigned long long k_cache;
+    unsigned long long v_cache;
+    unsigned long long peaks;
+    unsigned long long q_in;
+    unsigned long long k_in;
+    unsigned long long v_in;
+    unsigned long long cos_sin_tab;
+    unsigned long long pos_ptr;
+    int pos_arg;
+    int kv_stride_elems;
+    int reset_peaks;
+    int pad;
+};
+
+__global__ void kunlun_m1_rope_kv_qpeak(_global_ptr_ const M1RopeKvCfg *cfg_gm) {
+    __local__ __attribute__((aligned(64))) M1RopeKvCfg cfg;
+    GM2LM(cfg_gm, &cfg, sizeof(M1RopeKvCfg));
+
+    const int cl = cluster_id();      // 0..3
+    const int cid = core_id();        // 0..15
+    const int lh = cid >> 2;          // 0..3 (local head)
+    const int sub = cid & 3;          // 0..3 (32-elem slice of 128)
+    const int h = cl * 4 + lh;        // 0..15
+    const int d0 = sub * 32;          // 0, 32, 64, 96
+
+    __local__ __attribute__((aligned(64))) F32Vec32 qv;
+    __local__ __attribute__((aligned(64))) F32Vec32 kv;
+    __local__ __attribute__((aligned(64))) F32Vec32 vv;
+    __local__ __attribute__((aligned(64))) float cs[32];
+    __local__ __attribute__((aligned(64))) unsigned int qh32[16];
+    __local__ __attribute__((aligned(64))) unsigned int kh32[16];
+    __local__ __attribute__((aligned(64))) unsigned int vh32[16];
+    __local__ __attribute__((aligned(64))) float pk_lm[8];
+    __local__ __attribute__((aligned(64))) float sm_all[128]; // 16 cores * 8 floats
+    __local__ __attribute__((aligned(64))) int pos_lm[4];
+
+    int pos = cfg.pos_arg;
+    if (cfg.pos_ptr != 0ULL) {
+        GM2LM((_global_ptr_ const int *)(unsigned long long)cfg.pos_ptr, pos_lm, 4);
+        pos = pos_lm[0];
+    }
+
+    _global_ptr_ const float *q_in = (_global_ptr_ const float *)(unsigned long long)cfg.q_in;
+    _global_ptr_ const float *k_in = (_global_ptr_ const float *)(unsigned long long)cfg.k_in;
+    _global_ptr_ const float *v_in = (_global_ptr_ const float *)(unsigned long long)cfg.v_in;
+    _global_ptr_ const float *cs_tab = (_global_ptr_ const float *)(unsigned long long)cfg.cos_sin_tab;
+
+    GM2LM(q_in + h * 128 + d0, qv.f, 128);
+    GM2LM(k_in + h * 128 + d0, kv.f, 128);
+    GM2LM(v_in + h * 128 + d0, vv.f, 128);
+    GM2LM(cs_tab + (long long)pos * 128 + d0, cs, 128);
+
+    unsigned int qm = 0, km = 0, vm = 0;
+    for (int j = 0; j < 16; ++j) {
+        int i = j * 2;
+        float c = cs[i], s = cs[i + 1];
+        float q0 = qv.f[i], q1 = qv.f[i + 1];
+        float qr0 = q0 * c - q1 * s;
+        float qr1 = q0 * s + q1 * c;
+        float k0 = kv.f[i], k1 = kv.f[i + 1];
+        float kr0 = k0 * c - k1 * s;
+        float kr1 = k0 * s + k1 * c;
+        float v0 = vv.f[i], v1 = vv.f[i + 1];
+        qv.f[i] = qr0; qv.f[i + 1] = qr1;
+        kv.f[i] = kr0; kv.f[i + 1] = kr1;
+        unsigned int uq0 = qv.u[i] & 0x7fffffffu, uq1 = qv.u[i+1] & 0x7fffffffu;
+        unsigned int uk0 = kv.u[i] & 0x7fffffffu, uk1 = kv.u[i+1] & 0x7fffffffu;
+        unsigned int uv0 = vv.u[i] & 0x7fffffffu, uv1 = vv.u[i+1] & 0x7fffffffu;
+        if (uq0 > qm) qm = uq0; if (uq1 > qm) qm = uq1;
+        if (uk0 > km) km = uk0; if (uk1 > km) km = uk1;
+        if (uv0 > vm) vm = uv0; if (uv1 > vm) vm = uv1;
+
+        kh32[j] = fast_f32_to_f16(kr0) | (fast_f32_to_f16(kr1) << 16);
+        vh32[j] = fast_f32_to_f16(v0)  | (fast_f32_to_f16(v1)  << 16);
+    }
+
+    _global_ptr_ float *q_f32 = (_global_ptr_ float *)(unsigned long long)cfg.q_f16;
+    _global_ptr_ unsigned short *k_cache = (_global_ptr_ unsigned short *)(unsigned long long)cfg.k_cache;
+    _global_ptr_ unsigned short *v_cache = (_global_ptr_ unsigned short *)(unsigned long long)cfg.v_cache;
+    long long kv_off = (long long)pos * cfg.kv_stride_elems + h * 128 + d0;
+    LM2GM(qv.f, q_f32 + h * 128 + d0, 128);
+    LM2GM(kh32, k_cache + kv_off, 64);
+    LM2GM(vh32, v_cache + kv_off, 64);
+
+    union { unsigned int u; float f; } mq, mk, mv;
+    mq.u = qm; mk.u = km; mv.u = vm;
+    pk_lm[0] = mq.f; pk_lm[1] = mk.f; pk_lm[2] = mv.f;
+    lm2sm_off(pk_lm, (unsigned int)(cid * 32), 32);
+    __asm__ volatile("" ::: "memory");
+    sync();
+    __asm__ volatile("" ::: "memory");
+
+    if (sub == 0) {
+        sm2lm_off((unsigned int)(lh * 4 * 32), sm_all, 128);
+        float qmax = sm_all[0];
+        for (int s = 1; s < 4; ++s) if (sm_all[s * 8] > qmax) qmax = sm_all[s * 8];
+        for (int j = 0; j < 8; ++j) pk_lm[j] = 0.0f;
+        pk_lm[0] = qmax;
+        _global_ptr_ float *q_ranges = (_global_ptr_ float *)(unsigned long long)cfg.q_ranges;
+        LM2GM(pk_lm, q_ranges + h * 8, 32);
+    }
+    if (cid == 0) {
+        sm2lm_off(0u, sm_all, 512);
+        float kmax = sm_all[1], vmax = sm_all[2];
+        for (int c = 1; c < 16; ++c) {
+            if (sm_all[c * 8 + 1] > kmax) kmax = sm_all[c * 8 + 1];
+            if (sm_all[c * 8 + 2] > vmax) vmax = sm_all[c * 8 + 2];
+        }
+        _global_ptr_ float *peaks = (_global_ptr_ float *)(unsigned long long)cfg.peaks;
+        if (cfg.reset_peaks == 0 && pos > 0) {
+            GM2LM(peaks + cl, pk_lm, 4);
+            if (pk_lm[0] > kmax) kmax = pk_lm[0];
+            GM2LM(peaks + 64 + cl, pk_lm, 4);
+            if (pk_lm[0] > vmax) vmax = pk_lm[0];
+        }
+        pk_lm[0] = kmax; LM2GM(pk_lm, peaks + cl, 4);
+        pk_lm[0] = vmax; LM2GM(pk_lm, peaks + 64 + cl, 4);
+    }
+}

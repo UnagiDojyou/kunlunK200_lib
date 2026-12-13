@@ -1,0 +1,149 @@
+#include "xpu/kernel/sdcdnn_header.h"
+
+__global__ void kunlun_m1_flash_pv_v2(
+    _global_ptr_ float *out,                // [16, 128] FP32 (optional, may be null!)
+    _global_ptr_ int8_t *act_q,             // [16, 128] INT8 Q8_0 (optional, may be null!)
+    _global_ptr_ float *act_s,              // [16, 4] FP32 Q8_0 scales (optional, may be null!)
+    _global_ptr_ const unsigned char *v,    // [max_s, 16, 128] FP16
+    _global_ptr_ const float *prob,         // [16, s_aligned] FP32
+    _global_ptr_ const float *v_peaks,      // [4] v_peaks
+    int s_aligned,                          // multiple of 32, <= 1024
+    int kv_stride_bytes)                    // 4096
+{
+    const int cid = core_id();
+    const int cl = cluster_id();
+    const int h0 = cl * 4;
+
+    __local__ __attribute__((aligned(64))) float a[8];
+    if (cid == 1 || cid == 2) {
+        GM2LM(v_peaks, a, 32);
+        for (int j = 1; j < 4; ++j) if (a[j] > a[0]) a[0] = a[j];
+    }
+    const float v_peak = (cid == 1 || cid == 2) ? (a[0] > 0.0f ? a[0] : 1.0f) : 1.0f;
+    const float deq = v_peak * (1.0f / (32767.0f * 32767.0f));
+
+    // Phase 1: Overlap prob[h0..h0+3, s_aligned] load (DMAIN_0 + DS_0 -> L1D)
+    //          WITH V[0..s_aligned-1, h0..h0+3, 128] 1024B-wide 2D DMA (DMAIN_1 + DS_1 -> L1W)
+    // In L1W: [kh (0..3)][j (0..7)][k (0..s_aligned-1)] = 32 * s_aligned v16i16 <= 32768 v16i16 = 1024 KiB (fits in 2048 KiB L1W!)
+    const int nchunks = (s_aligned + 63) / 64;
+    if (cid == 0) {
+        // Load all 4 heads of prob[h0..h0+3, s_aligned] FP32 -> INT16 (scale 1.0) in 1 contiguous DMA! (<= 16 KB -> 8 KB L2_0)
+        _global_ptr_ const float *pp = prob + h0 * s_aligned;
+        xfence_lock(DMAIN_0);
+        dma_cfg(DMA_L2_0 | DMA_INT16, DMA_GM | DMA_FP32 | highptr(pp), 1.0f);
+        dma_i((short *)0, lowptr(pp), 4 * s_aligned * 4);
+        xfence_unlock(DMAIN_0);
+    } else if (cid == 1) {
+        for (int ch = 0; ch < nchunks; ++ch) {
+            int k0 = ch * 64;
+            int kk = s_aligned - k0; if (kk > 64) kk = 64;
+            int buf = ch & 1;
+            _global_ptr_ const unsigned char *vp = v + (long long)k0 * kv_stride_bytes + h0 * 256;
+            xfence_lock(DMAIN_1);
+            dma_cfg(DMA_L2_1 | DMA_INT16, DMA_GM | DMA_FP16 | highptr(vp), v_peak);
+            dma_cfg_2d(kk, 1024, kv_stride_bytes);
+            dma_i_2d((short *)(buf * 65536), lowptr(vp), 1024);
+            xfence_unlock(DMAIN_1);
+            sync();
+        }
+    }
+    if (cid != 1) {
+        for (int ch = 0; ch < nchunks; ++ch) {
+            sync();
+            if (cid == 4) {
+                int k0 = ch * 64;
+                int kk = s_aligned - k0; if (kk > 64) kk = 64;
+                int buf = ch & 1;
+                xfence_lock(DS_1);
+                ds_shuffle_cfg_datatype(DS_INT16); ds_shuffle_cfg_blkx(512); ds_cfg_output_bank(16);
+                for (int kh = 0; kh < 4; ++kh) {
+                    for (int j = 0; j < 8; ++j) {
+                        ds_shuffle_coa(kk, &((v16i16 *)0)[(kh * 8 + j) * s_aligned + k0][0],
+                                       (short *)(buf * 65536) + kh * 128 + j * 16, DS_L1W);
+                    }
+                }
+                xfence_unlock(DS_1);
+            } else if (cid == 3 && ch == 0) {
+                xfence_lock(DS_0);
+                ds_shuffle_cfg_datatype(DS_INT16); ds_shuffle_cfg_blkx(s_aligned); ds_cfg_output_bank(16);
+                for (int kh = 0; kh < 4; ++kh) {
+                    ds_shuffle_batch(&((v16i16 *)0)[kh * s_aligned][0], (short *)0 + kh * s_aligned, s_aligned, DS_L1D);
+                }
+                xfence_unlock(DS_0);
+            }
+        }
+    }
+    sync();
+
+    // Phase 2: Run MAC -> EW (4x findmax for Q8_0!) -> RS -> DMAOUT across the 4 heads
+    // Store per-head 4 block maxes in LM? Wait: cid=5 (EW) gets ew_ldmax, cid=7 (DMAOUT) needs those 4 maxes!
+    // Since SDNN cores don't share LM, let cid=5 write act_s[h*4..h*4+3] via LM2GM OR let cid=5 run EW+RS+DMAOUT?
+    // Wait: ONLY 4 heads x 8 vectors = 32 vectors total!
+    // Check: if cid=2 runs MAC for all 4 heads into L1E[kh*8 .. kh*8+7] (only 32 vectors = 2 KB!),
+    // then sync(), then cid=5 runs EW + RS + DMAOUT? No, cid=5 can lock EW, RS, DMAOUT in sequence, OR
+    // even better: pipeline MAC (cid=2) on head kh with EW+RS+DMAOUT (cid=5) on head kh-1!
+    // Wait: EW+RS+DMAOUT on 8 vectors (512 bytes) takes ~0.5 us! Having cid=5 own EW+RS+DMAOUT means
+    // cid=5 keeps bmax[0..3] in its OWN local register/LM with ZERO SM/GM roundtrip!!
+    for (int step = 0; step < 5; ++step) {
+        if (cid == 2 && step < 4) {
+            int kh = step;
+            xfence_lock(MAC);
+            mm_cfg_stride(1); mm_cfg_dequant_scale(deq); mm_cfg_basic_int16(s_aligned, 1);
+            v16f32 *e = (v16f32 *)0 + kh * 8;
+            for (int j = 0; j < 8; ++j) {
+                mm_int16(e + j, (v16i16 *)0 + kh * s_aligned, (v16i16 *)0 + (kh * 8 + j) * s_aligned);
+            }
+            xfence_unlock(MAC);
+        } else if (cid == 5 && step >= 1) {
+            int kh = step - 1;
+            int h = h0 + kh;
+            v16f32 *e = (v16f32 *)0 + kh * 8;
+            __local__ __attribute__((aligned(64))) float bmax[4];
+            __local__ __attribute__((aligned(64))) float bscale[4];
+
+            xfence_lock(EW);
+            ew_cfg_activation_type(EW_NOACT); ew_cfg_coeff_scalar(1.0f, 0.0f, 0.0f);
+            ew_cfg_col_size(16);
+            if (act_q != nullptr) {
+                ew_cfg_stream_size(2);
+                for (int b = 0; b < 4; ++b) {
+                    ew_cfg_findmax(1, 0.0f);
+                    ew_dsmadd(e + b * 2, e + b * 2, e + b * 2, EW_L2E);
+                    xfence();
+                    ew_ldmax(bmax[b]);
+                    bscale[b] = bmax[b] * (1.0f / 127.0f);
+                }
+            } else {
+                ew_cfg_findmax(0, 0.0f);
+                ew_cfg_stream_size(8);
+                ew_dsmadd(e, e, e, EW_L2E);
+            }
+            xfence_unlock(EW);
+
+            xfence_lock(RS);
+            rs_row_cfg_stride(1, 8); rs_row_cfg_loop(1);
+            for (int j = 0; j < 8; ++j) rs_row_batch(&e[j][0], &e[j][0], 16);
+            xfence_unlock(RS);
+
+            xfence_lock(DMAOUT);
+            if (out != nullptr) {
+                _global_ptr_ float *dst = out + h * 128;
+                dma_cfg(DMA_GM | DMA_FP32 | highptr(dst), DMA_L2R | DMA_FP32, 0.0f);
+                dma_o(lowptr(dst), e, 512);
+            }
+            if (act_q != nullptr) {
+                for (int b = 0; b < 4; ++b) {
+                    float hdr = bmax[b] > 0.0f ? bmax[b] : 1.0f;
+                    _global_ptr_ int8_t *qdst = act_q + h * 128 + b * 32;
+                    dma_cfg(DMA_GM | DMA_INT8 | highptr(qdst), DMA_L2R | DMA_FP32, hdr);
+                    dma_o(lowptr(qdst), e + b * 2, 128);
+                }
+            }
+            xfence_unlock(DMAOUT);
+            if (act_s != nullptr) {
+                LM2GM(bscale, act_s + h * 4, 16);
+            }
+        }
+        sync();
+    }
+}

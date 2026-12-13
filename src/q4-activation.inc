@@ -45,6 +45,53 @@ bool common_q4_prepare(CommonQ4Workspace & work, int id, const void * input, int
         uintptr_t bp=(uintptr_t)b->data();
         if(xp<bp+b->size() && bp<xp+input_bytes)return reject();
     }
+    if (m == 1 && v7_gemv_enabled() && type == InputType::f32 && k % 32 == 0) {
+        uint64_t begin = common_tick(a.profile);
+        lease.reset(); common_invalidate(a); s.last_components = 0; s.id = id; select(id);
+        size_t qbytes = aligned((size_t)k + 256);
+        size_t sbytes = aligned((size_t)(k / 32) * 4 + 256);
+        native_reserve(a.quant, id, qbytes);
+        native_reserve(a.scale, id, sbytes);
+        void * q = a.quant->data(), * sc = a.scale->data();
+        native_launch(common_program(s, 57, "kunlun-m1-quant-q8"),
+            {native_arg(q), native_arg(sc), native_arg(input), native_arg(k)}, 16);
+        if (!s.prepare_only) check(xpu_wait());
+        auto & l = *lease.impl_;
+        l.storage = s.activation; l.epoch = a.epoch; l.generation = generation;
+        l.id = id; l.k = k; l.m = 1; l.type = type; l.input = input; l.input_bytes = (size_t)k * 4;
+        l.chunks.push_back({q, sc, 0, 1, 1, k, 1, qbytes, sbytes});
+        s.last_values = q; s.last_scales = sc; s.last_rows = 1; s.last_kp = k; s.last_components = 1;
+        a.w8_pp = false; a.v7_m1 = false; a.v7_m1 = true; a.valid = true; ++a.stats.prepare_calls;
+        if (a.profile) a.stats.preparation_ns += common_tick(true) - begin;
+        return true;
+    }
+    if (w8_pp_enabled() && m >= 2 && type == InputType::f32 && k % 32 == 0) {
+        uint64_t begin = common_tick(a.profile);
+        lease.reset(); common_invalidate(a); s.last_components = 0; s.id = id; select(id);
+        size_t qbytes = aligned((size_t)2 * m * k);
+        size_t sbytes = aligned((size_t)2 * m * 4 + 64);
+        native_reserve(a.quant, id, qbytes);
+        native_reserve(a.scale, id, sbytes);
+        void * q = a.quant->data(), * sc = a.scale->data();
+        bool pr = w8_needs_perrow(k);
+        a.w8_perrow = pr;
+        if (w8_pt_enabled() && ((m * k) % 4 == 0)) {
+            launch_w8_xdnn(s, id, q, sc, input, m, k, pr);
+        } else {
+            native_launch(common_program(s, 52, "kunlun-quant-2pass-i8"),
+                {native_arg(q), native_arg(sc), native_arg(input), native_arg(m), native_arg(k)}, 16);
+        }
+        if (!s.prepare_only) check(xpu_wait());
+        auto & l = *lease.impl_;
+        l.storage = s.activation; l.epoch = a.epoch; l.generation = generation;
+        l.id = id; l.k = k; l.m = m; l.type = type; l.input = input; l.input_bytes = (size_t)m * k * 4;
+        l.chunks.push_back({q, sc, 0, m, m, k, 2, qbytes, sbytes});
+        s.last_values = q; s.last_scales = sc; s.last_rows = m; s.last_kp = k; s.last_components = 2;
+        a.w8_pp = true; a.v7_m1 = false; a.valid = true; ++a.stats.prepare_calls;
+        if (a.profile) a.stats.preparation_ns += common_tick(true) - begin;
+        return true;
+    }
+    a.w8_pp = false; a.v7_m1 = false;
     int kp=common_q4::describe(k,1,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor).kp;
     size_t count=((size_t)m+127)/128;
     size_t qstride=m==1 ? (size_t)4*kp+1024 : (size_t)128*kp+1024;

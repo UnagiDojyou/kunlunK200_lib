@@ -1,0 +1,46 @@
+#include "xpu/kernel/cluster_header.h"
+#include "xpu/kernel/simd.h"
+
+__global__ void kunlun_combine_2pass(float *y, const float *tmp, const float *act_scales,
+                                     const float *w_scales, int m, int n, int ldy) {
+    __local__ __attribute__((aligned(64))) float a0[256];
+    __local__ __attribute__((aligned(64))) float a1[256];
+    __local__ __attribute__((aligned(64))) float ws[256];
+    __local__ __attribute__((aligned(64))) float sc[8];
+
+    int tid = cluster_id() * core_num() + core_id();
+    int threads = cluster_num() * core_num();
+    int chunks = (ldy + 255) >> 8;
+    int total = m * chunks;
+
+    for (int task = tid; task < total; task += threads) {
+        int row = task / chunks;
+        int col = (task - row * chunks) << 8;
+        int len = ldy - col; if (len > 256) len = 256;
+        int valid = n - col;
+        if (valid < 0) valid = 0;
+        if (valid > len) valid = len;
+
+        if (valid > 0) {
+            GM2LM(act_scales + row, sc, 4);
+            float s0 = sc[0];
+            GM2LM(act_scales + m + row, sc, 4);
+            float s1 = sc[0];
+            GM2LM(tmp + (long long)row * n + col, a0, valid * 4);
+            GM2LM(tmp + (long long)(m + row) * n + col, a1, valid * 4);
+            GM2LM(w_scales + col, ws, valid * 4);
+            int j = 0;
+            for (; j + 8 <= valid; j += 8) {
+                _x256_svmul_ls(s0, a0 + j, a0 + j);
+                _x256_svmul_ls(s1, a1 + j, a1 + j);
+                _x256_vvadd_ls(a0 + j, a1 + j, a0 + j);
+                _x256_vvmul_ls(a0 + j, ws + j, a0 + j);
+            }
+            for (; j < valid; ++j) {
+                a0[j] = (a0[j] * s0 + a1[j] * s1) * ws[j];
+            }
+        }
+        for (int j = valid; j < len; ++j) a0[j] = 0.0f;
+        LM2GM(a0, y + (long long)row * ldy + col, len * 4);
+    }
+}

@@ -160,6 +160,9 @@ struct Kernel::Impl {
     Impl * attention_range=nullptr,*attention_sd=nullptr;
     Impl * attention_sm_fast=nullptr,*attention_sm_typed=nullptr;
     Impl * attention_mm=nullptr,*attention_sm=nullptr,*attention_cp=nullptr,*attention_phase=nullptr,*attention_rope=nullptr;
+    std::vector<int32_t> rope_pos_cache;
+    int rope_dims_cache = 0;
+    float rope_fb_cache = 0.0f, rope_fs_cache = 0.0f, rope_af_cache = 0.0f;
     size_t attention_calls[4]={};
     size_t attention_host_trig=0,attention_pack_calls=0;
     std::vector<unsigned char> attention_config_cache;
@@ -322,8 +325,8 @@ int elementwise_impl(Kernel & kernel, int id, void * y, const void * a, const vo
     std::lock_guard<std::recursive_mutex> lock(mutex);
     int op=(int)operation;
     require(y && a && b && n > 0 && n <= INT_MAX/4 && width > 0 && width <= 16384 && n%width == 0);
-    require(op >= 0 && op <= 4 && (bn == n || bn == width));
-    if (op == 3) require(std::isfinite(parameter) && parameter > 0);
+    require(op >= 0 && op <= 5 && (bn == n || bn == width));
+    if (op == 3 || op == 5) require(std::isfinite(parameter) && parameter > 0);
     require(kernel.impl_->id == -1 || kernel.impl_->id == id);
     kernel.impl_->id=id;
     const char * rms_mode=std::getenv("KUNLUN_RMS_NORM");
@@ -340,10 +343,9 @@ int elementwise_impl(Kernel & kernel, int id, void * y, const void * a, const vo
     select(id); load_kernel(fn,vector_broadcast ? "kunlun-elementwise-broadcast" : "kunlun-elementwise",id);
     // Each core reads both operands of its tile before writing that same tile.
     const size_t bytes_a = (size_t)n*sizeof(float), bytes_b = (size_t)bn*sizeof(float);
-    const bool direct = options.exact_alias && (operation == ElementwiseOp::add || operation == ElementwiseOp::multiply) &&
-        width == 4096 && n == width &&
+    const bool direct = (operation == ElementwiseOp::add || operation == ElementwiseOp::multiply || operation == ElementwiseOp::scale || operation == ElementwiseOp::silu) &&
         ((uintptr_t)y | (uintptr_t)a | (uintptr_t)b) % 64 == 0 &&
-        ew_exact_or_disjoint(y,bytes_a,a,bytes_a) && ew_exact_or_disjoint(y,bytes_a,b,bytes_b);
+        ew_exact_or_disjoint(y,bytes_a,a,bytes_a) && (bn == n ? ew_exact_or_disjoint(y,bytes_a,b,bytes_b) : (y != b && ew_exact_or_disjoint(y,bytes_a,b,bytes_b)));
     if (!direct && (y == a || y == b)) {
         size_t bytes=(size_t)(y == a ? n : bn)*4;
         if (fn.alias_input_size < bytes) {
@@ -365,7 +367,7 @@ int elementwise_impl(Kernel & kernel, int id, void * y, const void * a, const vo
     for (const void * arg : {(const void *)&y,(const void *)&a,(const void *)&b}) { check(xpu_launch_argument_set(arg,8,offset)); offset+=8; }
     for (const int * arg : {&n,&width,&bn,&op}) { check(xpu_launch_argument_set(arg,4,offset)); offset+=4; }
     check(xpu_launch_argument_set(&parameter,4,offset));
-    check(xpu_launch_config(4,8));
+    check(xpu_launch_config(4,16));
     const int status = xpu_launch_async(fn.fn);
     if (!defer) { check(status); check(xpu_wait()); }
     return status;
@@ -465,6 +467,48 @@ bool swiglu(Kernel &kernel,int id,void *y,size_t y_bytes,const void *gate,size_t
        (!ua && yp<uptr+us && uptr<yp+ys && !row_disjoint(uptr,p.up_stride)))return false;
     if(kernel.impl_->id!=-1 && kernel.impl_->id!=id)return false;
     kernel.impl_->id=id;
+    const bool xdnn_sg_ok = (p.type == InputType::f32) &&
+        p.gate_stride == p.up_stride && (p.gate_stride % 4 == 0) &&
+        p.gate_stride >= p.width * 4 && p.output_stride == p.width * 4 &&
+        (!std::getenv("KUNLUN_XDNN_SWIGLU") || std::strcmp(std::getenv("KUNLUN_XDNN_SWIGLU"), "0") != 0);
+    if (xdnn_sg_ok) {
+        if (p.gate_stride == p.width * 4 && !ua && (yp >= uptr + us || uptr >= yp + ys)) {
+            select(id);
+            if (!kernel.impl_->vendor) {
+                kernel.impl_->vendor = xdnn::create_context();
+                require(kernel.impl_->vendor);
+                kernel.impl_->vendor->set_ncluster(4);
+            }
+            int total = p.width * p.rows;
+            check(xdnn::swish<float>(kernel.impl_->vendor, (const float *)gate, (float *)y, total));
+            check(xdnn::mul<float>(kernel.impl_->vendor, (const float *)y, (const float *)up, (float *)y, total));
+            if (!kernel.impl_->submit_glu) check(xpu_wait());
+            return true;
+        }
+        if (p.gate_stride > p.width * 4) {
+            select(id);
+            if (!kernel.impl_->vendor) {
+                kernel.impl_->vendor = xdnn::create_context();
+                require(kernel.impl_->vendor);
+                kernel.impl_->vendor->set_ncluster(4);
+            }
+            int stride_elems = p.gate_stride / 4;
+            int total = stride_elems * p.rows;
+            size_t need = aligned((size_t)total * 4);
+            if (kernel.impl_->scratch_size < need) {
+                release(id, kernel.impl_->scratch, kernel.impl_->scratch_size);
+                kernel.impl_->scratch = allocate(id, need);
+                kernel.impl_->scratch_size = need;
+                require(kernel.impl_->scratch);
+            }
+            float * tmp = (float *)kernel.impl_->scratch;
+            check(xdnn::swish<float>(kernel.impl_->vendor, (const float *)gate, tmp, total));
+            check(xdnn::mul<float>(kernel.impl_->vendor, tmp, (const float *)up, tmp, total));
+            check(xdnn::slice<float>(kernel.impl_->vendor, tmp, (float *)y, {p.rows, stride_elems}, {0, 0}, {p.rows, p.width}));
+            if (!kernel.impl_->submit_glu) check(xpu_wait());
+            return true;
+        }
+    }
     if(!kernel.impl_->swiglu)kernel.impl_->swiglu=new Kernel::Impl{};
     auto &fn=*kernel.impl_->swiglu;select(id);load_kernel(fn,"kunlun-swiglu",id);
     const int tile=256;
@@ -510,6 +554,7 @@ struct KVRowsPending {
     size_t status_bytes = sizeof(int);
     int launch_error = 0;
     std::function<void(bool)> commit;
+    bool wait_only = false;
 };
 
 bool set_rows_f16_impl(Kernel & kernel, int id, void * dst, size_t dst_bytes,
@@ -591,7 +636,7 @@ int rms_norm_impl(Kernel & kernel, int id, void * y, const void * input, int wid
     if (!kernel.impl_->rms_output) kernel.impl_->rms_output=new Kernel::Impl{};
     auto & first=*kernel.impl_->rms_partial; auto & second=*kernel.impl_->rms_output;
     select(id); load_kernel(first,"kunlun-rms-partial",id); load_kernel(second,"kunlun-rms-output",id);
-    size_t bytes=(size_t)width*rows*4, ps=(size_t)rows*32*4;
+    size_t bytes=(size_t)width*rows*4, ps=(size_t)rows*64*4;
     if (first.scratch_size < ps) { release(id,first.scratch,first.scratch_size); first.scratch=allocate(id,ps); first.scratch_size=ps; }
     require(first.scratch);
     const bool ordered = options.ordered_rms && width == 4096 && rows == 1 &&
@@ -606,7 +651,7 @@ int rms_norm_impl(Kernel & kernel, int id, void * y, const void * input, int wid
     size_t offset=0;
     for (const void * arg : {(const void *)&x,(const void *)&partials}) { check(xpu_launch_argument_set(arg,8,offset)); offset+=8; }
     for (const int * arg : {&width,&rows}) { check(xpu_launch_argument_set(arg,4,offset)); offset+=4; }
-    check(xpu_launch_config(4,8));
+    check(xpu_launch_config(4,16));
     int status = xpu_launch_async(first.fn);
     // Both stages use the same ordered CL stream. Keep the final drain.
     if (!status && !ordered) status = xpu_wait();
@@ -616,7 +661,7 @@ int rms_norm_impl(Kernel & kernel, int id, void * y, const void * input, int wid
     for (const void * arg : {(const void *)&y,(const void *)&x,(const void *)&partials}) { check(xpu_launch_argument_set(arg,8,offset)); offset+=8; }
     for (const int * arg : {&width,&rows}) { check(xpu_launch_argument_set(arg,4,offset)); offset+=4; }
     check(xpu_launch_argument_set(&epsilon,4,offset));
-    check(xpu_launch_config(4,8));
+    check(xpu_launch_config(4,16));
     status = xpu_launch_async(second.fn);
     if (!defer) { check(status); check(xpu_wait()); }
     return status;
@@ -773,7 +818,7 @@ bool native_q4_matmul(NativeQ4Workspace & workspace, int id, void * y, const voi
 namespace {
 bool large_pp_enabled() {
     const char *mode=std::getenv("KUNLUN_LARGE_PP");
-    return mode && !std::strcmp(mode,"1");
+    return !mode || std::strcmp(mode,"0") != 0;
 }
 }
 void row_pair_join(Kernel & kernel,int id,void * y0,void * y1,const void * local,const void * remote,
@@ -792,6 +837,8 @@ static const char * kunlun_default_on(const char * name) {
     return setting ? setting : "1";
 }
 
+namespace { void m1_note_kv_invalidation(int id);
+void m1_note_sdnn_clobber(int id); }
 #include "q4-common.inc"
 #include "get-rows.inc"
 #include "get-rows-f32.inc"
@@ -799,6 +846,7 @@ static const char * kunlun_default_on(const char * name) {
 #include "attention.inc"
 #include "kv-max.inc"
 #include "flash.inc"
+#include "m1-decode.inc"
 
 Statistics statistics() { return {{matmuls[0].load(),matmuls[1].load()},peer_copies.load(),peer_bytes.load()}; }
 const char * version() { return "0.7.12"; }

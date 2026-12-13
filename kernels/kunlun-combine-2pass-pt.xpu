@@ -1,0 +1,85 @@
+#include "xpu/kernel/cluster_header.h"
+#include "xpu/kernel/simd.h"
+
+__global__ void kunlun_combine_2pass_pt(float *y, const float *tmp, const float *row_max,
+                                        const float *w_scales, int m, int n, int ldy, int per_row) {
+    // 8 col-strips x 8 row-groups = 64 cores when m >= 64, m <= 512, n == ldy, n <= 6144, (n % 64 == 0)
+    // Max strip width = 6144 / 8 = 768 floats (3072 B). LM = 3 * 3072 + 2048 = 11.2 KB < 16 KB!
+    __local__ __attribute__((aligned(64))) float a0[768];
+    __local__ __attribute__((aligned(64))) float a1[768];
+    __local__ __attribute__((aligned(64))) float ws[768];
+    __local__ __attribute__((aligned(64))) float rmax_lm[512];
+
+    const int tid = cluster_id() * core_num() + core_id();
+    const int threads = cluster_num() * core_num();
+    const float K_LO = 2.0f / 32767.0f;
+    const float K_HI = 256.0f / 32767.0f;
+
+    if (!per_row) {
+        GM2LM(row_max, rmax_lm, 4);
+    } else if (m <= 512) {
+        GM2LM(row_max, rmax_lm, m * 4);
+    }
+
+    if (m >= 64 && m <= 512 && n == ldy && n <= 6144 && (n & 63) == 0 && threads == 64) {
+        const int rg = tid >> 3;   // 0..7 (8 row groups)
+        const int cs = tid & 7;    // 0..7 (8 col strips)
+        const int sw = n >> 3;     // 256 (N=2048), 512 (N=4096), 688 (N=5504)
+        const int col = cs * sw;
+        const int rows_per_rg = m >> 3;
+        const int r0 = rg * rows_per_rg;
+        const int r1 = (rg == 7) ? m : (r0 + rows_per_rg);
+        const int bytes = sw * 4;
+
+        GM2LM(w_scales + col, ws, bytes);
+        for (int row = r0; row < r1; ++row) {
+            float rm = per_row ? rmax_lm[row] : rmax_lm[0];
+            const float s0 = rm * K_HI;
+            const float s1 = rm * K_LO;
+            GM2LM(tmp + (long long)row * n + col, a0, bytes);
+            GM2LM(tmp + (long long)(m + row) * n + col, a1, bytes);
+            for (int j = 0; j < sw; j += 8) {
+                _x256_svmul_ls(s0, a0 + j, a0 + j);
+                _x256_svmul_ls(s1, a1 + j, a1 + j);
+                _x256_vvadd_ls(a0 + j, a1 + j, a0 + j);
+                _x256_vvmul_ls(a0 + j, ws + j, a0 + j);
+            }
+            LM2GM(a0, y + (long long)row * ldy + col, bytes);
+        }
+        return;
+    }
+
+    const int chunks = (ldy + 255) >> 8;
+    const int total = m * chunks;
+    for (int task = tid; task < total; task += threads) {
+        int row = task / chunks;
+        int col = (task - row * chunks) << 8;
+        int len = ldy - col; if (len > 256) len = 256;
+        int valid = n - col;
+        if (valid < 0) valid = 0;
+        if (valid > len) valid = len;
+        if (valid > 0) {
+            float rm = per_row ? (row < 512 ? rmax_lm[row] : 0.0f) : rmax_lm[0];
+            if (per_row && row >= 512) {
+                __local__ float tmp_rm[4];
+                GM2LM(row_max + row, tmp_rm, 4);
+                rm = tmp_rm[0];
+            }
+            const float s0 = rm * K_HI;
+            const float s1 = rm * K_LO;
+            GM2LM(tmp + (long long)row * n + col, a0, valid * 4);
+            GM2LM(tmp + (long long)(m + row) * n + col, a1, valid * 4);
+            GM2LM(w_scales + col, ws, valid * 4);
+            int j = 0;
+            for (; j + 8 <= valid; j += 8) {
+                _x256_svmul_ls(s0, a0 + j, a0 + j);
+                _x256_svmul_ls(s1, a1 + j, a1 + j);
+                _x256_vvadd_ls(a0 + j, a1 + j, a0 + j);
+                _x256_vvmul_ls(a0 + j, ws + j, a0 + j);
+            }
+            for (; j < valid; ++j) a0[j] = (a0[j] * s0 + a1[j] * s1) * ws[j];
+        }
+        for (int j = valid; j < len; ++j) a0[j] = 0.0f;
+        LM2GM(a0, y + (long long)row * ldy + col, len * 4);
+    }
+}

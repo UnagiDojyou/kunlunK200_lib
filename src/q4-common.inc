@@ -6,11 +6,36 @@ size_t common_q4_size(int k, int n) {
     if (!common_q4_supported(k,n)) return 0;
     return common_q4::describe(k,n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor).payload_bytes;
 }
+static bool w8_pp_enabled() {
+    const char * s = std::getenv("KUNLUN_W8_PP");
+    return !s || std::strcmp(s, "0") != 0;
+}
+static bool w8_pt_enabled() {
+    const char * s = std::getenv("KUNLUN_W8_PT");
+    return !s || std::strcmp(s, "0") != 0;
+}
+static bool w8_needs_perrow(int k) {
+    const char * s = std::getenv("KUNLUN_W8_PERROW");
+    if (s && std::strcmp(s, "down") == 0) return k == 5504;
+    if (s && std::strcmp(s, "none") == 0) return false;
+    return true;
+}
+static bool v7_gemv_enabled() {
+    const char * s = std::getenv("KUNLUN_V7_GEMV");
+    return !s || std::strcmp(s, "0") != 0;
+}
+static bool v7_weight_eligible(int k, int n) {
+    return v7_gemv_enabled() && n <= 16384 && n >= 64 && (n % 64) == 0 && k >= 32 && (k % 32) == 0;
+}
 struct CommonQ4Weight::Impl {
     CommonQ4Info info;
     std::unique_ptr<Buffer> owned;
     void * storage;
     bool ready = false;
+    std::unique_ptr<Buffer> w8_data, w8_scales;
+    bool w8_ready = false;
+    bool v7_ready = false;
+    bool v7_super96 = false;
     CommonQ4WeightStatistics stats{};
 };
 CommonQ4Weight::CommonQ4Weight(int id, int k, int n, void * storage, size_t bytes): impl_(new Impl{}) {
@@ -29,24 +54,142 @@ CommonQ4Weight::~CommonQ4Weight() {
 CommonQ4Info CommonQ4Weight::info() const { return impl_->info; }
 void * CommonQ4Weight::data() const { return impl_->storage; }
 CommonQ4WeightStatistics CommonQ4Weight::statistics() const { std::lock_guard<std::recursive_mutex> lock(mutex); return impl_->stats; }
+bool CommonQ4Weight::v7_ready() const { return impl_ && impl_->ready && impl_->v7_ready; }
+bool CommonQ4Weight::v7_super96() const { return impl_ && impl_->v7_super96; }
 void CommonQ4Weight::upload(const void * raw, size_t bytes) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     auto & s=*impl_; auto a=s.info;
     require(raw && bytes == (size_t)a.n*((a.k+31)/32)*18);
     auto begin=std::chrono::steady_clock::now();
-    common_q4::Pack packed((const unsigned char *)raw,bytes,a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor,false);
-    s.stats.pack_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
-    select(a.device); check(xpu_wait()); begin=std::chrono::steady_clock::now();
-    check(xpu_memcpy(s.storage,packed.bytes.data(),a.payload_bytes,XPU_HOST_TO_DEVICE)); check(xpu_wait());
-    s.stats.upload_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
-    ++s.stats.uploads; s.stats.upload_bytes+=a.payload_bytes; s.ready=true;
+    s.v7_ready = false; s.v7_super96 = false;
+    if (v7_weight_eligible(a.k, a.n)) {
+        const int nt = a.n / 64, kb = a.k / 32;
+        const bool super96 = (a.k == 4096 && (nt % 2) == 0);
+        const size_t w_half = (size_t)nt * kb * 512;
+        const size_t s_half = (size_t)nt * kb * 64;
+        const size_t total_v7 = 2 * w_half + 2 * s_half;
+        require(total_v7 <= a.payload_bytes);
+        std::vector<int8_t> v7buf(total_v7, 0);
+        int8_t * w_base[2] = { v7buf.data(), v7buf.data() + w_half + s_half };
+        uint16_t * s_base[2] = { (uint16_t *)(v7buf.data() + w_half), (uint16_t *)(v7buf.data() + 2 * w_half + s_half) };
+        const auto * src_raw = (const unsigned char *)raw;
+        auto pack_chunk = [&](int port, size_t blk_off, int cnt, const int * tiles, const int * kbs) {
+            int8_t * wdst = w_base[port] + blk_off * 512;
+            uint16_t * sdst = s_base[port] + blk_off * 32;
+            int8_t qv[32];
+            for (int b = 0; b < cnt; ++b) {
+                int gtile = tiles[b], bi = kbs[b];
+                for (int c = 0; c < 32; ++c) {
+                    int col = gtile * 64 + port * 32 + c;
+                    int bank = c & 15, hi16 = c >> 4;
+                    const unsigned char * blk = src_raw + ((size_t)col * kb + bi) * 18;
+                    uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+                    sdst[(size_t)b * 32 + c] = dh;
+                    for (int j = 0; j < 16; ++j) {
+                        qv[j]      = (int8_t)((blk[2 + j] & 15) - 8);
+                        qv[j + 16] = (int8_t)((blk[2 + j] >> 4) - 8);
+                    }
+                    int8_t * row_dst = wdst + (size_t)bank * (cnt * 32) + b * 32;
+                    for (int p = 0; p < 16; ++p) {
+                        row_dst[(hi16 * 8 + (p >> 1)) * 2 + (p & 1)] =
+                            (int8_t)((qv[p * 2] & 15) | ((qv[p * 2 + 1] & 15) << 4));
+                    }
+                }
+            }
+        };
+        int t_arr[96], k_arr[96];
+        if (super96) {
+            for (int pair = 0; pair < nt / 2; ++pair) {
+                int tA = pair * 2, tB = tA + 1;
+                size_t base_blk = (size_t)tA * 128;
+                for (int b = 0; b < 96; ++b) { t_arr[b] = tA; k_arr[b] = b; }
+                for (int port = 0; port < 2; ++port) pack_chunk(port, base_blk + 0, 96, t_arr, k_arr);
+                for (int b = 0; b < 32; ++b) { t_arr[b] = tA; k_arr[b] = 96 + b; }
+                for (int b = 0; b < 64; ++b) { t_arr[32 + b] = tB; k_arr[32 + b] = b; }
+                for (int port = 0; port < 2; ++port) pack_chunk(port, base_blk + 96, 96, t_arr, k_arr);
+                for (int b = 0; b < 64; ++b) { t_arr[b] = tB; k_arr[b] = 64 + b; }
+                for (int port = 0; port < 2; ++port) pack_chunk(port, base_blk + 192, 64, t_arr, k_arr);
+            }
+        } else {
+            int cb = (kb <= 96) ? kb : ((kb + 1) / 2);
+            if (cb > 96) cb = 96;
+            for (int gtile = 0; gtile < nt; ++gtile) {
+                for (int kb0 = 0; kb0 < kb; kb0 += cb) {
+                    int cnt = std::min(cb, kb - kb0);
+                    for (int b = 0; b < cnt; ++b) { t_arr[b] = gtile; k_arr[b] = kb0 + b; }
+                    size_t blk_off = (size_t)gtile * kb + kb0;
+                    for (int port = 0; port < 2; ++port) pack_chunk(port, blk_off, cnt, t_arr, k_arr);
+                }
+            }
+        }
+        s.stats.pack_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        select(a.device); check(xpu_wait()); begin=std::chrono::steady_clock::now();
+        check(xpu_memcpy(s.storage,v7buf.data(),total_v7,XPU_HOST_TO_DEVICE)); check(xpu_wait());
+        s.stats.upload_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        ++s.stats.uploads; s.stats.upload_bytes+=total_v7; s.ready=true;
+        s.v7_ready = true; s.v7_super96 = super96;
+    } else {
+        common_q4::Pack packed((const unsigned char *)raw,bytes,a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor,false);
+        s.stats.pack_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        select(a.device); check(xpu_wait()); begin=std::chrono::steady_clock::now();
+        check(xpu_memcpy(s.storage,packed.bytes.data(),a.payload_bytes,XPU_HOST_TO_DEVICE)); check(xpu_wait());
+        s.stats.upload_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        ++s.stats.uploads; s.stats.upload_bytes+=a.payload_bytes; s.ready=true;
+    }
+    s.w8_ready = false;
+    if (w8_pp_enabled() && a.k % 32 == 0) {
+        const int blocks = a.k / 32;
+        std::vector<int8_t> w8((size_t)a.n * a.k);
+        std::vector<float> ws(a.n, 0.0f);
+        std::vector<float> row_f(a.k);
+        const auto * src_raw = (const unsigned char *)raw;
+        for (int r = 0; r < a.n; ++r) {
+            float rmax = 0.0f;
+            for (int b = 0; b < blocks; ++b) {
+                const auto * blk = src_raw + ((size_t)r * blocks + b) * 18;
+                unsigned h = blk[0] | ((unsigned)blk[1] << 8);
+                int exp = (h >> 10) & 31;
+                float d = (exp == 0 && (h & 1023) == 0) ? 0.0f :
+                    std::ldexp(float((h & 1023) + (exp ? 1024 : 0)), exp ? exp - 25 : -24);
+                if (h & 32768) d = -d;
+                float * dst_f = row_f.data() + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    int lo = (blk[2 + j] & 15) - 8;
+                    int hi = (blk[2 + j] >> 4) - 8;
+                    float v0 = lo * d, v1 = hi * d;
+                    dst_f[j] = v0; dst_f[j + 16] = v1;
+                    float a0 = v0 < 0 ? -v0 : v0, a1 = v1 < 0 ? -v1 : v1;
+                    if (a0 > rmax) rmax = a0;
+                    if (a1 > rmax) rmax = a1;
+                }
+            }
+            float sc = rmax > 0.0f ? (rmax / 127.0f) : 0.0f;
+            float inv = rmax > 0.0f ? (127.0f / rmax) : 0.0f;
+            ws[r] = sc;
+            int8_t * dst_q = w8.data() + (size_t)r * a.k;
+            for (int j = 0; j < a.k; ++j) {
+                float v = row_f[j] * inv;
+                int qv = (int)(v + (v >= 0.0f ? 0.5f : -0.5f));
+                if (qv > 127) qv = 127;
+                if (qv < -127) qv = -127;
+                dst_q[j] = (int8_t)qv;
+            }
+        }
+        select(a.device);
+        s.w8_data.reset(new Buffer(a.device, aligned(w8.size())));
+        s.w8_scales.reset(new Buffer(a.device, aligned(ws.size() * sizeof(float))));
+        check(xpu_memcpy(s.w8_data->data(), w8.data(), w8.size(), XPU_HOST_TO_DEVICE));
+        check(xpu_memcpy(s.w8_scales->data(), ws.data(), ws.size() * sizeof(float), XPU_HOST_TO_DEVICE));
+        check(xpu_wait());
+        s.w8_ready = true;
+    }
 }
 
 namespace {
 struct CommonActivationStorage {
     std::unique_ptr<Buffer> quant, scale;
     uint64_t epoch=0;
-    bool valid=false, profile=false;
+    bool valid=false, profile=false, w8_pp=false, w8_perrow=false, v7_m1=false;
     CommonQ4ActivationStatistics stats{};
     CommonActivationStorage() {
         const char * p=std::getenv("KUNLUN_Q4_ACT_PROFILE"); profile=p && !std::strcmp(p,"1");
@@ -78,7 +221,9 @@ struct CommonQ4Workspace::Impl {
     bool crop_only=false,crop_running=false;
     std::function<void()> pending;
     int tp_pair_glu_gate=-1;
-    Kernel::Impl programs[52];
+    Kernel::Impl programs[64];
+    xdnn::Context * w8_vendor = nullptr;
+    std::unique_ptr<Buffer> w8_tmp, w8_d127, w8_d1, w8_q16, w8_dmax, w8_abs, w8_inv, w8_norm;
     CommonQ4TPStatistics tp_stats{};
     std::unique_ptr<Buffer> tp_peer,tp_status;
     CommonQ4PairStatistics pair_stats{};
@@ -103,6 +248,7 @@ CommonQ4Workspace::~CommonQ4Workspace() {
         select(impl_->id); check(xpu_wait());
         for (auto & p : impl_->programs) if (p.code) check(xpu_free(p.code));
     }
+    if (impl_->w8_vendor) { select(impl_->id); xdnn::destroy_context(impl_->w8_vendor); impl_->w8_vendor = nullptr; }
     delete impl_;
 }
 CommonQ4Quantization CommonQ4Workspace::quantization() const {
@@ -352,8 +498,147 @@ void common_gemm(CommonQ4Workspace::Impl & s, void * y, const CommonQ4Info & a, 
 }
 
 namespace {
+void ensure_w8_vendor(CommonQ4Workspace::Impl & s, int id) {
+    select(id);
+    if (!s.w8_vendor) {
+        s.w8_vendor = xdnn::create_context();
+        require(s.w8_vendor);
+        s.w8_vendor->set_ncluster(4);
+    }
+    if (!s.w8_d127) {
+        s.w8_d127.reset(new Buffer(id, 256));
+        float raw[16]; for (int i = 0; i < 16; ++i) raw[i] = 127.0f;
+        check(xpu_memcpy(s.w8_d127->data(), raw, sizeof(raw), XPU_HOST_TO_DEVICE));
+        check(xpu_wait());
+    }
+    if (!s.w8_d1) {
+        s.w8_d1.reset(new Buffer(id, 256));
+        float raw[16]; for (int i = 0; i < 16; ++i) raw[i] = 1.0f;
+        check(xpu_memcpy(s.w8_d1->data(), raw, sizeof(raw), XPU_HOST_TO_DEVICE));
+        check(xpu_wait());
+    }
+}
+void launch_w8_xdnn(CommonQ4Workspace::Impl & s, int id, void * q, void * sc_rmax, const void * input, int m, int k, bool per_row) {
+    ensure_w8_vendor(s, id);
+    int total = m * k;
+    native_reserve(s.w8_q16, id, aligned((size_t)total * 2));
+    void * q16 = s.w8_q16->data();
+    void * d1 = s.w8_d1->data();
+    void * q_hi = q;
+    void * q_lo = (char *)q + total;
+    if (per_row) {
+        native_reserve(s.w8_abs, id, aligned((size_t)total * 4));
+        native_reserve(s.w8_norm, id, aligned((size_t)total * 4));
+        native_reserve(s.w8_inv, id, aligned((size_t)m * 4 + 64));
+        void * x_abs = s.w8_abs->data();
+        void * x_norm = s.w8_norm->data();
+        void * inv = s.w8_inv->data();
+        check(xdnn::abs<float>(s.w8_vendor, (const float *)input, (float *)x_abs, total));
+        check(xdnn::reduce_max<float>(s.w8_vendor, (const float *)x_abs, (float *)sc_rmax, {m, k}, {1}));
+        check(xdnn::scale<float>(s.w8_vendor, (const float *)sc_rmax, (float *)sc_rmax, m, false, 1.0f, 1e-12f));
+        check(xdnn::reciprocal<float>(s.w8_vendor, (const float *)sc_rmax, (float *)inv, m));
+        check(xdnn::broadcast_mul<float>(s.w8_vendor, (const float *)input, (const float *)inv, (float *)x_norm, {m, k}, {m, 1}));
+        check(xdnn::quantization<float, short>(s.w8_vendor, (const float *)x_norm, (short *)q16, total, (const float *)d1));
+    } else {
+        check(xdnn::findmax<float>(s.w8_vendor, (const float *)input, (float *)sc_rmax, total));
+        check(xdnn::quantization<float, short>(s.w8_vendor, (const float *)input, (short *)q16, total, (const float *)sc_rmax));
+    }
+    native_launch(common_program(s, 54, "kunlun-split-i16-to-2xi8"),
+        {native_arg(q_hi), native_arg(q_lo), native_arg(sc_rmax), native_arg(q16), native_arg(d1), native_arg(total)}, 16);
+}
 bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Info & a, const CommonQ4Weight::Impl & w,
                     const void * input, int m, InputType type, const CommonQ4ActivationLease::Impl * prepared=nullptr) {
+    if (m == 1 && w.v7_ready && type == InputType::f32 &&
+        (!prepared || (prepared->storage && prepared->storage->v7_m1))) {
+        select(id);
+        void * aq = nullptr, * as = nullptr;
+        int k_val = a.k, n_val = a.n, one = 1;
+        if (prepared) {
+            aq = const_cast<void *>(prepared->chunks[0].values);
+            as = const_cast<void *>(prepared->chunks[0].scales);
+        } else {
+            native_reserve(s.activation->quant, id, aligned((size_t)a.k + 256));
+            native_reserve(s.activation->scale, id, aligned((size_t)(a.k / 32) * 4 + 256));
+            aq = s.activation->quant->data();
+            as = s.activation->scale->data();
+            native_launch(common_program(s, 57, "kunlun-m1-quant-q8"),
+                {native_arg(aq), native_arg(as), native_arg(input), native_arg(k_val)}, 16);
+        }
+        void * z = nullptr; const void * W0 = w.storage;
+        if (w.v7_super96) {
+            native_launch(common_program(s, 58, "kunlun-q4-q8-gemv-super96", true),
+                {native_arg(y), native_arg(z), native_arg(z), native_arg(W0), native_arg(z), native_arg(z),
+                 native_arg(aq), native_arg(as), native_arg(one), native_arg(n_val)}, 8);
+        } else {
+            native_launch(common_program(s, 59, "kunlun-q4-q8-gemv-gen", true),
+                {native_arg(y), native_arg(z), native_arg(z), native_arg(W0), native_arg(z), native_arg(z),
+                 native_arg(aq), native_arg(as), native_arg(one), native_arg(n_val), native_arg(k_val)}, 8);
+        }
+        if (s.submit_only) {
+            s.pending = [&s, id]() {
+                if (s.post_only) { s.post_pending = true; return; }
+                select(id); check(xpu_wait());
+            };
+        } else {
+            check(xpu_wait());
+        }
+        s.last_rows = 1; s.last_kp = a.k; s.last_components = 1;
+        ++s.stats.calls; ++matmuls[id];
+        return true;
+    }
+    if (w8_pp_enabled() && m >= 2 && type == InputType::f32 && w.w8_ready &&
+        (!prepared || (prepared->storage && prepared->storage->w8_pp))) {
+        select(id);
+        ensure_w8_vendor(s, id);
+        void * q = nullptr;
+        void * sc = nullptr;
+        bool use_pt = w8_pt_enabled() && ((m * a.k) % 4 == 0);
+        int per_row_flag = w8_needs_perrow(a.k) ? 1 : 0;
+        if (prepared) {
+            q = const_cast<void *>(prepared->chunks[0].values);
+            sc = const_cast<void *>(prepared->chunks[0].scales);
+            per_row_flag = prepared->storage->w8_perrow ? 1 : 0;
+        } else {
+            native_reserve(s.activation->quant, id, aligned((size_t)2 * m * a.k));
+            native_reserve(s.activation->scale, id, aligned((size_t)2 * m * 4 + 64));
+            q = s.activation->quant->data();
+            sc = s.activation->scale->data();
+            if (use_pt) {
+                launch_w8_xdnn(s, id, q, sc, input, m, a.k, per_row_flag != 0);
+            } else {
+                native_launch(common_program(s, 52, "kunlun-quant-2pass-i8"),
+                    {native_arg(q), native_arg(sc), native_arg(input), native_arg(m), native_arg(a.k)}, 16);
+            }
+        }
+        int ldy = s.tp_padded_output ? a.np : a.n;
+        native_reserve(s.w8_tmp, id, aligned((size_t)2 * m * a.n * 4));
+        void * tmp = s.w8_tmp->data();
+        const float * d127 = (const float *)s.w8_d127->data();
+        m1_note_sdnn_clobber(s.id); check(xdnn::fc<int8_t, int8_t, float, int8_t>(
+            s.w8_vendor, (const int8_t *)q, (const int8_t *)w.w8_data->data(), (float *)tmp,
+            2 * m, a.n, a.k, false, true, d127, d127, nullptr));
+        const void * ws = w.w8_scales->data();
+        if (use_pt) {
+            native_launch(common_program(s, 55, "kunlun-combine-2pass-pt"),
+                {native_arg(y), native_arg(tmp), native_arg(sc), native_arg(ws),
+                 native_arg(m), native_arg(a.n), native_arg(ldy), native_arg(per_row_flag)}, 16);
+        } else {
+            native_launch(common_program(s, 53, "kunlun-combine-2pass"),
+                {native_arg(y), native_arg(tmp), native_arg(sc), native_arg(ws),
+                 native_arg(m), native_arg(a.n), native_arg(ldy)}, 16);
+        }
+        if (s.submit_only) {
+            s.pending = [&s, id]() {
+                if (s.post_only) { s.post_pending = true; return; }
+                select(id); check(xpu_wait());
+            };
+        } else {
+            check(xpu_wait());
+        }
+        s.last_rows = m; s.last_kp = a.k; s.last_components = 2;
+        ++s.stats.calls; ++matmuls[id];
+        return true;
+    }
     int bytes=type==InputType::f16?2:4,dtype=bytes==2;
     size_t chunk_index=0;
     for (int first=0;first<m;) {
@@ -412,7 +697,7 @@ bool common_q4_submit_shared(CommonQ4Workspace & work,int id,void * y,const Comm
     auto & s=*work.impl_;auto a=weight.info();
     if(s.pending || s.preparing || s.post_pending || s.crop_pending || s.crop_running || lease.chunks()!=1 || (a.k!=a.kp && !(s.tp_mode && a.k==5504 && a.kp==5632 && a.n==4096)))return false;
     auto c=lease.chunk(0);
-    if(c.rows!=c.padded_rows || (c.rows!=1 && c.rows!=8 && c.rows!=32 && c.rows!=64 && c.rows!=128))return false;
+    if(c.rows!=c.padded_rows || (c.rows!=1 && c.rows!=8 && c.rows!=32 && c.rows!=64 && c.rows!=128 && !(w8_pp_enabled() && c.rows>=2)))return false;
     s.submit_only=true;
     bool ok=common_q4_matmul_shared(work,id,y,weight,lease,generation);
     s.submit_only=false;
@@ -432,7 +717,7 @@ bool common_q4_prepare_submit(CommonQ4Workspace & work,int id,const void * input
                               uint64_t generation,CommonQ4ActivationLease & lease) {
     std::lock_guard<std::recursive_mutex> lock(mutex);auto & s=*work.impl_;
     if(s.pending || s.preparing || s.post_pending || s.crop_pending || s.crop_running || s.activation->profile ||
-       (m!=1 && m!=8 && m!=32 && m!=64 && m!=128) || !common_q4_supported(k,1) || k%256 ||
+       (m!=1 && m!=8 && m!=32 && m!=64 && m!=128 && !(w8_pp_enabled() && m>=2)) || !common_q4_supported(k,1) || (k%256 && !(w8_pp_enabled() && m>=2 && k%32==0)) ||
        (uintptr_t)input%64)return false;
     s.prepare_only=true;bool ok=common_q4_prepare(work,id,input,k,m,InputType::f32,generation,lease);s.prepare_only=false;
     s.preparing=ok;return ok;
@@ -474,7 +759,7 @@ bool common_q4_tp_submit_padded(CommonQ4Workspace & work,int id,void * y,const C
     const auto a=weight.info();
     const auto chunk=lease.chunk(0);
     if (a.k!=4096 || a.n!=5504 || a.np!=5632 || !y || (uintptr_t)y%64 ||
-        lease.chunks()!=1 || (chunk.rows!=1 && chunk.rows!=128)) return false;
+        lease.chunks()!=1 || (chunk.rows!=1 && chunk.rows!=128 && !(w8_pp_enabled() && chunk.rows>=2))) return false;
     s.tp_padded_output=true;
     const bool ok=common_q4_tp_submit(work,id,y,weight,lease,generation);
     s.tp_padded_output=false;

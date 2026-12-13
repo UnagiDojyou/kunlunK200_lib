@@ -109,6 +109,28 @@ bool tp_quant_status(CommonQ4Workspace::Impl &s,bool synchronous=false) {
 bool common_q4_tp_prepare_global(CommonQ4Workspace & work0,CommonQ4Workspace & work1,
         const void * input0,const void * input1,int k,int m,uint64_t generation,
         CommonQ4ActivationLease & lease0,CommonQ4ActivationLease & lease1,bool parallel) {
+    if (m == 1 && v7_gemv_enabled() && k % 32 == 0) {
+        return common_q4_prepare(work0, 0, input0, k, 1, InputType::f32, generation, lease0) &&
+               common_q4_prepare(work1, 1, input1, k, 1, InputType::f32, generation, lease1);
+    }
+    if (w8_pp_enabled() && m >= 2 && k % 32 == 0) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        CommonQ4Workspace * ws[2] = {&work0, &work1};
+        CommonQ4ActivationLease * ls[2] = {&lease0, &lease1};
+        const void * xs[2] = {input0, input1};
+        for (int d = 0; d < 2; ++d) {
+            auto & s = *ws[d]->impl_;
+            s.prepare_only = true;
+            bool ok = common_q4_prepare(*ws[d], d, xs[d], k, m, InputType::f32, generation, *ls[d]);
+            s.prepare_only = false;
+            if (!ok) {
+                for (int j = 0; j < d; ++j) { select(j); check(xpu_wait()); }
+                return false;
+            }
+        }
+        for (int d = 0; d < 2; ++d) { select(d); check(xpu_wait()); }
+        return true;
+    }
     std::lock_guard<std::recursive_mutex> lock(mutex);
     const char * attn=kunlun_default_on("GGML_KUNLUN_TP_ATTENTION");
     bool wo=attn && !std::strcmp(attn,"1") && k==2048;

@@ -1,22 +1,25 @@
 #include "xpu/kernel/cluster_header.h"
+#include "xpu/kernel/simd.h"
 #include "xpu/kernel/math.h"
 
 __global__ void kunlun_rms_output(float * y, const float * x, const float * partials,
                                   int width, int rows, float epsilon) {
-    __local__ float values[128];
-    __local__ float output[128];
-    __local__ float sums[32];
-    int tid=cluster_id()*core_num()+core_id();
-    int threads=cluster_num()*core_num();
-    for (int row=0;row<rows;++row) {
-        GM2LM(partials+row*threads,sums,threads*4);
-        float sum=0; for (int j=0;j<threads;++j) sum+=sums[j];
-        float scale=1.0f/sqrt(sum/width+epsilon);
-        for (int base=tid*128;base<width;base+=threads*128) {
-            int len=width-base; if (len>128) len=128;
-            GM2LM(x+row*width+base,values,len*4);
-            for (int j=0;j<len;++j) output[j]=values[j]*scale;
-            LM2GM(output,y+row*width+base,len*4);
+    __local__ __attribute__((aligned(64))) float values[256];
+    __local__ __attribute__((aligned(64))) float output[256];
+    __local__ __attribute__((aligned(64))) float sums[64];
+    int tid = cluster_id() * core_num() + core_id();
+    int threads = cluster_num() * core_num();
+    for (int row = 0; row < rows; ++row) {
+        GM2LM(partials + row * threads, sums, threads * 4);
+        float sum = 0.0f; for (int j = 0; j < threads; ++j) sum += sums[j];
+        float scale = 1.0f / sqrt(sum / width + epsilon);
+        for (int base = tid * 256; base < width; base += threads * 256) {
+            int len = width - base; if (len > 256) len = 256;
+            GM2LM(x + (long long)row * width + base, values, len * 4);
+            int j = 0;
+            for (; j + 8 <= len; j += 8) _x256_svmul_ls(scale, values + j, output + j);
+            for (; j < len; ++j) output[j] = values[j] * scale;
+            LM2GM(output, y + (long long)row * width + base, len * 4);
         }
     }
 }

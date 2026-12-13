@@ -71,7 +71,7 @@ KVMaxCache::~KVMaxCache(){std::lock_guard<std::recursive_mutex>lock(mutex);auto 
 void kv_max_invalidate(int id,void *ptr,size_t n){
  std::lock_guard<std::recursive_mutex>lock(mutex);if(!n)return;uintptr_t p=(uintptr_t)ptr;
  auto &m=kv_registry();auto it=m.lower_bound({id,p});if(it!=m.begin()){auto prev=it;--prev;if(prev->second->id==id&&(uintptr_t)prev->second->data+prev->second->bytes>p)it=prev;}
- for(;it!=m.end()&&it->first.first==id&&it->first.second<p+n;++it){auto *r=it->second;uintptr_t q=(uintptr_t)r->data;if(p>=q+r->bytes)continue;size_t lo=std::max(p,q)-q,hi=std::min(p+n,q+r->bytes)-q;int rowbytes=r->features*2;int a=lo/rowbytes,b=(hi+rowbytes-1)/rowbytes;if(r->pending>=a&&r->pending<b)r->pending=-1;r->add_dirty(a,b);r->event("write",a,b);++kv_stats[id].invalidations;}
+ for(;it!=m.end()&&it->first.first==id&&it->first.second<p+n;++it){auto *r=it->second;uintptr_t q=(uintptr_t)r->data;if(p>=q+r->bytes)continue;size_t lo=std::max(p,q)-q,hi=std::min(p+n,q+r->bytes)-q;int rowbytes=r->features*2;int a=lo/rowbytes,b=(hi+rowbytes-1)/rowbytes;if(r->pending>=a&&r->pending<b)r->pending=-1;r->add_dirty(a,b);r->event("write",a,b);++kv_stats[id].invalidations; m1_note_kv_invalidation(id);}
 }
 void kv_max_zero(int id,void *ptr,size_t n){
  std::lock_guard<std::recursive_mutex>lock(mutex);if(!n)return;kv_max_invalidate(id,ptr,n);uintptr_t p=(uintptr_t)ptr;size_t largest=0;
@@ -94,6 +94,38 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
   for(size_t i=0;i<count;++i)require(targets[i]>=0&&targets[i]<r->rows);
   if(!std::is_sorted(targets,targets+count)){std::vector<int64_t>sorted(targets,targets+count);std::sort(sorted.begin(),sorted.end());if(std::adjacent_find(sorted.begin(),sorted.end())!=sorted.end())return false;}
   else if(std::adjacent_find(targets,targets+count)!=targets+count)return false;
+ }
+ const char *fast_kv_env=std::getenv("KUNLUN_FAST_KV_CAST");
+ if((!fast_kv_env||std::strcmp(fast_kv_env,"0")!=0)&&p.rows>=8&&p.source_bytes==4&&
+    p.source_stride[1]==p.width*4&&p.destination_stride[0]==p.width*2&&
+    targets[0]>=0&&targets[count-1]<r->rows){
+  bool contig=true;
+  for(size_t i=0;i<count;++i)if(targets[i]!=targets[0]+(int64_t)i){contig=false;break;}
+  if(contig){
+   select(id);
+   r->ensure_engine();
+   auto &e=*r->engine;
+   if(!e.vendor){e.vendor=xdnn::create_context();require(e.vendor);e.vendor->set_ncluster(4);}
+   void *dst_ptr=(char*)dst+(size_t)targets[0]*(size_t)p.destination_stride[0];
+   int rc=xdnn::cast<float,float16>(e.vendor,(const float*)src,(float16*)dst_ptr,p.rows*p.width);
+   for(size_t i=0;i<count;++i)r->zero[targets[i]]=0;
+   int lo=(int)targets[0], hi=(int)(targets[0]+count);
+   auto commit=[r,lo,hi](bool){
+    if(r->pending>=lo&&r->pending<hi)r->pending=-1;
+    r->add_dirty(lo,hi);
+    r->event("pp-cast",lo,hi);
+   };
+   if(pending){
+    pending->launch_error=rc;
+    pending->status=nullptr;
+    pending->status_bytes=0;
+    pending->wait_only=true;
+    pending->commit=commit;
+    return true;
+   }
+   check(rc);check(xpu_wait());commit(false);
+   return true;
+  }
  }
  if(p.rows>256){
   require((size_t)(p.rows-1)*p.source_stride[1]+(size_t)p.width*p.source_bytes<=sb&&count*p.index_bytes<=ib);
@@ -178,7 +210,7 @@ bool kv_max_set_rows(Kernel &kernel,int id,void *dst,size_t db,const void *src,s
 
 bool kv_set_rows_pair(const KVRowUpdate (&jobs)[2],const int64_t *targets,size_t count){
  std::lock_guard<std::recursive_mutex>lock(mutex);
- if(!targets || !count || count>128 || jobs[0].kernel==jobs[1].kernel ||
+ if(!targets || !count || count>512 || jobs[0].kernel==jobs[1].kernel ||
     jobs[0].layout.destination_rows!=jobs[1].layout.destination_rows ||
     !std::is_sorted(targets,targets+count) || std::adjacent_find(targets,targets+count)!=targets+count ||
     targets[0]<0 || targets[count-1]>=jobs[0].layout.destination_rows)return false;
@@ -195,6 +227,12 @@ bool kv_set_rows_pair(const KVRowUpdate (&jobs)[2],const int64_t *targets,size_t
  }
  int flags[2][2]={};
  bool needs_drain[2]={};
+ for(int d=0;d<2;++d)if(pending[d].wait_only){
+  select(d);
+  int error=xpu_wait();
+  needs_drain[d]=error!=0;
+  ok=ok && !error;
+ }
  for(int d=0;d<2;++d)if(pending[d].status){
   select(d);
   int error=xpu_wait();
