@@ -73,13 +73,14 @@ bool common_q4_prepare(CommonQ4Workspace & work, int id, const void * input, int
         native_reserve(a.quant, id, qbytes);
         native_reserve(a.scale, id, sbytes);
         void * q = a.quant->data(), * sc = a.scale->data();
+        bool use_pt = w8_pt_enabled() && ((m * k) % 4 == 0);
         bool pr = w8_needs_perrow(k);
-        a.w8_perrow = pr;
-        if (w8_pt_enabled() && ((m * k) % 4 == 0)) {
-            launch_w8_xdnn(s, id, q, sc, input, m, k, pr);
+        if (use_pt) {
+            a.w8_quant_mode = launch_w8_quant(s, id, q, sc, input, m, k, pr);
         } else {
             native_launch(common_program(s, 52, "kunlun-quant-2pass-i8"),
                 {native_arg(q), native_arg(sc), native_arg(input), native_arg(m), native_arg(k)}, 16);
+            a.w8_quant_mode = 1;
         }
         if (!s.prepare_only) check(xpu_wait());
         auto & l = *lease.impl_;

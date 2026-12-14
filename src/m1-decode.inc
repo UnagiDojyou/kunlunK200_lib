@@ -216,13 +216,14 @@ void m1_gemv_submit(M1DecodeWorkspace & ws, int id, void * y0, void * y1, void *
     const auto a = w0->info();
     const bool use_s96 = w0->v7_super96();
     const void * W0 = w0->data();
+    const void * ws0 = w0->w8_scales_data();
     if (n_mats == 1 && !use_s96 && a.n == 4096 && (a.k == 5504 || a.k == 2048)) {
         const void * aq = s.act_q[act_slot & 1]->data();
         const void * as = s.act_s[act_slot & 1]->data();
         int n_val = a.n;
         select(id);
         size_t off = 0;
-        for (const void * p : {(const void *)&y0, (const void *)&W0, (const void *)&aq, (const void *)&as}) {
+        for (const void * p : {(const void *)&y0, (const void *)&W0, (const void *)&aq, (const void *)&as, (const void *)&ws0}) {
             check(xpu_launch_argument_set(p, 8, off)); off += 8;
         }
         check(xpu_launch_argument_set(&n_val, 4, off));
@@ -233,13 +234,16 @@ void m1_gemv_submit(M1DecodeWorkspace & ws, int id, void * y0, void * y1, void *
     }
     const void * W1 = (n_mats >= 2 && w1) ? w1->data() : nullptr;
     const void * W2 = (n_mats >= 3 && w2) ? w2->data() : nullptr;
+    const void * ws1 = (n_mats >= 2 && w1) ? w1->w8_scales_data() : nullptr;
+    const void * ws2 = (n_mats >= 3 && w2) ? w2->w8_scales_data() : nullptr;
     const void * aq = s.act_q[act_slot & 1]->data();
     const void * as = s.act_s[act_slot & 1]->data();
     select(id);
     size_t off = 0;
     for (const void * p : {(const void *)&y0, (const void *)&y1, (const void *)&y2,
                            (const void *)&W0, (const void *)&W1, (const void *)&W2,
-                           (const void *)&aq, (const void *)&as}) {
+                           (const void *)&aq, (const void *)&as,
+                           (const void *)&ws0, (const void *)&ws1, (const void *)&ws2}) {
         check(xpu_launch_argument_set(p, 8, off)); off += 8;
     }
     int n_val = a.n, k_val = a.k;
@@ -453,12 +457,13 @@ static inline void m1_gemv_launch_unlocked(
     const auto a = w0->info();
     const bool use_s96 = w0->v7_super96();
     const void * W0 = w0->data();
+    const void * ws0 = w0->w8_scales_data();
     if (n_mats == 1 && !use_s96 && a.n == 4096 && (a.k == 5504 || a.k == 2048)) {
         const void * aq = s.act_q[act_slot & 1]->data();
         const void * as = s.act_s[act_slot & 1]->data();
         int n_val = a.n;
         size_t off = 0;
-        for (const void * p : {(const void *)&y0, (const void *)&W0, (const void *)&aq, (const void *)&as}) {
+        for (const void * p : {(const void *)&y0, (const void *)&W0, (const void *)&aq, (const void *)&as, (const void *)&ws0}) {
             check(xpu_launch_argument_set(p, 8, off)); off += 8;
         }
         check(xpu_launch_argument_set(&n_val, 4, off));
@@ -468,12 +473,15 @@ static inline void m1_gemv_launch_unlocked(
     }
     const void * W1 = (n_mats >= 2 && w1) ? w1->data() : nullptr;
     const void * W2 = (n_mats >= 3 && w2) ? w2->data() : nullptr;
+    const void * ws1 = (n_mats >= 2 && w1) ? w1->w8_scales_data() : nullptr;
+    const void * ws2 = (n_mats >= 3 && w2) ? w2->w8_scales_data() : nullptr;
     const void * aq = s.act_q[act_slot & 1]->data();
     const void * as = s.act_s[act_slot & 1]->data();
     size_t off = 0;
     for (const void * p : {(const void *)&y0, (const void *)&y1, (const void *)&y2,
                            (const void *)&W0, (const void *)&W1, (const void *)&W2,
-                           (const void *)&aq, (const void *)&as}) {
+                           (const void *)&aq, (const void *)&as,
+                           (const void *)&ws0, (const void *)&ws1, (const void *)&ws2}) {
         check(xpu_launch_argument_set(p, 8, off)); off += 8;
     }
     int n_val = a.n, k_val = a.k;
@@ -652,6 +660,8 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     void * as_out = s.act_s[1]->data();
     const void * Wg_ptr = w_gate->data();
     const void * Wu_ptr = w_up->data();
+    const void * wsg_ptr = w_gate->w8_scales_data();
+    const void * wsu_ptr = w_up->w8_scales_data();
     const uint64_t se = m1_sig_epoch[id].load(std::memory_order_relaxed);
     const void * kt_ptr = (!s.sig_loaded || s.sig_loaded_epoch != se) ? s.sig_ktbl->data() : nullptr;
     const void * bt_ptr = kt_ptr ? s.sig_btbl->data() : nullptr;
@@ -662,7 +672,8 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
         for (const void * p : {(const void *)&aq_out, (const void *)&as_out,
                                (const void *)&Wg_ptr, (const void *)&Wu_ptr,
                                (const void *)&aq, (const void *)&as,
-                               (const void *)&kt_ptr, (const void *)&bt_ptr}) {
+                               (const void *)&kt_ptr, (const void *)&bt_ptr,
+                               (const void *)&wsg_ptr, (const void *)&wsu_ptr}) {
             check(xpu_launch_argument_set(p, 8, off)); off += 8;
         }
         check(xpu_launch_argument_set(&n5504, 4, off));

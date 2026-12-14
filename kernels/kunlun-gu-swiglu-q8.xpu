@@ -68,6 +68,12 @@ static __device__ __attribute__((noinline)) void run_gu_v2(
             auto sp = gptr_u16(mats[is_up].s0, blk_off * 64LL);
             dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(sp), 0.f);
             dma_i((float *)(98304 + buf * 12288), lowptr(sp), cnt * 64);
+            if (mats[is_up].ws != nullptr && sub_step != 0) {
+                int wtile = (sub_step == 1) ? gtileA : (gtileA + 1);
+                auto wp = gptr_cf32(mats[is_up].ws, (long long)wtile * 64LL);
+                dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(wp), 0.f);
+                dma_i((float *)(122880 + buf * 256), lowptr(wp), 256);
+            }
             held = 1;
         } else if (cid == 1 && !is_flush) {
             xfence_lock(DMAIN_1);
@@ -85,6 +91,9 @@ static __device__ __attribute__((noinline)) void run_gu_v2(
             ds_shuffle_batch(&((v32i8 *)0)[buf * 3072][0], (int8_t *)(buf * 49152), cnt * 16, DS_L1W);
             ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16);
             ds_shuffle_coa(c2, &((v16f32 *)0)[768 + sslot * 384][0], (float *)(98304 + buf * 12288), DS_L1E);
+            if (mats[is_up].ws != nullptr && sub_step != 0) {
+                ds_shuffle_coa(4, &((v16f32 *)0)[4064 + sslot * 4][0], (float *)(122880 + buf * 256), DS_L1E);
+            }
             held = 1;
         } else if (cid == 4 && !is_flush) {
             xfence_lock(DS_1);
@@ -146,6 +155,11 @@ static __device__ __attribute__((noinline)) void run_gu_v2(
                         ew_dsmadd(res_l1e + 0, acc0, acc0 + 2, EW_L1E);
                         ew_dsmadd(res_l1e + 2, acc1, acc1 + 2, EW_L1E);
                         xfence();
+                        if (mats[is_up].ws != nullptr) {
+                            ew_cfg_coeff_scalar(0.f, 0.f, 1.f); ew_cfg_stream_size(4);
+                            ew_dsmul(res_l1e, res_l1e, &((v16f32 *)0)[4064 + sslot * 4], EW_L1E);
+                            xfence();
+                        }
                         ew_cfg_coeff_scalar(1.f, 0.f, 0.f); ew_cfg_stream_size(128);
                         ew_dsmadd(acc0, t0 + 64, t0 + 64, EW_L1E);
                         ew_dsmadd(acc1, t1 + 64, t1 + 64, EW_L1E);
@@ -159,6 +173,11 @@ static __device__ __attribute__((noinline)) void run_gu_v2(
                         ew_cfg_stream_size(2);
                         ew_dsmadd(res_l1e + 0, acc0, acc0 + 2, EW_L1E);
                         ew_dsmadd(res_l1e + 2, acc1, acc1 + 2, EW_L1E);
+                        if (mats[is_up].ws != nullptr) {
+                            xfence();
+                            ew_cfg_coeff_scalar(0.f, 0.f, 1.f); ew_cfg_stream_size(4);
+                            ew_dsmul(res_l1e, res_l1e, &((v16f32 *)0)[4064 + sslot * 4], EW_L1E);
+                        }
                     }
                 }
             }
@@ -222,6 +241,7 @@ __global__ void kunlun_gu_swiglu_q8(
     const int8_t *W_gate, const int8_t *W_up,
     const int8_t *act_q_in, const float *act_s_in,
     const float *sig_ktbl, const float *sig_btbl,
+    const float *ws_gate, const float *ws_up,
     int n_per_mat)
 {
     int cid = core_id(), cl = cluster_id(), nc = cluster_num();
@@ -229,8 +249,8 @@ __global__ void kunlun_gu_swiglu_q8(
     long long wh = (long long)nt * 128LL * 512LL;
     long long sh = (long long)nt * 128LL * 64LL;
     __local__ __attribute__((aligned(64))) MatDesc mats[2];
-    mats[0] = {nullptr, W_gate, gptr_i8(W_gate, wh + sh), gptr_i8(W_gate, wh), gptr_i8(W_gate, 2 * wh + sh)};
-    mats[1] = {nullptr, W_up,   gptr_i8(W_up,   wh + sh), gptr_i8(W_up,   wh), gptr_i8(W_up,   2 * wh + sh)};
+    mats[0] = {nullptr, W_gate, gptr_i8(W_gate, wh + sh), gptr_i8(W_gate, wh), gptr_i8(W_gate, 2 * wh + sh), ws_gate};
+    mats[1] = {nullptr, W_up,   gptr_i8(W_up,   wh + sh), gptr_i8(W_up,   wh), gptr_i8(W_up,   2 * wh + sh), ws_up};
 
     if (sig_ktbl != nullptr) {
         if (cid == 0) {

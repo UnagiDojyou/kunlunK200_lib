@@ -1,0 +1,232 @@
+#include "xpu/kernel/sdcdnn_header.h"
+
+static inline __device__ _global_ptr_ const float *gptr_cf32(_global_ptr_ const float *p, unsigned int elem_off) {
+    return (_global_ptr_ const float *)((unsigned long long)p + ((unsigned long long)elem_off << 2));
+}
+static inline __device__ _global_ptr_ int8_t *gptr_i8(_global_ptr_ int8_t *p, unsigned int byte_off) {
+    return (_global_ptr_ int8_t *)((unsigned long long)p + (unsigned long long)byte_off);
+}
+static inline __device__ _global_ptr_ float *gptr_f32(_global_ptr_ float *p, unsigned int elem_off) {
+    return (_global_ptr_ float *)((unsigned long long)p + ((unsigned long long)elem_off << 2));
+}
+
+static inline __device__ __attribute__((always_inline)) void rs_copy_l2e_to_l2r(int l2_off, int nvec) {
+    rs_row_cfg_stride(1, 1);
+    for (int off = 0; off < nvec; off += 256) {
+        int c = nvec - off; if (c > 256) c = 256;
+        rs_row_cfg_loop(c);
+        rs_row_batch(&((v16f32 *)0)[l2_off + off][0], &((v16f32 *)0)[l2_off + off][0], NBANKS);
+    }
+}
+
+// Dual-port 4-SDNN 1-read per-row 2-pass quantizer (5-pass EW, zero vbuf):
+//   rm   = max_c(|x[r, c]|) + 1e-12f
+//   q_hi = round(x * (127 / rm))                 in [-127, +127]
+//   q_lo = round((254 * 127 / rm) * x - 254 * q_hi) in [-127, +127]
+__global__ void kunlun_quant_perrow_sdnn(
+    int8_t *q, float *rmax_out, const float *x, int m, int k)
+{
+    const int cid = core_id();
+    const int cl = cluster_id();
+    const int V = k >> 4;
+    const int Vh = V >> 1;
+    const int kh = k >> 1;
+    const int half_bytes = kh << 2;
+    const int row_bytes = k << 2;
+    const int my_rows = (m > cl) ? (((m - 1 - cl) >> 2) + 1) : 0;
+    if (my_rows == 0) return;
+
+    const int my_eng = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==2)?MAC :
+                       (cid==3)?DS_0    : (cid==4)?DS_1    : (cid==5)?EW  :
+                       (cid==6)?RS      : DMAOUT;
+
+    __local__ __attribute__((aligned(64))) float rm_lm[4];
+
+    if (V <= 512) {
+        int held = 0;
+        for (int st = 0; st < my_rows + 4; ++st) {
+            if (held) { xfence_unlock(my_eng); held = 0; }
+            sync();
+
+            if (cid == 0 && st < my_rows) {
+                const int r = cl + (st << 2);
+                const int b = st & 1;
+                auto xp = gptr_cf32(x, (unsigned int)(r * k));
+                xfence_lock(DMAIN_0);
+                dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(xp), 0.f);
+                dma_i((float *)(b * 16384), lowptr(xp), half_bytes);
+                held = 1;
+            } else if (cid == 1 && st < my_rows) {
+                const int r = cl + (st << 2);
+                const int b = st & 1;
+                auto xp = gptr_cf32(x, (unsigned int)(r * k + kh));
+                xfence_lock(DMAIN_1);
+                dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(xp), 0.f);
+                dma_i((float *)(b * 16384), lowptr(xp), half_bytes);
+                held = 1;
+            } else if ((cid == 3 || cid == 4) && st >= 1 && st <= my_rows) {
+                const int s = st - 1;
+                const int b = s & 1;
+                const int l1_off = b * 512 + (cid == 4 ? Vh : 0);
+                xfence_lock(my_eng);
+                ds_shuffle_cfg_datatype(DS_FP32);
+                ds_cfg_output_bank(NBANKS);
+                ds_shuffle_cfg_blkx(16);
+                ds_shuffle_coa(Vh, &((v16f32 *)0)[l1_off][0], (float *)(b * 16384), DS_L1E);
+                held = 1;
+            } else if (cid == 5 && st >= 2 && st <= my_rows + 1) {
+                const int s = st - 2;
+                const int r = cl + (s << 2);
+                const int b = s & 1;
+                v16f32 *xin  = &((v16f32 *)0)[b * 512];
+                v16f32 *qbuf = &((v16f32 *)0)[1024];
+                v16f32 *l2hi = &((v16f32 *)0)[b * 1024];
+                v16f32 *l2lo = &((v16f32 *)0)[b * 1024 + V];
+
+                xfence_lock(EW);
+                ew_cfg_activation_type(EW_NOACT);
+                ew_cfg_col_size(NBANKS);
+                ew_cfg_stream_size(V);
+
+                float rm = 0.f;
+                ew_cfg_findmax(1, 0.f);
+                ew_cfg_coeff_scalar(1.f, 0.f, 0.f);
+                ew_dsmadd(qbuf, xin, xin, EW_L1E);
+                xfence();
+                ew_ldmax(rm);
+                rm = rm + 1e-12f;
+                const float inv = 127.0f / rm;
+                const float inv_lo = 254.0f * inv;
+                rm_lm[0] = rm;
+
+                ew_cfg_findmax(0, 0.f);
+                ew_cfg_coeff_scalar(inv, 0.f, 12582912.0f);
+                ew_dsmadd(qbuf, xin, xin, EW_L1E);
+                xfence();
+                ew_cfg_coeff_scalar(1.f, 0.f, -12582912.0f);
+                ew_dsmadd(qbuf, qbuf, qbuf, EW_L1E);
+                xfence();
+
+                ew_cfg_coeff_scalar(1.f, 0.f, 0.f);
+                ew_dsmadd(l2hi, qbuf, qbuf, EW_L2E);
+                ew_cfg_coeff_scalar(inv_lo, -254.f, 0.f);
+                ew_dsmadd(l2lo, xin, qbuf, EW_L2E);
+                xfence_unlock(EW);
+                LM2GM(rm_lm, gptr_f32(rmax_out, (unsigned int)r), 4);
+                held = 0;
+            } else if (cid == 6 && st >= 3 && st <= my_rows + 2) {
+                const int s = st - 3;
+                const int b = s & 1;
+                xfence_lock(RS);
+                rs_copy_l2e_to_l2r(b * 1024, V << 1);
+                held = 1;
+            } else if (cid == 7 && st >= 4) {
+                const int s = st - 4;
+                const int r = cl + (s << 2);
+                const int b = s & 1;
+                v16f32 *l2hi = &((v16f32 *)0)[b * 1024];
+                v16f32 *l2lo = &((v16f32 *)0)[b * 1024 + V];
+                auto d_hi = gptr_i8(q, (unsigned int)(r * k));
+                auto d_lo = gptr_i8(q, (unsigned int)((m + r) * k));
+                xfence_lock(DMAOUT);
+                dma_cfg(DMA_GM | DMA_INT8 | highptr(d_hi), DMA_L2R | DMA_FP32, 127.0f);
+                dma_o(lowptr(d_hi), l2hi, row_bytes);
+                dma_cfg(DMA_GM | DMA_INT8 | highptr(d_lo), DMA_L2R | DMA_FP32, 127.0f);
+                dma_o(lowptr(d_lo), l2lo, row_bytes);
+                held = 1;
+            }
+        }
+        if (held) { xfence_unlock(my_eng); }
+        sync();
+    } else {
+        for (int st = 0; st < my_rows + 2; ++st) {
+            int held = 0;
+            if (cid == 0 && st < my_rows) {
+                const int r = cl + (st << 2);
+                const int b = st & 1;
+                auto xp = gptr_cf32(x, (unsigned int)(r * k));
+                xfence_lock(DMAIN_0);
+                dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(xp), 0.f);
+                dma_i((float *)(b * 24576), lowptr(xp), half_bytes);
+                held = 1;
+            } else if (cid == 1 && st < my_rows) {
+                const int r = cl + (st << 2);
+                const int b = st & 1;
+                auto xp = gptr_cf32(x, (unsigned int)(r * k + kh));
+                xfence_lock(DMAIN_1);
+                dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(xp), 0.f);
+                dma_i((float *)(b * 24576), lowptr(xp), half_bytes);
+                held = 1;
+            } else if ((cid == 3 || cid == 4) && st >= 1 && st <= my_rows) {
+                const int s = st - 1;
+                const int b = s & 1;
+                const int l1_off = b * 768 + (cid == 4 ? Vh : 0);
+                xfence_lock(my_eng);
+                ds_shuffle_cfg_datatype(DS_FP32);
+                ds_cfg_output_bank(NBANKS);
+                ds_shuffle_cfg_blkx(16);
+                ds_shuffle_coa(Vh, &((v16f32 *)0)[l1_off][0], (float *)(b * 24576), DS_L1E);
+                held = 1;
+            }
+            if (st >= 2 && cid == 5) {
+                const int s = st - 2;
+                const int r = cl + (s << 2);
+                const int b = s & 1;
+                v16f32 *xin  = &((v16f32 *)0)[b * 768];
+                v16f32 *qbuf = &((v16f32 *)0)[1536];
+                v16f32 *l2hi = &((v16f32 *)0)[0];
+                v16f32 *l2lo = &((v16f32 *)0)[V];
+                xfence_lock(EW);
+                ew_cfg_activation_type(EW_NOACT);
+                ew_cfg_col_size(NBANKS);
+                ew_cfg_stream_size(V);
+                float rm = 0.f;
+                ew_cfg_findmax(1, 0.f);
+                ew_cfg_coeff_scalar(1.f, 0.f, 0.f);
+                ew_dsmadd(qbuf, xin, xin, EW_L1E);
+                xfence();
+                ew_ldmax(rm);
+                rm = rm + 1e-12f;
+                const float inv = 127.0f / rm;
+                const float inv_lo = 254.0f * inv;
+                rm_lm[0] = rm;
+                ew_cfg_findmax(0, 0.f);
+                ew_cfg_coeff_scalar(inv, 0.f, 12582912.0f);
+                ew_dsmadd(qbuf, xin, xin, EW_L1E);
+                xfence();
+                ew_cfg_coeff_scalar(1.f, 0.f, -12582912.0f);
+                ew_dsmadd(qbuf, qbuf, qbuf, EW_L1E);
+                xfence();
+                ew_cfg_coeff_scalar(1.f, 0.f, 0.f);
+                ew_dsmadd(l2hi, qbuf, qbuf, EW_L2E);
+                ew_cfg_coeff_scalar(inv_lo, -254.f, 0.f);
+                ew_dsmadd(l2lo, xin, qbuf, EW_L2E);
+                xfence_unlock(EW);
+                LM2GM(rm_lm, gptr_f32(rmax_out, (unsigned int)r), 4);
+            }
+            if (held) { xfence_unlock(my_eng); held = 0; }
+            sync();
+            if (st >= 2 && cid == 6) {
+                xfence_lock(RS);
+                rs_copy_l2e_to_l2r(0, V << 1);
+                xfence_unlock(RS);
+            }
+            sync();
+            if (st >= 2 && cid == 7) {
+                const int s = st - 2;
+                const int r = cl + (s << 2);
+                v16f32 *l2hi = &((v16f32 *)0)[0];
+                v16f32 *l2lo = &((v16f32 *)0)[V];
+                auto d_hi = gptr_i8(q, (unsigned int)(r * k));
+                auto d_lo = gptr_i8(q, (unsigned int)((m + r) * k));
+                xfence_lock(DMAOUT);
+                dma_cfg(DMA_GM | DMA_INT8 | highptr(d_hi), DMA_L2R | DMA_FP32, 127.0f);
+                dma_o(lowptr(d_hi), l2hi, row_bytes);
+                dma_cfg(DMA_GM | DMA_INT8 | highptr(d_lo), DMA_L2R | DMA_FP32, 127.0f);
+                dma_o(lowptr(d_lo), l2lo, row_bytes);
+                xfence_unlock(DMAOUT);
+            }
+            sync();
+        }
+    }
+}

@@ -314,6 +314,7 @@ public:
     CommonQ4WeightStatistics statistics() const;
     bool v7_ready() const;
     bool v7_super96() const;
+    const void * w8_scales_data() const;
     void * data() const;
     void upload(const void * q4, size_t bytes);
     struct Impl;

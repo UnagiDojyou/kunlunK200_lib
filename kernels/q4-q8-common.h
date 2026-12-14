@@ -10,6 +10,9 @@ static inline __device__ _global_ptr_ const unsigned short *gptr_u16(_global_ptr
 static inline __device__ _global_ptr_ float *gptr_f32(_global_ptr_ float *p, long long off) {
     return (_global_ptr_ float *)((unsigned long long)p + (unsigned long long)off * 4ULL);
 }
+static inline __device__ _global_ptr_ const float *gptr_cf32(_global_ptr_ const float *p, long long off) {
+    return (_global_ptr_ const float *)((unsigned long long)p + (unsigned long long)off * 4ULL);
+}
 
 struct MatDesc {
     _global_ptr_ float *y;
@@ -17,9 +20,13 @@ struct MatDesc {
     _global_ptr_ const int8_t *w1;
     _global_ptr_ const int8_t *s0;
     _global_ptr_ const int8_t *s1;
+    _global_ptr_ const float *ws;
 };
 
-static inline __device__ void ew_reduce_pair(v16f32 *dst0, v16f32 *dst1, v16f32 *acc0, v16f32 *acc1, int live) {
+static inline __device__ void ew_reduce_pair_scaled(
+    v16f32 *dst0, v16f32 *dst1, v16f32 *acc0, v16f32 *acc1, int live,
+    v16f32 *ws_l1e, v16f32 *tmp_l1e, int has_ws)
+{
     while (live > 2) {
         int half = live >> 1, odd = live & 1;
         ew_cfg_stream_size(half * 2);
@@ -28,9 +35,19 @@ static inline __device__ void ew_reduce_pair(v16f32 *dst0, v16f32 *dst1, v16f32 
         xfence();
         live = half + odd;
     }
-    ew_cfg_stream_size(2);
-    ew_dsmadd(dst0, acc0, &acc0[2], EW_L2E);
-    ew_dsmadd(dst1, acc1, &acc1[2], EW_L2E);
+    if (has_ws) {
+        ew_cfg_stream_size(2);
+        ew_dsmadd(tmp_l1e + 0, acc0, &acc0[2], EW_L1E);
+        ew_dsmadd(tmp_l1e + 2, acc1, &acc1[2], EW_L1E);
+        xfence();
+        ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+        ew_cfg_stream_size(4);
+        ew_dsmul(dst0, tmp_l1e, ws_l1e, EW_L2E);
+    } else {
+        ew_cfg_stream_size(2);
+        ew_dsmadd(dst0, acc0, &acc0[2], EW_L2E);
+        ew_dsmadd(dst1, acc1, &acc1[2], EW_L2E);
+    }
 }
 
 static inline __device__ void load_act_to_l1d(

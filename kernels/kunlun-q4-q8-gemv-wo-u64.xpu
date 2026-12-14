@@ -9,6 +9,7 @@ template<int cid>
 static __device__ __attribute__((noinline)) void run_wo_u64(
     _global_ptr_ float *y, _global_ptr_ const int8_t *w0, _global_ptr_ const int8_t *w1,
     _global_ptr_ const int8_t *s0, _global_ptr_ const int8_t *s1,
+    _global_ptr_ const float *ws,
     _global_ptr_ const float *act_s, float *lm_act_s, int cl, int nc)
 {
     const int total_steps = 16; // 64 tiles / 4 clusters = 16 tiles/SDNN
@@ -51,6 +52,11 @@ static __device__ __attribute__((noinline)) void run_wo_u64(
             auto sp = gptr_u16(s0, blk_off * 64LL);
             dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(sp), 0.f);
             dma_i((float *)(65536 + buf * 8192), lowptr(sp), 64 * 64);
+            if (ws != nullptr) {
+                auto wp = gptr_cf32(ws, (long long)gtile * 64LL);
+                dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(wp), 0.f);
+                dma_i((float *)(122880 + buf * 256), lowptr(wp), 256);
+            }
             held = 1;
         } else if (cid == 1) {
             xfence_lock(DMAIN_1);
@@ -68,6 +74,9 @@ static __device__ __attribute__((noinline)) void run_wo_u64(
             ds_shuffle_batch(&((v32i8 *)0)[buf * 3072][0], (int8_t *)(buf * 32768), 64 * 16, DS_L1W);
             ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16);
             ds_shuffle_coa(128, &((v16f32 *)0)[768 + sslot * 384][0], (float *)(65536 + buf * 8192), DS_L1E);
+            if (ws != nullptr) {
+                ds_shuffle_coa(4, &((v16f32 *)0)[4064 + sslot * 4][0], (float *)(122880 + buf * 256), DS_L1E);
+            }
             held = 1;
         } else if (cid == 4) {
             xfence_lock(DS_1);
@@ -96,7 +105,8 @@ static __device__ __attribute__((noinline)) void run_wo_u64(
             ew_dsmul(t0, e, s, EW_L1E);
             xfence();
             ew_cfg_coeff_scalar(1.f, 1.f, 0.f);
-            ew_reduce_pair(&((v16f32 *)0)[out_slot * 4 + 0], &((v16f32 *)0)[out_slot * 4 + 2], t0, t1, 64);
+            ew_reduce_pair_scaled(&((v16f32 *)0)[out_slot * 4 + 0], &((v16f32 *)0)[out_slot * 4 + 2], t0, t1, 64,
+                &((v16f32 *)0)[4064 + sslot * 4], &((v16f32 *)0)[4056], ws != nullptr);
             held = 1;
         } else if (cid == 6) {
             xfence_lock(RS);
@@ -115,7 +125,7 @@ static __device__ __attribute__((noinline)) void run_wo_u64(
     if (held) { xfence_unlock(engine); }
 }
 
-__global__ void kunlun_q4_q8_gemv_wo_u64(float *y, const int8_t *W, const int8_t *act_q, const float *act_s, int n) {
+__global__ void kunlun_q4_q8_gemv_wo_u64(float *y, const int8_t *W, const int8_t *act_q, const float *act_s, const float *ws, int n) {
     int cid = core_id(), cl = cluster_id(), nc = cluster_num();
     const int nt = n / 64;
     long long wh = (long long)nt * 64LL * 512LL, sh = (long long)nt * 64LL * 64LL;
@@ -135,13 +145,13 @@ __global__ void kunlun_q4_q8_gemv_wo_u64(float *y, const int8_t *W, const int8_t
         xfence_unlock(DMAIN_1);
     }
     _global_ptr_ const int8_t *w0 = W, *w1 = gptr_i8(W, wh + sh), *s0 = gptr_i8(W, wh), *s1 = gptr_i8(W, 2 * wh + sh);
-    if      (cid == 0) run_wo_u64<0>(y, w0, w1, s0, s1, act_s, lm_act_s, cl, nc);
-    else if (cid == 1) run_wo_u64<1>(y, w0, w1, s0, s1, act_s, lm_act_s, cl, nc);
-    else if (cid == 2) run_wo_u64<2>(y, w0, w1, s0, s1, act_s, lm_act_s, cl, nc);
-    else if (cid == 3) run_wo_u64<3>(y, w0, w1, s0, s1, act_s, lm_act_s, cl, nc);
-    else if (cid == 4) run_wo_u64<4>(y, w0, w1, s0, s1, act_s, lm_act_s, cl, nc);
-    else if (cid == 5) run_wo_u64<5>(y, w0, w1, s0, s1, act_s, lm_act_s, cl, nc);
-    else if (cid == 6) run_wo_u64<6>(y, w0, w1, s0, s1, act_s, lm_act_s, cl, nc);
-    else if (cid == 7) run_wo_u64<7>(y, w0, w1, s0, s1, act_s, lm_act_s, cl, nc);
+    if      (cid == 0) run_wo_u64<0>(y, w0, w1, s0, s1, ws, act_s, lm_act_s, cl, nc);
+    else if (cid == 1) run_wo_u64<1>(y, w0, w1, s0, s1, ws, act_s, lm_act_s, cl, nc);
+    else if (cid == 2) run_wo_u64<2>(y, w0, w1, s0, s1, ws, act_s, lm_act_s, cl, nc);
+    else if (cid == 3) run_wo_u64<3>(y, w0, w1, s0, s1, ws, act_s, lm_act_s, cl, nc);
+    else if (cid == 4) run_wo_u64<4>(y, w0, w1, s0, s1, ws, act_s, lm_act_s, cl, nc);
+    else if (cid == 5) run_wo_u64<5>(y, w0, w1, s0, s1, ws, act_s, lm_act_s, cl, nc);
+    else if (cid == 6) run_wo_u64<6>(y, w0, w1, s0, s1, ws, act_s, lm_act_s, cl, nc);
+    else if (cid == 7) run_wo_u64<7>(y, w0, w1, s0, s1, ws, act_s, lm_act_s, cl, nc);
     sync();
 }
