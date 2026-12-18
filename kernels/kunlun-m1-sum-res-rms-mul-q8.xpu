@@ -54,9 +54,13 @@ __global__ void kunlun_m1_sum_res_rms_mul_q8(
     GM2LM(residual + off, a.f, 1024);
     if (partial != nullptr) {
         GM2LM(partial + off, b, 1024);
-        GM2LM(peer + off, c, 1024);
+        if (peer != nullptr) {
+            GM2LM(peer + off, c, 1024);
+            for (int j = 0; j < 256; j += 8) {
+                _x256_vvadd_ls(b + j, c + j, b + j);
+            }
+        }
         for (int j = 0; j < 256; j += 8) {
-            _x256_vvadd_ls(b + j, c + j, b + j);
             _x256_vvadd_ls(a.f + j, b + j, a.f + j);
         }
     }

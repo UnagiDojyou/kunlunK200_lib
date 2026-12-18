@@ -34,13 +34,13 @@ static __device__ __attribute__((noinline)) void run_lmhead_w8(
 
         if (cid == 0) {
             xfence_lock(DMAIN_0);
-            auto p = gptr_i8(w0_base, ((long long)gtile * 2LL + ch) * 65536LL);
+            auto p = gptr_i8(w0_base, ((long long)t * 8LL + (long long)cl * 2LL) * 65536LL);
             dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(p), 0.f);
             dma_i((int8_t *)(buf * 65536), lowptr(p), 65536);
             held = 1;
         } else if (cid == 1) {
             xfence_lock(DMAIN_1);
-            auto p = gptr_i8(w1_base, ((long long)gtile * 2LL + ch) * 65536LL);
+            auto p = gptr_i8(w0_base, ((long long)t * 8LL + (long long)cl * 2LL + 1LL) * 65536LL);
             dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(p), 0.f);
             dma_i((int8_t *)(buf * 65536), lowptr(p), 65536);
             held = 1;

@@ -77,6 +77,7 @@ private:
     Impl * impl_;
     friend bool get_rows_f32(Kernel &,int,void *,size_t,const void *,size_t,const int32_t *,size_t,int,int,int);
     friend bool common_q4_get_rows(Kernel &,int,void *,size_t,const CommonQ4Weight &,const int32_t *,size_t,int);
+    friend bool common_q4_get_rows_async(Kernel &,int,void *,size_t,const CommonQ4Weight &,const int32_t *,size_t,int);
     friend FlashStatistics flash_statistics(const Kernel &);
     friend FlashInspection flash_inspection(const Kernel &);
     friend bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,size_t qb,const void *k,size_t kb,const void *v,size_t vb,const void *mask,size_t mb,const Flash4Layout &p,bool,int);
@@ -199,6 +200,7 @@ private:
  friend int q6_k_matmul_pair(Q6KWorkspace &,Q6KWorkspace &,void *,const Q6KWeight &,const Q6KWeight &,
                              const void *,const void *,Q6KPairTiming *);
  Impl*impl_;friend void q6_k_matmul(class Q6KWorkspace&,int,void*,const Q6KWeight&,const void*,int,InputType);
+ friend void m1_submit_1pd_final_lmhead(class M1DecodeWorkspace&,int,void*,void*,const void*,const void*,const void*,float,void*,const Q6KWeight&);
 };
 class Q6KWorkspace {
 public:
@@ -314,6 +316,9 @@ public:
     CommonQ4WeightStatistics statistics() const;
     bool v7_ready() const;
     bool v7_super96() const;
+    bool v7_wave102() const;
+    bool v7_wave60() const;
+    const void * v7_ws_cl_data() const;
     const void * w8_scales_data() const;
     void * data() const;
     void upload(const void * q4, size_t bytes);
@@ -322,6 +327,7 @@ private:
     Impl * impl_;
     friend bool common_q4_matmul_pair(CommonQ4Workspace &, int, void *, void *, const CommonQ4Weight &, const CommonQ4Weight &, const CommonQ4ActivationLease &, uint64_t);
     friend bool common_q4_get_rows(Kernel &,int,void *,size_t,const CommonQ4Weight &,const int32_t *,size_t,int);
+    friend bool common_q4_get_rows_async(Kernel &,int,void *,size_t,const CommonQ4Weight &,const int32_t *,size_t,int);
     friend void common_q4_matmul(class CommonQ4Workspace &, int, void *, const CommonQ4Weight &, const void *, int, InputType);
     friend bool common_q4_matmul_shared(class CommonQ4Workspace &, int, void *, const CommonQ4Weight &, const CommonQ4ActivationLease &, uint64_t);
 
@@ -418,6 +424,7 @@ bool get_rows_f32(Kernel &,int device,void *output,size_t output_bytes,const voi
 // Common ABI v1 only. Contiguous I32 indices and F32 output. M=1..512, K%64=0.
 // Completes before returning. Invalid IDs return false without writing output.
 bool common_q4_get_rows(Kernel &,int device,void *output,size_t output_bytes,const CommonQ4Weight &,const int32_t *indices,size_t index_bytes,int rows);
+bool common_q4_get_rows_async(Kernel &,int device,void *output,size_t output_bytes,const CommonQ4Weight &,const int32_t *indices,size_t index_bytes,int rows);
 
 struct Statistics {
     size_t matmuls[2];
@@ -603,4 +610,18 @@ void m1_attn_submit(M1DecodeWorkspace & ws, int id, int layer_idx,
                     const void * pos_ptr, int pos_host, int kv_stride_elems,
                     float scale, float freq_base, float freq_scale,
                     bool write_wo_q8 = true, int wo_slot = 0);
+void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
+                        void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
+                        const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv,
+                        void * k_cache, void * v_cache, const void * pos_ptr, int pos_host, int kv_stride_elems,
+                        float scale, float freq_base, float freq_scale,
+                        void * wo_out, const CommonQ4Weight * wwo);
+void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id,
+                       void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
+                       const CommonQ4Weight * wg, const CommonQ4Weight * wu, bool swap_glu,
+                       void * down_out, const CommonQ4Weight * wd);
+void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
+                                void * res_out, void * norm_out,
+                                const void * partial, const void * residual, const void * norm_w, float eps,
+                                void * logits_out, const Q6KWeight & w_out);
 }

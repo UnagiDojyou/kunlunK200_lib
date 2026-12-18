@@ -2,9 +2,48 @@
 #include "q4-common-pack.h"
 
 bool common_q4_supported(int k, int n) { return k > 0 && k <= 16384 && n > 0 && n <= 32000; }
+static bool v7_wave60_enabled() {
+    const char * s = std::getenv("KUNLUN_V7_WAVE60");
+    return !s || std::strcmp(s, "0") != 0;
+}
+static bool v7_wave60_eligible(int k, int n) {
+    const char * vg = std::getenv("KUNLUN_V7_GEMV");
+    if (vg && std::strcmp(vg, "0") == 0) return false;
+    return v7_wave60_enabled() && (k == 4096 || k == 11008) && n >= 4096 && n <= 16384 && (n % 256) == 0;
+}
+static size_t v7_wave60_bytes(int k, int n) {
+    const size_t my_tiles = (size_t)(n / 64) / 4;
+    const size_t kb = (size_t)(k / 32);
+    const size_t waves = (my_tiles * kb + 59) / 60;
+    return waves * 8ULL * 32768ULL;
+}
+static bool v7_wave102_enabled() {
+    const char * s = std::getenv("KUNLUN_V7_WAVE102");
+    return !s || std::strcmp(s, "0") != 0;
+}
+static bool v7_wave102_eligible(int k, int n) {
+    const char * vg = std::getenv("KUNLUN_V7_GEMV");
+    if (vg && std::strcmp(vg, "0") == 0) return false;
+    if (v7_wave60_eligible(k, n)) return false;
+    return v7_wave102_enabled() && n <= 16384 && n >= 256 && (n % 256) == 0 && k >= 4096 && (k % 32) == 0;
+}
+static size_t v7_wave102_bytes(int k, int n) {
+    const size_t my_tiles = (size_t)(n / 64) / 4;
+    const size_t kb = (size_t)(k / 32);
+    const size_t waves = (my_tiles * kb + 119) / 120;
+    return waves * 8ULL * 65536ULL;
+}
 size_t common_q4_size(int k, int n) {
     if (!common_q4_supported(k,n)) return 0;
-    return common_q4::describe(k,n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor).payload_bytes;
+    size_t base = common_q4::describe(k,n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor).payload_bytes;
+    if (v7_wave60_eligible(k, n)) {
+        size_t wb = v7_wave60_bytes(k, n);
+        if (wb > base) base = wb;
+    } else if (v7_wave102_eligible(k, n)) {
+        size_t wb = v7_wave102_bytes(k, n);
+        if (wb > base) base = wb;
+    }
+    return base;
 }
 static bool w8_pp_enabled() {
     const char * s = std::getenv("KUNLUN_W8_PP");
@@ -106,6 +145,10 @@ struct CommonQ4Weight::Impl {
     bool w8_ready = false, w8_on_the_fly = false;
     bool v7_ready = false;
     bool v7_super96 = false;
+    bool v7_wave102 = false;
+    bool v7_wave60 = false;
+    bool v7_wave60_contig_cl = false;
+    std::unique_ptr<Buffer> v7_ws_cl;
     bool v7_scales_prescaled = false;
     mutable std::unique_ptr<Buffer> legacy_layout;
     CommonQ4WeightStatistics stats{};
@@ -114,9 +157,10 @@ CommonQ4Weight::CommonQ4Weight(int id, int k, int n, void * storage, size_t byte
     std::lock_guard<std::recursive_mutex> lock(mutex);
     require(id >= 0 && id < 2 && common_q4_supported(k,n));
     auto a=common_q4::describe(k,n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
-    impl_->info={1,2,1,1,k,n,a.kp,a.np,id,a.scale_offset,a.payload_bytes};
-    if (!storage) { impl_->owned.reset(new Buffer(id,a.payload_bytes)); storage=impl_->owned->data(); bytes=a.payload_bytes; }
-    require((uintptr_t)storage%256 == 0 && bytes >= a.payload_bytes);
+    size_t pay = common_q4_size(k, n);
+    impl_->info={1,2,1,1,k,n,a.kp,a.np,id,a.scale_offset,pay};
+    if (!storage) { impl_->owned.reset(new Buffer(id,pay)); storage=impl_->owned->data(); bytes=pay; }
+    require((uintptr_t)storage%256 == 0 && bytes >= pay);
     impl_->storage=storage;
 }
 CommonQ4Weight::~CommonQ4Weight() {
@@ -128,6 +172,9 @@ void * CommonQ4Weight::data() const { return impl_->storage; }
 CommonQ4WeightStatistics CommonQ4Weight::statistics() const { std::lock_guard<std::recursive_mutex> lock(mutex); return impl_->stats; }
 bool CommonQ4Weight::v7_ready() const { return impl_ && impl_->ready && impl_->v7_ready; }
 bool CommonQ4Weight::v7_super96() const { return impl_ && impl_->v7_super96; }
+bool CommonQ4Weight::v7_wave102() const { return impl_ && impl_->ready && impl_->v7_wave102; }
+bool CommonQ4Weight::v7_wave60() const { return impl_ && impl_->ready && impl_->v7_wave60; }
+const void * CommonQ4Weight::v7_ws_cl_data() const { return (impl_ && impl_->v7_ws_cl) ? impl_->v7_ws_cl->data() : nullptr; }
 const void * CommonQ4Weight::w8_scales_data() const {
     return (impl_ && impl_->ready && impl_->v7_scales_prescaled && impl_->w8_scales) ? impl_->w8_scales->data() : nullptr;
 }
@@ -139,20 +186,71 @@ static const void * common_legacy_storage(const CommonQ4Weight::Impl & w) {
 
     const CommonQ4Info & a = w.info;
     const int nt = a.n / 64, kb = a.k / 32;
-    const size_t weight_half = (size_t)nt * kb * 512;
-    const size_t scale_half = (size_t)nt * kb * 64;
-    std::vector<unsigned char> v7(2 * (weight_half + scale_half));
-    select(a.device);
-    check(xpu_memcpy(v7.data(), w.storage, v7.size(), XPU_DEVICE_TO_HOST));
-    check(xpu_wait());
-
     std::vector<float> ws_host;
+    select(a.device);
     if (w.v7_scales_prescaled && w.w8_scales) {
         ws_host.resize(a.n, 1.0f);
         check(xpu_memcpy(ws_host.data(), w.w8_scales->data(), (size_t)a.n * sizeof(float), XPU_DEVICE_TO_HOST));
         check(xpu_wait());
     }
     std::vector<unsigned char> raw((size_t)a.n * kb * 18);
+    if (w.v7_wave60 || w.v7_wave102) {
+        const int wblk = w.v7_wave60 ? 60 : 120;
+        const size_t slot_sz = w.v7_wave60 ? 32768ULL : 65536ULL;
+        const int my_tiles = nt / 4;
+        const int total_blks = my_tiles * kb;
+        const int n_waves = (total_blks + wblk - 1) / wblk;
+        std::vector<unsigned char> v7((size_t)n_waves * 8ULL * slot_sz);
+        check(xpu_memcpy(v7.data(), w.storage, v7.size(), XPU_DEVICE_TO_HOST));
+        check(xpu_wait());
+        for (int cl = 0; cl < 4; ++cl) {
+            for (int wv = 0; wv < n_waves; ++wv) {
+                const int blk0 = wv * wblk;
+                const int cnt = std::min(wblk, total_blks - blk0);
+                const int n_sgrp = (cnt + 31) / 32;
+                for (int port = 0; port < 2; ++port) {
+                    const unsigned char * slot = v7.data() + ((size_t)wv * 8ULL + (size_t)(cl * 2 + port)) * slot_sz;
+                    const unsigned char * values = slot;
+                    const int8_t * scales = (const int8_t *)(slot + (size_t)cnt * 512);
+                    for (int b = 0; b < cnt; ++b) {
+                        const int lt = (blk0 + b) / kb;
+                        const int bi = (blk0 + b) % kb;
+                        const int gtile = (w.v7_wave60 && w.v7_wave60_contig_cl) ? (cl * my_tiles + lt) : (lt * 4 + cl);
+                        const int g = b >> 5, bk = b & 31, half = bk >> 4, k16 = bk & 15;
+                        for (int c = 0; c < 32; ++c) {
+                            const int col = gtile * 64 + port * 32 + c;
+                            const int bank = c & 15, hi16 = c >> 4;
+                            unsigned char * dst = raw.data() + ((size_t)col * kb + bi) * 18;
+                            const int8_t * sb = scales + (size_t)bank * ((size_t)n_sgrp * 64) + (size_t)g * 64;
+                            float df = (float)sb[half * 32 + hi16 * 16 + k16] * (ws_host[col] * (1.0f / 8.0f));
+                            uint16_t dh = q4_f2h(df);
+                            dst[0] = (unsigned char)(dh & 0xffu); dst[1] = (unsigned char)(dh >> 8);
+                            const unsigned char * row_src = values + (size_t)bank * (cnt * 32) + b * 32;
+                            int qv[32];
+                            for (int p = 0; p < 16; ++p) {
+                                unsigned char byte = row_src[(hi16 * 8 + (p >> 1)) * 2 + (p & 1)];
+                                qv[p * 2]     = (int)(int8_t)((byte & 15u) << 4) >> 4;
+                                qv[p * 2 + 1] = (int)(int8_t)(byte & 0xf0u) >> 4;
+                            }
+                            for (int j = 0; j < 16; ++j) {
+                                dst[2 + j] = (unsigned char)(((qv[j] + 8) & 15) | (((qv[j + 16] + 8) & 15) << 4));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        common_q4::Pack packed(raw.data(), raw.size(), a.k, a.n, common_q4::Layout::Micro32Bank, common_q4::ScaleOrder::KMajor, false);
+        w.legacy_layout.reset(new Buffer(a.device, aligned(packed.bytes.size())));
+        check(xpu_memcpy(w.legacy_layout->data(), packed.bytes.data(), packed.bytes.size(), XPU_HOST_TO_DEVICE));
+        check(xpu_wait());
+        return w.legacy_layout->data();
+    }
+    const size_t weight_half = (size_t)nt * kb * 512;
+    const size_t scale_half = (size_t)nt * kb * 64;
+    std::vector<unsigned char> v7(2 * (weight_half + scale_half));
+    check(xpu_memcpy(v7.data(), w.storage, v7.size(), XPU_DEVICE_TO_HOST));
+    check(xpu_wait());
     visit_v7_chunks(nt, kb, w.v7_super96, [&](int port, size_t block, int count, const int * tiles, const int * k_blocks) {
         const auto * base = v7.data() + port * (weight_half + scale_half);
         const auto * values = base + block * 512;
@@ -196,7 +294,7 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes) {
     auto & s=*impl_; auto a=s.info;
     require(raw && bytes == (size_t)a.n*((a.k+31)/32)*18);
     auto begin=std::chrono::steady_clock::now();
-    s.v7_ready = false; s.v7_super96 = false; s.v7_scales_prescaled = false;
+    s.v7_ready = false; s.v7_super96 = false; s.v7_wave102 = false; s.v7_wave60 = false; s.v7_wave60_contig_cl = false; s.v7_ws_cl.reset(); s.v7_scales_prescaled = false;
     s.legacy_layout.reset();
     s.w8_ready = false; s.w8_on_the_fly = false;
     s.w8_data.reset(); s.w8_scales.reset();
@@ -235,51 +333,183 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes) {
                 inv_ws[r] = rmax > 0.0f ? (127.0f / rmax) : 0.0f;
             }
         }
-        std::vector<int8_t> v7buf(total_v7, 0);
-        int8_t * w_base[2] = { v7buf.data(), v7buf.data() + w_half + s_half };
-        uint16_t * s_base[2] = { (uint16_t *)(v7buf.data() + w_half), (uint16_t *)(v7buf.data() + 2 * w_half + s_half) };
-        auto pack_chunk = [&](int port, size_t blk_off, int cnt, const int * tiles, const int * kbs) {
-            int8_t * wdst = w_base[port] + blk_off * 512;
-            uint16_t * sdst = s_base[port] + blk_off * 32;
+        const bool use_wave60  = v7_wave60_eligible(a.k, a.n);
+        const bool use_wave102 = !use_wave60 && v7_wave102_eligible(a.k, a.n);
+        const size_t upload_sz = use_wave60 ? v7_wave60_bytes(a.k, a.n) : (use_wave102 ? v7_wave102_bytes(a.k, a.n) : total_v7);
+        require(upload_sz <= a.payload_bytes);
+        std::vector<int8_t> v7buf(upload_sz, 0);
+        std::vector<float> ws_cl;
+        const bool w60_contig_cl = use_wave60 && (a.n == 11008);
+        if (use_wave60) {
+            std::vector<float> d_rmax(a.n, 0.0f);
+            ws.assign(a.n, 0.0f);
+            for (int r = 0; r < a.n; ++r) {
+                float dm = 0.0f;
+                for (int b = 0; b < kb; ++b) {
+                    const unsigned char * blk = src_raw + ((size_t)r * kb + b) * 18;
+                    float ad = std::fabs(q4_h2f((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)));
+                    if (ad > dm) dm = ad;
+                }
+                d_rmax[r] = dm;
+                ws[r] = dm * (8.0f / 127.0f);
+            }
+            const int my_tiles = nt / 4;
+            const int total_blks = my_tiles * kb;
+            const int n_waves = (total_blks + 59) / 60;
+            ws_cl.assign(a.n, 0.0f);
+            for (int cl = 0; cl < 4; ++cl) {
+                for (int lt = 0; lt < my_tiles; ++lt) {
+                    const int gtile = w60_contig_cl ? (cl * my_tiles + lt) : (lt * 4 + cl);
+                    std::memcpy(&ws_cl[(cl * my_tiles + lt) * 64], &ws[gtile * 64], 64 * sizeof(float));
+                }
+            }
             int8_t qv[32];
-            for (int b = 0; b < cnt; ++b) {
-                int gtile = tiles[b], bi = kbs[b];
-                for (int c = 0; c < 32; ++c) {
-                    int col = gtile * 64 + port * 32 + c;
-                    int bank = c & 15, hi16 = c >> 4;
-                    const unsigned char * blk = src_raw + ((size_t)col * kb + bi) * 18;
-                    uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
-                    if (use_w8) {
-                        dh = q4_f2h(q4_h2f(dh) * inv_ws[col]);
-                    }
-                    sdst[(size_t)b * 32 + c] = dh;
-                    for (int j = 0; j < 16; ++j) {
-                        qv[j]      = (int8_t)((blk[2 + j] & 15) - 8);
-                        qv[j + 16] = (int8_t)((blk[2 + j] >> 4) - 8);
-                    }
-                    int8_t * row_dst = wdst + (size_t)bank * (cnt * 32) + b * 32;
-                    for (int p = 0; p < 16; ++p) {
-                        row_dst[(hi16 * 8 + (p >> 1)) * 2 + (p & 1)] =
-                            (int8_t)((qv[p * 2] & 15) | ((qv[p * 2 + 1] & 15) << 4));
+            for (int cl = 0; cl < 4; ++cl) {
+                for (int wv = 0; wv < n_waves; ++wv) {
+                    const int blk0 = wv * 60;
+                    const int cnt = std::min(60, total_blks - blk0);
+                    const int n_sgrp = (cnt + 31) / 32;
+                    for (int port = 0; port < 2; ++port) {
+                        int8_t * slot = v7buf.data() + ((size_t)wv * 8ULL + (size_t)(cl * 2 + port)) * 32768ULL;
+                        int8_t * wdst = slot;
+                        int8_t * sdst = slot + (size_t)cnt * 512;
+                        for (int b = 0; b < cnt; ++b) {
+                            const int lt = (blk0 + b) / kb;
+                            const int bi = (blk0 + b) % kb;
+                            const int gtile = w60_contig_cl ? (cl * my_tiles + lt) : (lt * 4 + cl);
+                            const int g = b >> 5, bk = b & 31, half = bk >> 4, k16 = bk & 15;
+                            for (int c = 0; c < 32; ++c) {
+                                const int col = gtile * 64 + port * 32 + c;
+                                const int bank = c & 15, hi16 = c >> 4;
+                                const unsigned char * blk = src_raw + ((size_t)col * kb + bi) * 18;
+                                float df = q4_h2f((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
+                                int si = (d_rmax[col] > 0.0f) ? (int)std::lround(df / d_rmax[col] * 127.0f) : 0;
+                                if (si > 127) si = 127;
+                                if (si < -127) si = -127;
+                                int8_t * sb = sdst + (size_t)bank * ((size_t)n_sgrp * 64) + (size_t)g * 64;
+                                sb[half * 32 + hi16 * 16 + k16] = (int8_t)si;
+                                for (int j = 0; j < 16; ++j) {
+                                    qv[j]      = (int8_t)((blk[2 + j] & 15) - 8);
+                                    qv[j + 16] = (int8_t)((blk[2 + j] >> 4) - 8);
+                                }
+                                int8_t * row_dst = wdst + (size_t)bank * (cnt * 32) + b * 32;
+                                for (int p = 0; p < 16; ++p) {
+                                    row_dst[(hi16 * 8 + (p >> 1)) * 2 + (p & 1)] =
+                                        (int8_t)((qv[p * 2] & 15) | ((qv[p * 2 + 1] & 15) << 4));
+                                }
+                            }
+                        }
                     }
                 }
             }
-        };
-        visit_v7_chunks(nt, kb, super96, pack_chunk);
+        } else if (use_wave102) {
+            std::vector<float> d_rmax(a.n, 0.0f);
+            ws.assign(a.n, 0.0f);
+            for (int r = 0; r < a.n; ++r) {
+                float dm = 0.0f;
+                for (int b = 0; b < kb; ++b) {
+                    const unsigned char * blk = src_raw + ((size_t)r * kb + b) * 18;
+                    float ad = std::fabs(q4_h2f((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)));
+                    if (ad > dm) dm = ad;
+                }
+                d_rmax[r] = dm;
+                ws[r] = dm * (8.0f / 127.0f);
+            }
+            const int my_tiles = nt / 4;
+            const int total_blks = my_tiles * kb;
+            const int n_waves = (total_blks + 119) / 120;
+            int8_t qv[32];
+            for (int cl = 0; cl < 4; ++cl) {
+                for (int wv = 0; wv < n_waves; ++wv) {
+                    const int blk0 = wv * 120;
+                    const int cnt = std::min(120, total_blks - blk0);
+                    const int n_sgrp = (cnt + 31) / 32;
+                    for (int port = 0; port < 2; ++port) {
+                        int8_t * slot = v7buf.data() + ((size_t)wv * 8ULL + (size_t)(cl * 2 + port)) * 65536ULL;
+                        int8_t * wdst = slot;
+                        int8_t * sdst = slot + (size_t)cnt * 512;
+                        for (int b = 0; b < cnt; ++b) {
+                            const int lt = (blk0 + b) / kb;
+                            const int bi = (blk0 + b) % kb;
+                            const int gtile = lt * 4 + cl;
+                            const int g = b >> 5, bk = b & 31, half = bk >> 4, k16 = bk & 15;
+                            for (int c = 0; c < 32; ++c) {
+                                const int col = gtile * 64 + port * 32 + c;
+                                const int bank = c & 15, hi16 = c >> 4;
+                                const unsigned char * blk = src_raw + ((size_t)col * kb + bi) * 18;
+                                float df = q4_h2f((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
+                                int si = (d_rmax[col] > 0.0f) ? (int)std::lround(df / d_rmax[col] * 127.0f) : 0;
+                                if (si > 127) si = 127;
+                                if (si < -127) si = -127;
+                                int8_t * sb = sdst + (size_t)bank * ((size_t)n_sgrp * 64) + (size_t)g * 64;
+                                sb[half * 32 + hi16 * 16 + k16] = (int8_t)si;
+                                for (int j = 0; j < 16; ++j) {
+                                    qv[j]      = (int8_t)((blk[2 + j] & 15) - 8);
+                                    qv[j + 16] = (int8_t)((blk[2 + j] >> 4) - 8);
+                                }
+                                int8_t * row_dst = wdst + (size_t)bank * (cnt * 32) + b * 32;
+                                for (int p = 0; p < 16; ++p) {
+                                    row_dst[(hi16 * 8 + (p >> 1)) * 2 + (p & 1)] =
+                                        (int8_t)((qv[p * 2] & 15) | ((qv[p * 2 + 1] & 15) << 4));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            int8_t * w_base[2] = { v7buf.data(), v7buf.data() + w_half + s_half };
+            uint16_t * s_base[2] = { (uint16_t *)(v7buf.data() + w_half), (uint16_t *)(v7buf.data() + 2 * w_half + s_half) };
+            auto pack_chunk = [&](int port, size_t blk_off, int cnt, const int * tiles, const int * kbs) {
+                int8_t * wdst = w_base[port] + blk_off * 512;
+                uint16_t * sdst = s_base[port] + blk_off * 32;
+                int8_t qv[32];
+                for (int b = 0; b < cnt; ++b) {
+                    int gtile = tiles[b], bi = kbs[b];
+                    for (int c = 0; c < 32; ++c) {
+                        int col = gtile * 64 + port * 32 + c;
+                        int bank = c & 15, hi16 = c >> 4;
+                        const unsigned char * blk = src_raw + ((size_t)col * kb + bi) * 18;
+                        uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+                        if (use_w8) {
+                            dh = q4_f2h(q4_h2f(dh) * inv_ws[col]);
+                        }
+                        sdst[(size_t)b * 32 + c] = dh;
+                        for (int j = 0; j < 16; ++j) {
+                            qv[j]      = (int8_t)((blk[2 + j] & 15) - 8);
+                            qv[j + 16] = (int8_t)((blk[2 + j] >> 4) - 8);
+                        }
+                        int8_t * row_dst = wdst + (size_t)bank * (cnt * 32) + b * 32;
+                        for (int p = 0; p < 16; ++p) {
+                            row_dst[(hi16 * 8 + (p >> 1)) * 2 + (p & 1)] =
+                                (int8_t)((qv[p * 2] & 15) | ((qv[p * 2 + 1] & 15) << 4));
+                        }
+                    }
+                }
+            };
+            visit_v7_chunks(nt, kb, super96, pack_chunk);
+        }
         s.stats.pack_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
         select(a.device); check(xpu_wait()); begin=std::chrono::steady_clock::now();
-        check(xpu_memcpy(s.storage,v7buf.data(),total_v7,XPU_HOST_TO_DEVICE));
-        if (use_w8) {
+        check(xpu_memcpy(s.storage,v7buf.data(),upload_sz,XPU_HOST_TO_DEVICE));
+        if (use_w8 || use_wave102 || use_wave60) {
             s.w8_scales.reset(new Buffer(a.device, aligned(ws.size() * sizeof(float))));
             check(xpu_memcpy(s.w8_scales->data(), ws.data(), ws.size() * sizeof(float), XPU_HOST_TO_DEVICE));
+            if (use_wave60) {
+                s.v7_ws_cl.reset(new Buffer(a.device, aligned(ws_cl.size() * sizeof(float))));
+                check(xpu_memcpy(s.v7_ws_cl->data(), ws_cl.data(), ws_cl.size() * sizeof(float), XPU_HOST_TO_DEVICE));
+            }
             s.v7_scales_prescaled = true;
-            s.w8_on_the_fly = true;
-            s.w8_ready = true;
+            if (use_w8) {
+                s.w8_on_the_fly = true;
+                s.w8_ready = true;
+            }
         }
         check(xpu_wait());
         s.stats.upload_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
-        ++s.stats.uploads; s.stats.upload_bytes+=total_v7; s.ready=true;
-        s.v7_ready = true; s.v7_super96 = super96;
+        ++s.stats.uploads; s.stats.upload_bytes+=upload_sz; s.ready=true;
+        s.v7_ready = true; s.v7_wave60 = use_wave60; s.v7_wave60_contig_cl = w60_contig_cl;
+        s.v7_wave102 = use_wave102; s.v7_super96 = (use_wave102 || use_wave60) ? false : super96;
     } else {
         common_q4::Pack packed((const unsigned char *)raw,bytes,a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor,false);
         s.stats.pack_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
@@ -373,7 +603,7 @@ struct CommonQ4Workspace::Impl {
     bool crop_only=false,crop_running=false;
     std::function<void()> pending;
     int tp_pair_glu_gate=-1;
-    Kernel::Impl programs[64];
+    Kernel::Impl programs[68];
     xdnn::Context * w8_vendor = nullptr;
     std::unique_ptr<Buffer> w8_tmp, w8_d127, w8_d1, w8_q16, w8_dmax, w8_abs, w8_inv, w8_norm, w8_i32, w8_hbm_scratch;
     CommonQ4TPStatistics tp_stats{};
@@ -670,10 +900,13 @@ void ensure_w8_vendor(CommonQ4Workspace::Impl & s, int id) {
         check(xpu_wait());
     }
     if (!s.w8_i32) {
-        s.w8_i32.reset(new Buffer(id, 1024));
-        int8_t eye[1024] = {};
+        s.w8_i32.reset(new Buffer(id, 17408));
+        std::vector<int8_t> eye(17408, 0);
         for (int i = 0; i < 32; ++i) eye[i * 32 + i] = 1;
-        check(xpu_memcpy(s.w8_i32->data(), eye, sizeof(eye), XPU_HOST_TO_DEVICE));
+        for (int bk = 0; bk < 32; ++bk)
+            for (int r = 0; r < 16; ++r)
+                eye[1024 + bk * 512 + r * 32 + bk] = 1;
+        check(xpu_memcpy(s.w8_i32->data(), eye.data(), eye.size(), XPU_HOST_TO_DEVICE));
         check(xpu_wait());
     }
 }
@@ -731,7 +964,7 @@ int launch_w8_quant(CommonQ4Workspace::Impl & s, int id, void * q, void * sc_rma
 }
 bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Info & a, const CommonQ4Weight::Impl & w,
                     const void * input, int m, InputType type, const CommonQ4ActivationLease::Impl * prepared=nullptr) {
-    if (m == 1 && w.v7_ready && type == InputType::f32 &&
+    if (m == 1 && w.v7_ready && !w.v7_wave60 && type == InputType::f32 &&
         (!prepared || (prepared->storage && prepared->storage->v7_m1))) {
         select(id);
         void * aq = nullptr, * as = nullptr;
@@ -749,7 +982,14 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
         }
         void * z = nullptr; const void * W0 = w.storage;
         const void * ws0 = (w.v7_scales_prescaled && w.w8_scales) ? w.w8_scales->data() : nullptr;
-        if (w.v7_super96) {
+        if (w.v7_wave102) {
+            ensure_w8_vendor(s, id);
+            const void * eye = s.w8_i32->data();
+            native_launch(common_program(s, 64, "kunlun-q4-q8-gemv-wave102", true),
+                {native_arg(y), native_arg(z), native_arg(z), native_arg(W0), native_arg(z), native_arg(z),
+                 native_arg(aq), native_arg(as), native_arg(ws0), native_arg(z), native_arg(z), native_arg(eye),
+                 native_arg(n_val), native_arg(k_val), native_arg(one)}, 8);
+        } else if (w.v7_super96) {
             native_launch(common_program(s, 58, "kunlun-q4-q8-gemv-super96", true),
                 {native_arg(y), native_arg(z), native_arg(z), native_arg(W0), native_arg(z), native_arg(z),
                  native_arg(aq), native_arg(as), native_arg(ws0), native_arg(z), native_arg(z),
@@ -772,7 +1012,7 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
         ++s.stats.calls; ++matmuls[id];
         return true;
     }
-    if (w8_pp_enabled() && m >= 2 && type == InputType::f32 && w.w8_ready &&
+    if (w8_pp_enabled() && (m >= 2 || w.v7_wave60) && type == InputType::f32 && w.w8_ready &&
         (!prepared || (prepared->storage && prepared->storage->w8_pp))) {
         select(id);
         ensure_w8_vendor(s, id);
@@ -805,30 +1045,45 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
         m1_note_sdnn_clobber(s.id);
         if (w.w8_on_the_fly) {
             const int nt = a.n / 64, kb = a.k / 32;
-            const int min_tiles = w.v7_super96 ? 2 : 1;
-            const size_t min_bytes = (size_t)min_tiles * 64 * a.k;
+            const int min_tiles = (w.v7_wave60 || w.v7_wave102) ? 4 : (w.v7_super96 ? 2 : 1);
+            const bool full_contig_dq = w.v7_wave60 && w.v7_wave60_contig_cl;
+            const size_t min_bytes = full_contig_dq ? ((size_t)a.n * a.k) : ((size_t)min_tiles * 64 * a.k);
             size_t scratch_bytes = 0;
             void * w8_buf = acquire_w8_scratch(s, id, min_bytes, scratch_bytes);
-            int max_tiles = (int)(scratch_bytes / ((size_t)64 * a.k));
-            if (w.v7_super96) max_tiles &= ~1;
-            if (max_tiles < min_tiles) max_tiles = min_tiles;
-            if (max_tiles > nt) max_tiles = nt;
+            int max_tiles = full_contig_dq ? std::min(nt, 64) : (int)(scratch_bytes / ((size_t)64 * a.k));
+            if (!full_contig_dq) {
+                if (w.v7_wave60 || w.v7_wave102) max_tiles &= ~3;
+                else if (w.v7_super96) max_tiles &= ~1;
+                if (max_tiles < min_tiles) max_tiles = min_tiles;
+                if (max_tiles > nt) max_tiles = nt;
+            }
             const int max_n_chunk = max_tiles * 64;
             native_reserve(s.w8_tmp, id, aligned((size_t)fc_m * max_n_chunk * 4));
             void * tmp = s.w8_tmp->data();
             const void * w_v7 = w.storage;
             const void * eye = s.w8_i32->data();
-            int pack_nk = (nt << 16) | (kb << 1) | (w.v7_super96 ? 1 : 0);
+            int pack_nk = (nt << 16) | (kb << 1) | ((w.v7_wave60 ? w.v7_wave60_contig_cl : w.v7_super96) ? 1 : 0);
+            if (full_contig_dq) {
+                int pack_all = nt; // tile0=0, n_tiles=nt -> all 4 clusters run 100% in parallel!
+                native_launch(common_program(s, 66, "kunlun-v7-wave60-dequant-w8", true),
+                    {native_arg(w8_buf), native_arg(w_v7), native_arg(eye),
+                     native_arg(pack_nk), native_arg(pack_all)}, 8);
+            }
             for (int t0 = 0; t0 < nt; t0 += max_tiles) {
                 int n_t = std::min(max_tiles, nt - t0);
                 int n_chunk = n_t * 64;
                 int n_off = t0 * 64;
                 int pack_t = (t0 << 16) | n_t;
-                native_launch(common_program(s, 60, "kunlun-v7-dequant-w8", true),
-                    {native_arg(w8_buf), native_arg(w_v7), native_arg(eye),
-                     native_arg(pack_nk), native_arg(pack_t)}, 8);
+                const void * w8_chunk = full_contig_dq ? (const char *)w8_buf + (size_t)n_off * a.k : w8_buf;
+                if (!full_contig_dq) {
+                    native_launch(w.v7_wave60  ? common_program(s, 66, "kunlun-v7-wave60-dequant-w8", true)
+                                : w.v7_wave102 ? common_program(s, 65, "kunlun-v7-wave102-dequant-w8", true)
+                                               : common_program(s, 60, "kunlun-v7-dequant-w8", true),
+                        {native_arg(w8_buf), native_arg(w_v7), native_arg(eye),
+                         native_arg(pack_nk), native_arg(pack_t)}, 8);
+                }
                 check(xdnn::fc<int8_t, int8_t, float, int8_t>(
-                    s.w8_vendor, (const int8_t *)q, (const int8_t *)w8_buf, (float *)tmp,
+                    s.w8_vendor, (const int8_t *)q, (const int8_t *)w8_chunk, (float *)tmp,
                     fc_m, n_chunk, a.k, false, true, d127, d127, nullptr));
                 if (n_chunk <= 4096 && (n_chunk % 16) == 0 && !(n_off + n_chunk == a.n && ldy > a.n)) {
                     native_launch(common_program(s, 63, "kunlun-combine-2pass-sdnn", true),
@@ -910,7 +1165,7 @@ void common_q4_matmul(CommonQ4Workspace & workspace, int id, void * y, const Com
     require(!s.pending && !s.preparing && !s.post_pending && !s.crop_pending && !s.crop_running);
     require(w.ready && id == a.device && common_q4_supported(a.k,a.n));
     auto expected=common_q4::describe(a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
-    require(a.abi_version==1 && a.quant_type==2 && a.layout==1 && a.scale_order==1 && a.kp==expected.kp && a.np==expected.np && a.scale_offset==expected.scale_offset && a.payload_bytes==expected.payload_bytes);
+    require(a.abi_version==1 && a.quant_type==2 && a.layout==1 && a.scale_order==1 && a.kp==expected.kp && a.np==expected.np && a.scale_offset==expected.scale_offset && a.payload_bytes==common_q4_size(a.k,a.n));
     require(m>0 && (size_t)m*a.k<=INT_MAX/4 && (size_t)m*a.n<=INT_MAX/4 && input && y && (type==InputType::f32 || type==InputType::f16));
     int bytes=type==InputType::f16?2:4;
     uintptr_t yp=(uintptr_t)y,xp=(uintptr_t)input,wp=(uintptr_t)w.storage;

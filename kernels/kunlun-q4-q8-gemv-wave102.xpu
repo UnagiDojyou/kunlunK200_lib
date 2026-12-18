@@ -1,0 +1,311 @@
+#include "q4-q8-common.h"
+
+struct WaveMat {
+    _global_ptr_ float *y;
+    _global_ptr_ const int8_t *w;
+    _global_ptr_ const float *ws;
+};
+
+template<int cid>
+static __device__ __attribute__((noinline)) void run_wave120(
+    const WaveMat *mats, _global_ptr_ const float *act_s_gm, float *lm_act_s,
+    int my_tiles, int kb, int nmat, int cl, int overlap_act)
+{
+    const int total_blks = my_tiles * kb;
+    const int wpm = (total_blks + 119) / 120;
+    const int total_steps = wpm * nmat;
+    const int engine = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==2)?MAC :
+                       (cid==3)?DS_0    : (cid==4)?DS_1    : (cid==5)?EW  : DMAOUT;
+    const int delay = (cid==0||cid==1)?0 : (cid==3||cid==4)?1 : (cid==2)?2 : (cid==5)?3 : 4;
+
+    int held = 0, mat = 0, w = 0, lt = 0, kb0 = 0;
+    for (int step = 0; step < total_steps + 4; ++step) {
+        if (held) { xfence_unlock(engine); held = 0; }
+        sync();
+        if (overlap_act && step == 0) {
+            if (cid == 3) {
+                xfence_lock(DS_0);
+                ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(32); ds_cfg_output_bank(NBANKS);
+                for (int b = 0; b < 64; ++b) ds_shuffle_batch(&((v32i8 *)0)[b * 32][0], (int8_t *)(65536 + b * 512), 32, DS_L1D);
+                if (mats[0].ws != nullptr) {
+                    ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16);
+                    ds_shuffle_coa(nmat * my_tiles * 4, &((v16f32 *)0)[3072][0], (float *)98304, DS_L1E);
+                }
+                held = 1;
+            } else if (cid == 4) {
+                xfence_lock(DS_1);
+                ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(32); ds_cfg_output_bank(NBANKS);
+                for (int b = 0; b < 64; ++b) ds_shuffle_batch(&((v32i8 *)0)[(64 + b) * 32][0], (int8_t *)(65536 + b * 512), 32, DS_L1D);
+                ds_shuffle_batch(&((v32i8 *)0)[4096][0], (int8_t *)98304, 32, DS_L1D);
+                ds_shuffle_batch(&((v32i8 *)0)[4128][0], (int8_t *)(98304 + 512), 32, DS_L1D);
+                held = 1;
+            } else if (cid == 2) {
+                GM2LM(act_s_gm, lm_act_s, 128 * 4);
+            }
+        }
+        int t = step - delay;
+        if (t < 0 || t >= total_steps) continue;
+
+        const int rem_blks = total_blks - w * 120;
+        const int cnt = (rem_blks > 120) ? 120 : rem_blks;
+        const int n_sgrp = (cnt + 31) >> 5;
+        const int cA = (kb - kb0 < cnt) ? (kb - kb0) : cnt;
+        const int cB = cnt - cA;
+        const int finishes = (kb0 + cnt >= kb) ? 1 : 0;
+        const int buf = t & 1;
+        const int out_slot = (mat * my_tiles + lt) & 7;
+        const int gtile = lt * 4 + cl;
+
+        if (cid == 0) {
+            xfence_lock(DMAIN_0);
+            auto slot = gptr_i8(mats[mat].w, ((long long)w * 8LL + (long long)(cl * 2)) * 65536LL);
+            dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
+            dma_i((int8_t *)(buf * 65536), lowptr(slot), cnt * 512 + n_sgrp * 1024);
+            held = 1;
+        } else if (cid == 1) {
+            xfence_lock(DMAIN_1);
+            auto slot = gptr_i8(mats[mat].w, ((long long)w * 8LL + (long long)(cl * 2 + 1)) * 65536LL);
+            dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
+            dma_i((int8_t *)(buf * 65536), lowptr(slot), cnt * 512 + n_sgrp * 1024);
+            held = 1;
+        } else if (cid == 3) {
+            xfence_lock(DS_0);
+            ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_cfg_blkx(cnt * 16);
+            ds_shuffle_batch(&((v32i8 *)0)[buf * 4096][0], (int8_t *)(buf * 65536), cnt * 16, DS_L1W);
+            ds_shuffle_cfg_blkx(n_sgrp * 32);
+            ds_shuffle_batch(&((v32i8 *)0)[8192 + buf * 256][0], (int8_t *)(buf * 65536 + cnt * 512), n_sgrp * 32, DS_L1W);
+            held = 1;
+        } else if (cid == 4) {
+            xfence_lock(DS_1);
+            ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_cfg_blkx(cnt * 16);
+            ds_shuffle_batch(&((v32i8 *)0)[buf * 4096 + 1920][0], (int8_t *)(buf * 65536), cnt * 16, DS_L1W);
+            ds_shuffle_cfg_blkx(n_sgrp * 32);
+            ds_shuffle_batch(&((v32i8 *)0)[8192 + buf * 256 + 128][0], (int8_t *)(buf * 65536 + cnt * 512), n_sgrp * 32, DS_L1W);
+            held = 1;
+        } else if (cid == 2) {
+            xfence_lock(MAC);
+            v16f32 *e0 = &((v16f32 *)0)[buf * 512];
+            v16f32 *e1 = &((v16f32 *)0)[buf * 512 + 256];
+            v32i8 *w0p = &((v32i8 *)0)[buf * 4096];
+            v32i8 *w1p = &((v32i8 *)0)[buf * 4096 + 1920];
+            mm_cfg_stride(1); mm_cfg_basic_int8(32, 1, 128);
+            int b = 0;
+            for (; b + 4 <= cA; b += 4) {
+                int k0 = kb0 + b;
+                mm_cfg_dequant_scale(lm_act_s[k0+0]); mm_int4(&e0[b+0], &((v32i8 *)0)[(k0+0)*32], &w0p[(b+0)*16], MAC_INT8_D8W4); mm_int4(&e1[b+0], &((v32i8 *)0)[(k0+0)*32], &w1p[(b+0)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[k0+1]); mm_int4(&e0[b+1], &((v32i8 *)0)[(k0+1)*32], &w0p[(b+1)*16], MAC_INT8_D8W4); mm_int4(&e1[b+1], &((v32i8 *)0)[(k0+1)*32], &w1p[(b+1)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[k0+2]); mm_int4(&e0[b+2], &((v32i8 *)0)[(k0+2)*32], &w0p[(b+2)*16], MAC_INT8_D8W4); mm_int4(&e1[b+2], &((v32i8 *)0)[(k0+2)*32], &w1p[(b+2)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[k0+3]); mm_int4(&e0[b+3], &((v32i8 *)0)[(k0+3)*32], &w0p[(b+3)*16], MAC_INT8_D8W4); mm_int4(&e1[b+3], &((v32i8 *)0)[(k0+3)*32], &w1p[(b+3)*16], MAC_INT8_D8W4);
+            }
+            for (; b < cA; ++b) {
+                int k0 = kb0 + b;
+                mm_cfg_dequant_scale(lm_act_s[k0]); mm_int4(&e0[b], &((v32i8 *)0)[k0*32], &w0p[b*16], MAC_INT8_D8W4); mm_int4(&e1[b], &((v32i8 *)0)[k0*32], &w1p[b*16], MAC_INT8_D8W4);
+            }
+            int b2 = 0;
+            for (; b2 + 4 <= cB; b2 += 4) {
+                int o = cA + b2;
+                mm_cfg_dequant_scale(lm_act_s[b2+0]); mm_int4(&e0[o+0], &((v32i8 *)0)[(b2+0)*32], &w0p[(o+0)*16], MAC_INT8_D8W4); mm_int4(&e1[o+0], &((v32i8 *)0)[(b2+0)*32], &w1p[(o+0)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[b2+1]); mm_int4(&e0[o+1], &((v32i8 *)0)[(b2+1)*32], &w0p[(o+1)*16], MAC_INT8_D8W4); mm_int4(&e1[o+1], &((v32i8 *)0)[(b2+1)*32], &w1p[(o+1)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[b2+2]); mm_int4(&e0[o+2], &((v32i8 *)0)[(b2+2)*32], &w0p[(o+2)*16], MAC_INT8_D8W4); mm_int4(&e1[o+2], &((v32i8 *)0)[(b2+2)*32], &w1p[(o+2)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_act_s[b2+3]); mm_int4(&e0[o+3], &((v32i8 *)0)[(b2+3)*32], &w0p[(o+3)*16], MAC_INT8_D8W4); mm_int4(&e1[o+3], &((v32i8 *)0)[(b2+3)*32], &w1p[(o+3)*16], MAC_INT8_D8W4);
+            }
+            for (; b2 < cB; ++b2) {
+                int o = cA + b2;
+                mm_cfg_dequant_scale(lm_act_s[b2]); mm_int4(&e0[o], &((v32i8 *)0)[b2*32], &w0p[o*16], MAC_INT8_D8W4); mm_int4(&e1[o], &((v32i8 *)0)[b2*32], &w1p[o*16], MAC_INT8_D8W4);
+            }
+            mm_cfg_basic_int8(32, 16, 128);
+            mm_cfg_dequant_scale(1.0f / 8.0f);
+            v16f32 *s0 = &((v16f32 *)0)[1024 + buf * 512];
+            v16f32 *s1 = &((v16f32 *)0)[1024 + buf * 512 + 256];
+            v32i8 *sw0 = &((v32i8 *)0)[8192 + buf * 256];
+            v32i8 *sw1 = &((v32i8 *)0)[8192 + buf * 256 + 128];
+            v32i8 *A0 = &((v32i8 *)0)[kb * 32];
+            v32i8 *A1 = &((v32i8 *)0)[kb * 32 + 32];
+            for (int g = 0; g < n_sgrp; ++g) {
+                mm_int8(s0 + g * 32, A0, sw0 + g * 32);
+                mm_int8(s1 + g * 32, A0, sw1 + g * 32);
+                if (g * 32 + 16 < cnt) {
+                    mm_int8(s0 + g * 32 + 16, A1, sw0 + g * 32);
+                    mm_int8(s1 + g * 32 + 16, A1, sw1 + g * 32);
+                }
+            }
+            held = 1;
+        } else if (cid == 5) {
+            xfence_lock(EW);
+            v16f32 *e0 = &((v16f32 *)0)[buf * 512];
+            v16f32 *s0 = &((v16f32 *)0)[1024 + buf * 512];
+            v16f32 *t0 = &((v16f32 *)0)[2048];
+            v16f32 *acc = &((v16f32 *)0)[2560];
+            v16f32 *tmp = &((v16f32 *)0)[2564];
+            ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+            ew_cfg_coeff_scalar(0.f, 0.f, 1.f); ew_cfg_stream_size(cnt);
+            ew_dsmul(t0 +   0, e0 +   0, s0 +   0, EW_L1E);
+            ew_dsmul(t0 + 128, e0 + 128, s0 + 128, EW_L1E);
+            ew_dsmul(t0 + 256, e0 + 256, s0 + 256, EW_L1E);
+            ew_dsmul(t0 + 384, e0 + 384, s0 + 384, EW_L1E);
+            xfence();
+
+            v16f32 *dstA = (kb0 == 0 && !finishes) ? acc : tmp;
+            ew_cfg_stream_size(cA);
+            ew_ssvsum(dstA + 0, t0 +   0, EW_L1E);
+            ew_ssvsum(dstA + 1, t0 + 128, EW_L1E);
+            ew_ssvsum(dstA + 2, t0 + 256, EW_L1E);
+            ew_ssvsum(dstA + 3, t0 + 384, EW_L1E);
+
+            if (!finishes) {
+                if (kb0 > 0) {
+                    xfence();
+                    ew_cfg_coeff_scalar(1.f, 1.f, 0.f); ew_cfg_stream_size(4);
+                    ew_dsmadd(acc, acc, tmp, EW_L1E);
+                }
+            } else {
+                xfence();
+                v16f32 *sumv = acc;
+                if (kb0 > 0) {
+                    ew_cfg_coeff_scalar(1.f, 1.f, 0.f); ew_cfg_stream_size(4);
+                    ew_dsmadd(acc, acc, tmp, EW_L1E);
+                    xfence();
+                } else {
+                    sumv = tmp;
+                }
+                if (mats[mat].ws != nullptr) {
+                    v16f32 *wsp = &((v16f32 *)0)[3072 + (mat * my_tiles + lt) * 4];
+                    ew_cfg_coeff_scalar(0.f, 0.f, 1.f); ew_cfg_stream_size(4);
+                    ew_dsmul(&((v16f32 *)0)[out_slot * 4], sumv, wsp, EW_L2E);
+                } else {
+                    ew_cfg_coeff_scalar(1.f, 0.f, 0.f); ew_cfg_stream_size(4);
+                    ew_dsmadd(&((v16f32 *)0)[out_slot * 4], sumv, sumv, EW_L2E);
+                }
+                if (cB > 0) {
+                    xfence();
+                    ew_cfg_stream_size(cB);
+                    ew_ssvsum(acc + 0, t0 +   0 + cA, EW_L1E);
+                    ew_ssvsum(acc + 1, t0 + 128 + cA, EW_L1E);
+                    ew_ssvsum(acc + 2, t0 + 256 + cA, EW_L1E);
+                    ew_ssvsum(acc + 3, t0 + 384 + cA, EW_L1E);
+                }
+            }
+            held = 1;
+        } else if (cid == 6 && finishes) {
+            xfence_lock(RS);
+            rs_row_cfg_stride(1, 1); rs_row_cfg_loop(4);
+            rs_row_batch(&((v16f32 *)0)[out_slot * 4][0], &((v16f32 *)0)[out_slot * 4][0], NBANKS);
+            { xfence_unlock(RS); }
+            xfence_lock(DMAOUT);
+            auto yp = gptr_f32(mats[mat].y, (long long)gtile * 64LL);
+            dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
+            dma_o(lowptr(yp), (v16f32 *)(out_slot * 256), 256);
+            held = 1;
+        }
+
+        if (++w == wpm) {
+            w = 0; ++mat; lt = 0; kb0 = 0;
+        } else {
+            kb0 += cnt;
+            if (kb0 >= kb) { kb0 -= kb; ++lt; }
+        }
+    }
+    if (held) { xfence_unlock(engine); }
+}
+
+__global__ void kunlun_q4_q8_gemv_wave102(
+    float *y0, float *y1, float *y2,
+    const int8_t *W0, const int8_t *W1, const int8_t *W2,
+    const int8_t *act_q, const float *act_s,
+    const float *ws0, const float *ws1, const float *ws2,
+    const int8_t *i16_ident,
+    int n_per_mat, int k_val, int nmat)
+{
+    const int cid = core_id(), cl = cluster_id();
+    const int nt = n_per_mat / 64;
+    const int my_tiles = nt / 4;
+    const int kb = k_val / 32;
+
+    __local__ __attribute__((aligned(64))) WaveMat mats[3];
+    mats[0] = {y0, W0, ws0};
+    mats[1] = {y1, W1, ws1};
+    mats[2] = {y2, W2, ws2};
+
+    __local__ __attribute__((aligned(64))) float lm_act_s[352];
+    const int overlap_act = (kb == 128 && nmat * my_tiles <= 96) ? 1 : 0;
+    if (overlap_act) {
+        if (cid == 0) {
+            xfence_lock(DMAIN_0);
+            auto ap = gptr_i8(act_q, 0);
+            dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(ap), 0.f);
+            dma_cfg_2d(64, 512, 32); dma_i_2d((int8_t *)65536, lowptr(ap), 32);
+            if (ws0 != nullptr) {
+                for (int m = 0; m < nmat; ++m) {
+                    auto sp = gptr_cf32(mats[m].ws, (long long)cl * 64LL);
+                    dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(sp), 0.f);
+                    dma_cfg_2d(my_tiles, 256, 4 * 256);
+                    dma_i_2d((float *)(98304 + m * my_tiles * 256), lowptr(sp), 256);
+                }
+            }
+            { xfence_unlock(DMAIN_0); }
+        } else if (cid == 1) {
+            xfence_lock(DMAIN_1);
+            auto ap = gptr_i8(act_q, 64 * 32);
+            dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(ap), 0.f);
+            dma_cfg_2d(64, 512, 32); dma_i_2d((int8_t *)65536, lowptr(ap), 32);
+            dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(i16_ident), 0.f);
+            dma_i((int8_t *)98304, lowptr(i16_ident), 1024);
+            { xfence_unlock(DMAIN_1); }
+        }
+    } else {
+        if (cid == 2) GM2LM(act_s, lm_act_s, kb * 4);
+        const int half_b = (kb + 1) / 2;
+        const int ws_l2_off = half_b * 512;
+        if (cid == 0) {
+            auto ap = gptr_i8(act_q, 0);
+            xfence_lock(DMAIN_0);
+            dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(ap), 0.f);
+            dma_cfg_2d(half_b, 512, 32); dma_i_2d((int8_t *)0, lowptr(ap), 32);
+            if (ws0 != nullptr) {
+                for (int m = 0; m < nmat; ++m) {
+                    auto sp = gptr_cf32(mats[m].ws, (long long)cl * 64LL);
+                    dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(sp), 0.f);
+                    dma_cfg_2d(my_tiles, 256, 4 * 256);
+                    dma_i_2d((float *)(ws_l2_off + m * my_tiles * 256), lowptr(sp), 256);
+                }
+            }
+            { xfence_unlock(DMAIN_0); }
+        } else if (cid == 1) {
+            auto ap = gptr_i8(act_q, (long long)half_b * 32LL);
+            xfence_lock(DMAIN_1);
+            dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(ap), 0.f);
+            dma_cfg_2d(kb - half_b, 512, 32); dma_i_2d((int8_t *)0, lowptr(ap), 32);
+            dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(i16_ident), 0.f);
+            dma_i((int8_t *)ws_l2_off, lowptr(i16_ident), 1024);
+            { xfence_unlock(DMAIN_1); }
+        }
+        sync();
+        if (cid == 3) {
+            xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(32); ds_cfg_output_bank(NBANKS);
+            for (int b = 0; b < half_b; ++b) ds_shuffle_batch(&((v32i8 *)0)[b * 32][0], (int8_t *)(b * 512), 32, DS_L1D);
+            if (ws0 != nullptr) {
+                ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16);
+                ds_shuffle_coa(nmat * my_tiles * 4, &((v16f32 *)0)[3072][0], (float *)ws_l2_off, DS_L1E);
+            }
+            { xfence_unlock(DS_0); }
+        } else if (cid == 4) {
+            xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(32); ds_cfg_output_bank(NBANKS);
+            for (int b = 0; b < kb - half_b; ++b) ds_shuffle_batch(&((v32i8 *)0)[(half_b + b) * 32][0], (int8_t *)(b * 512), 32, DS_L1D);
+            ds_shuffle_batch(&((v32i8 *)0)[kb * 32][0], (int8_t *)ws_l2_off, 32, DS_L1D);
+            ds_shuffle_batch(&((v32i8 *)0)[kb * 32 + 32][0], (int8_t *)(ws_l2_off + 512), 32, DS_L1D);
+            { xfence_unlock(DS_1); }
+        }
+    }
+
+    if      (cid == 0) run_wave120<0>(mats, act_s, lm_act_s, my_tiles, kb, nmat, cl, overlap_act);
+    else if (cid == 1) run_wave120<1>(mats, act_s, lm_act_s, my_tiles, kb, nmat, cl, overlap_act);
+    else if (cid == 2) run_wave120<2>(mats, act_s, lm_act_s, my_tiles, kb, nmat, cl, overlap_act);
+    else if (cid == 3) run_wave120<3>(mats, act_s, lm_act_s, my_tiles, kb, nmat, cl, overlap_act);
+    else if (cid == 4) run_wave120<4>(mats, act_s, lm_act_s, my_tiles, kb, nmat, cl, overlap_act);
+    else if (cid == 5) run_wave120<5>(mats, act_s, lm_act_s, my_tiles, kb, nmat, cl, overlap_act);
+    else if (cid == 6) run_wave120<6>(mats, act_s, lm_act_s, my_tiles, kb, nmat, cl, overlap_act);
+    else               run_wave120<7>(mats, act_s, lm_act_s, my_tiles, kb, nmat, cl, overlap_act);
+    sync();
+}

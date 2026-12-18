@@ -34,7 +34,7 @@ foreach(name kunlun-row-pair-7b kunlun-row-pair-tiny kunlun-row-pair-join kunlun
     kunlun-q4-q8-gemv-super96 kunlun-q4-q8-gemv-gen
     kunlun-m1-sum-res-rms-mul-q8 kunlun-m1-sum-res-rms-mul-q8-4cl kunlun-m1-swiglu-q8 kunlun-m1-quant-q8
     kunlun-m1-rope-kv-qpeak kunlun-m1-attn-softmax kunlun-m1-flash-kq kunlun-m1-flash-pv
-    kunlun-lmhead-w8-m1 kunlun-gu-swiglu-q8 kunlun-m1-flash-attn-fused kunlun-q4-q8-gemv-down-u86 kunlun-q4-q8-gemv-wo-u64)
+    kunlun-lmhead-w8-m1 kunlun-gu-swiglu-q8 kunlun-m1-flash-attn-fused kunlun-q4-q8-gemv-down-u86 kunlun-q4-q8-gemv-wo-u64 kunlun-m1-rope-kv-qpeak-h32 kunlun-m1-flash-attn-fused-h32 kunlun-q4-q8-gemv-down-k11008 kunlun-q4-q8-gemv-wave102 kunlun-gu-swiglu-q8-wave102 kunlun-v7-wave102-dequant-w8 kunlun-m1-rope-flash-attn-h32 kunlun-q4-q8-gemv-wave60 kunlun-gu-swiglu-q8-wave60 kunlun-m1-fused-rope-fa-h32 kunlun-sdnn-rms-pt kunlun-lmhead-w8-lf kunlun-v7-wave60-dequant-w8)
     if(KUNLUN_PREBUILT_KERNELS)
         foreach(ext bin entry)
             configure_file("${KUNLUN_PREBUILT_KERNELS}/${name}.${ext}" "${kernel_output}/${name}.${ext}" COPYONLY)

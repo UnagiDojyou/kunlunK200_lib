@@ -48,9 +48,182 @@ struct Q6KWeight::Impl {
     void *storage;
     bool ready=false;
     std::unique_ptr<Buffer> w8_data, w8_scales, w8_sdnn_shard;
+    mutable std::unique_ptr<Buffer> w8_sdnn_full;
+    mutable std::unique_ptr<Buffer> w8_sdnn_lf;
+    mutable std::unique_ptr<Buffer> q4_w60_data, q4_w60_ws_cl;
     bool w8_ready=false;
     bool w8_sdnn_ready=false;
+    mutable bool w8_sdnn_full_ready=false;
+    mutable bool w8_sdnn_lf_ready=false;
+    mutable bool q4_w60_ready=false;
 };
+
+static const void * q6_ensure_w8_sdnn_full(const Q6KWeight::Impl & w) {
+    if (w.w8_sdnn_full_ready && w.w8_sdnn_full) return w.w8_sdnn_full->data();
+    if (!w.w8_ready || !w.w8_data || w.info.k != 4096 || (w.info.n % 64) != 0) return nullptr;
+    const int id = w.info.device, n = w.info.n, k = w.info.k;
+    const int nt = n / 64;
+    const int max_lt = (nt + 3) / 4;
+    std::vector<int8_t> w8((size_t)n * k);
+    select(id);
+    check(xpu_memcpy(w8.data(), w.w8_data->data(), w8.size(), XPU_DEVICE_TO_HOST));
+    check(xpu_wait());
+    std::vector<int8_t> pack((size_t)max_lt * 2ULL * 8ULL * 65536ULL, 0);
+    for (int t = 0; t < nt; ++t) {
+        const int cl = t & 3, ltile = t >> 2;
+        for (int ch = 0; ch < 2; ++ch) {
+            const size_t wave = (size_t)ltile * 2 + ch;
+            for (int h = 0; h < 2; ++h) {
+                int8_t * dst_ch = pack.data() + (wave * 8ULL + (size_t)(cl * 2 + h)) * 65536ULL;
+                for (int b = 0; b < 64; ++b) {
+                    const int kb = ch * 64 + b;
+                    for (int bank = 0; bank < 16; ++bank) {
+                        const int r0 = t * 64 + h * 32 + bank;
+                        const int r1 = r0 + 16;
+                        const int8_t * sr0 = w8.data() + (size_t)r0 * k + kb * 32;
+                        const int8_t * sr1 = w8.data() + (size_t)r1 * k + kb * 32;
+                        int8_t * db = dst_ch + (size_t)bank * 4096 + (size_t)b * 64;
+                        std::memcpy(db + 0,  sr0 + 0,  16);
+                        std::memcpy(db + 16, sr1 + 0,  16);
+                        std::memcpy(db + 32, sr0 + 16, 16);
+                        std::memcpy(db + 48, sr1 + 16, 16);
+                    }
+                }
+            }
+        }
+    }
+    w.w8_sdnn_full.reset(new Buffer(id, aligned(pack.size())));
+    check(xpu_memcpy(w.w8_sdnn_full->data(), pack.data(), pack.size(), XPU_HOST_TO_DEVICE));
+    check(xpu_wait());
+    w.w8_sdnn_full_ready = true;
+    return w.w8_sdnn_full->data();
+}
+
+static const void * q6_ensure_w8_sdnn_lf(const Q6KWeight::Impl & w) {
+    if (w.w8_sdnn_lf_ready && w.w8_sdnn_lf) return w.w8_sdnn_lf->data();
+    if (!w.w8_ready || !w.w8_data || w.info.k != 4096 || (w.info.n % 256) != 0) return nullptr;
+    const int id = w.info.device, n = w.info.n, k = w.info.k;
+    const int nt = n / 64, my_tiles = nt / 4;
+    std::vector<int8_t> w8((size_t)n * k);
+    select(id);
+    check(xpu_memcpy(w8.data(), w.w8_data->data(), w8.size(), XPU_DEVICE_TO_HOST));
+    check(xpu_wait());
+    std::vector<int8_t> pack((size_t)my_tiles * 4ULL * 8ULL * 32768ULL, 0);
+    for (int t = 0; t < nt; ++t) {
+        const int cl = t & 3, ltile = t >> 2;
+        for (int ch = 0; ch < 4; ++ch) {
+            const size_t wave = (size_t)ltile * 4 + ch;
+            for (int h = 0; h < 2; ++h) {
+                int8_t * dst_ch = pack.data() + (wave * 8ULL + (size_t)(cl * 2 + h)) * 32768ULL;
+                for (int sub = 0; sub < 2; ++sub) {
+                    int8_t * dst_sub = dst_ch + (size_t)sub * 16384;
+                    for (int b = 0; b < 16; ++b) {
+                        const int kb = ch * 32 + sub * 16 + b;
+                        for (int bank = 0; bank < 16; ++bank) {
+                            const int r0 = t * 64 + h * 32 + bank;
+                            const int r1 = r0 + 16;
+                            const int8_t * sr0 = w8.data() + (size_t)r0 * k + kb * 32;
+                            const int8_t * sr1 = w8.data() + (size_t)r1 * k + kb * 32;
+                            int8_t * db = dst_sub + (size_t)bank * 1024 + (size_t)b * 64;
+                            std::memcpy(db + 0,  sr0 + 0,  16);
+                            std::memcpy(db + 16, sr1 + 0,  16);
+                            std::memcpy(db + 32, sr0 + 16, 16);
+                            std::memcpy(db + 48, sr1 + 16, 16);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.w8_sdnn_lf.reset(new Buffer(id, aligned(pack.size())));
+    check(xpu_memcpy(w.w8_sdnn_lf->data(), pack.data(), pack.size(), XPU_HOST_TO_DEVICE));
+    check(xpu_wait());
+    w.w8_sdnn_lf_ready = true;
+    return w.w8_sdnn_lf->data();
+}
+
+static bool q6_ensure_q4_wave60(const Q6KWeight::Impl & w) {
+    if (w.q4_w60_ready && w.q4_w60_data && w.q4_w60_ws_cl) return true;
+    if (!w.w8_ready || !w.w8_data || !w.w8_scales || w.info.k != 4096 || (w.info.n % 256) != 0) return false;
+    const int id = w.info.device, n = w.info.n, k = w.info.k;
+    const int nt = n / 64, my_tiles = nt / 4, kb = k / 32;
+    const int total_blks = my_tiles * kb;
+    const int n_waves = (total_blks + 59) / 60;
+    std::vector<int8_t> w8((size_t)n * k);
+    std::vector<float> w8s(n);
+    select(id);
+    check(xpu_memcpy(w8.data(), w.w8_data->data(), w8.size(), XPU_DEVICE_TO_HOST));
+    check(xpu_memcpy(w8s.data(), w.w8_scales->data(), (size_t)n * 4, XPU_DEVICE_TO_HOST));
+    check(xpu_wait());
+    std::vector<float> ws_cl(n, 0.0f);
+    std::vector<float> d_blk((size_t)n * kb, 0.0f);
+    std::vector<float> d_rmax(n, 0.0f);
+    for (int r = 0; r < n; ++r) {
+        float dm = 0.0f;
+        const int8_t * row = w8.data() + (size_t)r * k;
+        const float rs = w8s[r];
+        for (int b = 0; b < kb; ++b) {
+            int amax = 0;
+            for (int j = 0; j < 32; ++j) {
+                int av = std::abs((int)row[b * 32 + j]);
+                if (av > amax) amax = av;
+            }
+            float d = ((float)amax * rs) / 7.5f;
+            d_blk[(size_t)r * kb + b] = d;
+            if (d > dm) dm = d;
+        }
+        d_rmax[r] = dm;
+    }
+    for (int cl = 0; cl < 4; ++cl) {
+        for (int lt = 0; lt < my_tiles; ++lt) {
+            int gtile = lt * 4 + cl;
+            for (int c = 0; c < 64; ++c)
+                ws_cl[(cl * my_tiles + lt) * 64 + c] = d_rmax[gtile * 64 + c] * (8.0f / 127.0f);
+        }
+    }
+    std::vector<int8_t> pack((size_t)n_waves * 8ULL * 32768ULL, 0);
+    int8_t qv[32];
+    for (int cl = 0; cl < 4; ++cl) {
+        for (int wv = 0; wv < n_waves; ++wv) {
+            int blk0 = wv * 60, cnt = std::min(60, total_blks - blk0), n_sgrp = (cnt + 31) / 32;
+            for (int port = 0; port < 2; ++port) {
+                int8_t * slot = pack.data() + ((size_t)wv * 8ULL + (size_t)(cl * 2 + port)) * 32768ULL;
+                int8_t * wdst = slot, * sdst = slot + (size_t)cnt * 512;
+                for (int b = 0; b < cnt; ++b) {
+                    int lt = (blk0 + b) / kb, bi = (blk0 + b) % kb, gtile = lt * 4 + cl;
+                    int g = b >> 5, bk = b & 31, half = bk >> 4, k16 = bk & 15;
+                    for (int c = 0; c < 32; ++c) {
+                        int col = gtile * 64 + port * 32 + c, bank = c & 15, hi16 = c >> 4;
+                        float df = d_blk[(size_t)col * kb + bi];
+                        int si = (d_rmax[col] > 0.0f) ? (int)std::lround(df / d_rmax[col] * 127.0f) : 0;
+                        if (si > 127) si = 127;
+                        if (si < -127) si = -127;
+                        float dq_s = (si != 0) ? ((float)si * d_rmax[col] / 127.0f) : 0.0f;
+                        float inv_d = (dq_s > 1e-12f) ? (w8s[col] / dq_s) : 0.0f;
+                        sdst[(size_t)bank * ((size_t)n_sgrp * 64) + (size_t)g * 64 + half * 32 + hi16 * 16 + k16] = (int8_t)si;
+                        const int8_t * src = w8.data() + (size_t)col * k + bi * 32;
+                        for (int j = 0; j < 32; ++j) {
+                            int q = (int)std::lround((float)src[j] * inv_d);
+                            if (q > 7) q = 7;
+                            if (q < -8) q = -8;
+                            qv[j] = (int8_t)q;
+                        }
+                        int8_t * row_dst = wdst + (size_t)bank * (cnt * 32) + b * 32;
+                        for (int p = 0; p < 16; ++p)
+                            row_dst[(hi16 * 8 + (p >> 1)) * 2 + (p & 1)] = (int8_t)((qv[p * 2] & 15) | ((qv[p * 2 + 1] & 15) << 4));
+                    }
+                }
+            }
+        }
+    }
+    w.q4_w60_data.reset(new Buffer(id, aligned(pack.size())));
+    w.q4_w60_ws_cl.reset(new Buffer(id, aligned(ws_cl.size() * 4)));
+    check(xpu_memcpy(w.q4_w60_data->data(), pack.data(), pack.size(), XPU_HOST_TO_DEVICE));
+    check(xpu_memcpy(w.q4_w60_ws_cl->data(), ws_cl.data(), ws_cl.size() * 4, XPU_HOST_TO_DEVICE));
+    check(xpu_wait());
+    w.q4_w60_ready = true;
+    return true;
+}
 Q6KWeight::Q6KWeight(int id, int k, int n, void *storage, size_t bytes): impl_(new Impl{}) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     require(id>=0 && id<2 && q6_k_supported(k,n));
@@ -133,13 +306,15 @@ void Q6KWeight::upload(const void *raw, size_t bytes) {
         if (k == 4096 && (n % 128) == 0 && (s.info.device == 0 || s.info.device == 1)) {
             const int half = n / 2;
             const int nt = half / 64;
+            const int max_lt = (nt + 3) / 4;
             const int row0 = s.info.device * half;
-            const size_t half_bytes = (size_t)nt * 131072ULL;
-            std::vector<int8_t> pack_sdnn((size_t)half * k);
+            std::vector<int8_t> pack_sdnn((size_t)max_lt * 2ULL * 8ULL * 65536ULL, 0);
             for (int t = 0; t < nt; ++t) {
-                for (int h = 0; h < 2; ++h) {
-                    int8_t * dst_h = pack_sdnn.data() + h * half_bytes + (size_t)t * 131072ULL;
-                    for (int ch = 0; ch < 2; ++ch) {
+                const int cl = t & 3, ltile = t >> 2;
+                for (int ch = 0; ch < 2; ++ch) {
+                    const size_t wave = (size_t)ltile * 2 + ch;
+                    for (int h = 0; h < 2; ++h) {
+                        int8_t * dst_ch = pack_sdnn.data() + (wave * 8ULL + (size_t)(cl * 2 + h)) * 65536ULL;
                         for (int b = 0; b < 64; ++b) {
                             const int kb = ch * 64 + b;
                             for (int bank = 0; bank < 16; ++bank) {
@@ -147,7 +322,7 @@ void Q6KWeight::upload(const void *raw, size_t bytes) {
                                 const int r1 = r0 + 16;
                                 const int8_t * sr0 = w8.data() + (size_t)r0 * k + kb * 32;
                                 const int8_t * sr1 = w8.data() + (size_t)r1 * k + kb * 32;
-                                int8_t * db = dst_h + (size_t)ch * 65536 + (size_t)bank * 4096 + (size_t)b * 64;
+                                int8_t * db = dst_ch + (size_t)bank * 4096 + (size_t)b * 64;
                                 std::memcpy(db + 0,  sr0 + 0,  16);
                                 std::memcpy(db + 16, sr1 + 0,  16);
                                 std::memcpy(db + 32, sr0 + 16, 16);
@@ -199,6 +374,26 @@ void q6_k_matmul(Q6KWorkspace &workspace, int id, void *y, const Q6KWeight &weig
     require(a.abi_version==1 && weight.impl_->ready && a.device==id && q6_k_supported(a.k,a.n));
     require(m>0 && m<=512 && (type==InputType::f32 || type==InputType::f16));
     // q6_k_matmul_w8_fast
+    if (m == 1 && w8_pp_enabled() && weight.impl_->w8_ready && type == InputType::f32 &&
+        a.k == 4096 && (a.n % 64) == 0 && (uintptr_t)y % 256 == 0) {
+        const void * wp_sdnn = q6_ensure_w8_sdnn_full(*weight.impl_);
+        if (wp_sdnn) {
+            s.id = id;
+            select(id);
+            native_reserve(s.quant, id, aligned((size_t)a.k + 256));
+            native_reserve(s.scales, id, aligned((size_t)(a.k / 32) * 4 + 256));
+            load_kernel(s.programs[6], "kunlun-m1-quant-q8", id, false);
+            load_kernel(s.programs[7], "kunlun-lmhead-w8-m1", id, true);
+            void * aq = s.quant->data(), * as = s.scales->data();
+            const void * ws_ptr = weight.impl_->w8_scales->data();
+            int k_val = a.k, n_val = a.n;
+            native_launch(s.programs[6], {native_arg(aq), native_arg(as), native_arg(x), native_arg(k_val)}, 16);
+            native_launch(s.programs[7], {native_arg(y), native_arg(wp_sdnn), native_arg(ws_ptr), native_arg(aq), native_arg(as), native_arg(n_val)}, 8);
+            check(xpu_wait());
+            ++s.stats.calls; ++matmuls[id];
+            return;
+        }
+    }
     if (w8_pp_enabled() && weight.impl_->w8_ready && type == InputType::f32 && m <= 512) {
         s.id = id;
         select(id);

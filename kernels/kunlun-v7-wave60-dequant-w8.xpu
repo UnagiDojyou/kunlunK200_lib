@@ -1,0 +1,259 @@
+#include "xpu/kernel/sdcdnn_header.h"
+
+static inline __device__ _global_ptr_ const int8_t *gptr_ci8(_global_ptr_ const int8_t *p, long long off) {
+    return (_global_ptr_ const int8_t *)((unsigned long long)p + (unsigned long long)off);
+}
+static inline __device__ _global_ptr_ int8_t *gptr_i8(_global_ptr_ int8_t *p, long long off) {
+    return (_global_ptr_ int8_t *)((unsigned long long)p + (unsigned long long)off);
+}
+
+struct MiniBatch { int b0, nb, t_loc, kb_idx; };
+
+__global__ void dequant_v7_wave60(
+    int8_t *dst, const int8_t *W_v7, const int8_t *I32,
+    int pack_nk, int pack_t)
+{
+    const int cid = core_id(), cl = cluster_id();
+    const int nt_total = (pack_nk >> 16) & 0xFFFF;
+    const int kb = (pack_nk >> 1) & 0x7FFF;
+    const int tile0 = (pack_t >> 16) & 0xFFFF;
+    const int n_tiles = pack_t & 0xFFFF;
+    const int K = kb << 5;
+    const int my_tiles_total = nt_total >> 2;
+    const int total_blks_cl = my_tiles_total * kb;
+    const int contig_cl = pack_nk & 1;
+    int lt0, n_lt;
+    if (contig_cl) {
+        int c_lo = cl * my_tiles_total, c_hi = c_lo + my_tiles_total;
+        int g_lo = (tile0 > c_lo) ? tile0 : c_lo;
+        int g_hi = (tile0 + n_tiles < c_hi) ? (tile0 + n_tiles) : c_hi;
+        if (g_lo >= g_hi) return;
+        lt0 = g_lo - c_lo;
+        n_lt = g_hi - g_lo;
+    } else {
+        lt0 = tile0 >> 2;
+        n_lt = n_tiles >> 2;
+    }
+    const int blk_begin = lt0 * kb, blk_end = (lt0 + n_lt) * kb;
+    const int w_begin = blk_begin / 60;
+    const int w_end = (blk_end + 59) / 60;
+    const int my_waves = w_end - w_begin;
+    if (my_waves <= 0) return;
+
+    // Load I32 (1024B) + A_rep[0..31] (16384B) -> L1D[0..1087] once!
+    if (cid == 0) {
+        xfence_lock(DMAIN_0);
+        dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(I32), 0.f);
+        dma_i((int8_t *)65536, lowptr(I32), 17408);
+        { xfence_unlock(DMAIN_0); }
+    }
+    sync();
+    if (cid == 3) {
+        xfence_lock(DS_0);
+        ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(32); ds_cfg_output_bank(NBANKS);
+        for (int i = 0; i < 34; ++i)
+            ds_shuffle_batch(&((v32i8 *)0)[i * 32][0], (int8_t *)(65536 + i * 512), 32, DS_L1D);
+        { xfence_unlock(DS_0); }
+    }
+    sync();
+
+    const int my_eng = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==2)?MAC :
+                       (cid==3)?DS_0    : (cid==4)?DS_1    : (cid==5)?EW  :
+                       (cid==6)?RS      : DMAOUT;
+
+    {
+        int g0 = w_begin * 60;
+        int cnt0 = total_blks_cl - g0; if (cnt0 > 60) cnt0 = 60;
+        int nsg0 = (cnt0 + 31) >> 5;
+        int dma0 = cnt0 * 512 + nsg0 * 1024;
+        if (cid == 0) {
+            xfence_lock(DMAIN_0);
+            auto slot = gptr_ci8(W_v7, ((long long)w_begin * 8LL + (long long)(cl * 2)) * 32768LL);
+            dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
+            dma_i((int8_t *)0, lowptr(slot), dma0);
+            { xfence_unlock(DMAIN_0); }
+        } else if (cid == 1) {
+            xfence_lock(DMAIN_1);
+            auto slot = gptr_ci8(W_v7, ((long long)w_begin * 8LL + (long long)(cl * 2 + 1)) * 32768LL);
+            dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
+            dma_i((int8_t *)0, lowptr(slot), dma0);
+            { xfence_unlock(DMAIN_1); }
+        }
+        sync();
+        if (cid == 3) {
+            xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_cfg_blkx(cnt0 * 16);
+            ds_shuffle_batch(&((v32i8 *)0)[0][0], (int8_t *)0, cnt0 * 16, DS_L1W);
+            ds_shuffle_cfg_blkx(nsg0 * 32);
+            ds_shuffle_batch(&((v32i8 *)0)[4096][0], (int8_t *)(cnt0 * 512), nsg0 * 32, DS_L1W);
+            { xfence_unlock(DS_0); }
+        } else if (cid == 4) {
+            xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_cfg_blkx(cnt0 * 16);
+            ds_shuffle_batch(&((v32i8 *)0)[960][0], (int8_t *)0, cnt0 * 16, DS_L1W);
+            ds_shuffle_cfg_blkx(nsg0 * 32);
+            ds_shuffle_batch(&((v32i8 *)0)[4096 + 128][0], (int8_t *)(cnt0 * 512), nsg0 * 32, DS_L1W);
+            { xfence_unlock(DS_1); }
+        }
+        sync();
+    }
+
+    __local__ __attribute__((aligned(64))) MiniBatch mbs[20];
+    for (int wi = 0; wi < my_waves; ++wi) {
+        const int w = w_begin + wi;
+        const int cbuf = wi & 1, nbuf = 1 - cbuf;
+        const int has_next = (wi + 1 < my_waves) ? 1 : 0;
+        const int gblk = w * 60;
+        int cnt = total_blks_cl - gblk; if (cnt > 60) cnt = 60;
+        const int nxt_w = w + 1;
+        int nxt_cnt = total_blks_cl - nxt_w * 60; if (nxt_cnt > 60) nxt_cnt = 60;
+        const int nxt_nsg = (nxt_cnt + 31) >> 5;
+        const int nxt_dma = nxt_cnt * 512 + nxt_nsg * 1024;
+
+        int lo = (gblk < blk_begin) ? (blk_begin - gblk) : 0;
+        int hi = (gblk + cnt > blk_end) ? (blk_end - gblk) : cnt;
+        int n_steps = 0, pos = lo;
+        while (pos < hi) {
+            int abs_b = gblk + pos;
+            int lt = abs_b / kb;
+            int kb_idx = abs_b - lt * kb;
+            int rem_tile = kb - kb_idx;
+            int nb = hi - pos;
+            if (nb > rem_tile) nb = rem_tile;
+            if (nb > 8) nb = 8;
+            int t_loc = contig_cl ? ((cl * my_tiles_total + lt) - tile0) : ((lt - lt0) * 4 + cl);
+            mbs[n_steps] = {pos, nb, t_loc, kb_idx};
+            ++n_steps;
+            pos += nb;
+        }
+
+        const int total_st = n_steps + 3;
+        int held = 0;
+        for (int st = 0; st < total_st; ++st) {
+            if (held) { xfence_unlock(my_eng); held = 0; }
+            sync();
+
+            if (has_next && st == 0) {
+                if (cid == 0) {
+                    xfence_lock(DMAIN_0);
+                    auto slot = gptr_ci8(W_v7, ((long long)nxt_w * 8LL + (long long)(cl * 2)) * 32768LL);
+                    dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
+                    dma_i((int8_t *)(nbuf * 32768), lowptr(slot), nxt_dma);
+                    held = 1;
+                } else if (cid == 1) {
+                    xfence_lock(DMAIN_1);
+                    auto slot = gptr_ci8(W_v7, ((long long)nxt_w * 8LL + (long long)(cl * 2 + 1)) * 32768LL);
+                    dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
+                    dma_i((int8_t *)(nbuf * 32768), lowptr(slot), nxt_dma);
+                    held = 1;
+                }
+            }
+            if (has_next && st == total_st - 1) {
+                if (cid == 3) {
+                    xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+                    ds_shuffle_cfg_blkx(nxt_cnt * 16);
+                    ds_shuffle_batch(&((v32i8 *)0)[nbuf * 2048][0], (int8_t *)(nbuf * 32768), nxt_cnt * 16, DS_L1W);
+                    ds_shuffle_cfg_blkx(nxt_nsg * 32);
+                    ds_shuffle_batch(&((v32i8 *)0)[4096 + nbuf * 256][0], (int8_t *)(nbuf * 32768 + nxt_cnt * 512), nxt_nsg * 32, DS_L1W);
+                    held = 1;
+                } else if (cid == 4) {
+                    xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+                    ds_shuffle_cfg_blkx(nxt_cnt * 16);
+                    ds_shuffle_batch(&((v32i8 *)0)[nbuf * 2048 + 960][0], (int8_t *)(nbuf * 32768), nxt_cnt * 16, DS_L1W);
+                    ds_shuffle_cfg_blkx(nxt_nsg * 32);
+                    ds_shuffle_batch(&((v32i8 *)0)[4096 + nbuf * 256 + 128][0], (int8_t *)(nbuf * 32768 + nxt_cnt * 512), nxt_nsg * 32, DS_L1W);
+                    held = 1;
+                }
+            }
+
+            if (cid == 2 && st < n_steps) {
+                const int b0 = mbs[st].b0, nb = mbs[st].nb, mbuf = st & 1;
+                v16f32 *e0_lo = &((v16f32 *)0)[mbuf * 1024 +   0];
+                v16f32 *e0_hi = &((v16f32 *)0)[mbuf * 1024 + 256];
+                v16f32 *e1_lo = &((v16f32 *)0)[mbuf * 1024 + 512];
+                v16f32 *e1_hi = &((v16f32 *)0)[mbuf * 1024 + 768];
+                v16f32 *sp0 = &((v16f32 *)0)[2048 + mbuf * 512];
+                v16f32 *sp1 = &((v16f32 *)0)[2048 + mbuf * 512 + 256];
+                v32i8 *w0 = &((v32i8 *)0)[cbuf * 2048];
+                v32i8 *w1 = &((v32i8 *)0)[cbuf * 2048 + 960];
+                v32i8 *sw0 = &((v32i8 *)0)[4096 + cbuf * 256];
+                v32i8 *sw1 = &((v32i8 *)0)[4096 + cbuf * 256 + 128];
+                xfence_lock(MAC);
+                mm_cfg_stride(1); mm_cfg_basic_int8(32, 16, 16); mm_cfg_dequant_scale(1.0f);
+                for (int b = 0; b < nb; ++b) {
+                    mm_int4(&e0_lo[b << 5], &((v32i8 *)0)[0],  &w0[(b0+b)*16], MAC_INT8_D8W4);
+                    mm_int4(&e0_hi[b << 5], &((v32i8 *)0)[32], &w0[(b0+b)*16], MAC_INT8_D8W4);
+                    mm_int4(&e1_lo[b << 5], &((v32i8 *)0)[0],  &w1[(b0+b)*16], MAC_INT8_D8W4);
+                    mm_int4(&e1_hi[b << 5], &((v32i8 *)0)[32], &w1[(b0+b)*16], MAC_INT8_D8W4);
+                }
+                mm_cfg_dequant_scale(1.0f / 8.0f);
+                for (int b = 0; b < nb; ++b) {
+                    int bi = b0 + b;
+                    int g = bi >> 5, bk = bi & 31;
+                    mm_int8(&sp0[b << 5], &((v32i8 *)0)[64 + (bk << 5)], &sw0[g << 5]);
+                    mm_int8(&sp1[b << 5], &((v32i8 *)0)[64 + (bk << 5)], &sw1[g << 5]);
+                }
+                held = 1;
+            }
+
+            if (cid == 5 && st >= 1 && st <= n_steps) {
+                const int s = st - 1, nb = mbs[s].nb, mbuf = s & 1;
+                v16f32 *e0_lo = &((v16f32 *)0)[mbuf * 1024 +   0];
+                v16f32 *e0_hi = &((v16f32 *)0)[mbuf * 1024 + 256];
+                v16f32 *e1_lo = &((v16f32 *)0)[mbuf * 1024 + 512];
+                v16f32 *e1_hi = &((v16f32 *)0)[mbuf * 1024 + 768];
+                v16f32 *sp0 = &((v16f32 *)0)[2048 + mbuf * 512];
+                v16f32 *sp1 = &((v16f32 *)0)[2048 + mbuf * 512 + 256];
+                xfence_lock(EW);
+                ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+                ew_cfg_coeff_scalar(0.f, 0.f, 1.f); ew_cfg_stream_size(nb << 5);
+                ew_dsmul(e0_lo, e0_lo, sp0, EW_L2E);
+                ew_dsmul(e0_hi, e0_hi, sp0, EW_L2E);
+                ew_dsmul(e1_lo, e1_lo, sp1, EW_L2E);
+                ew_dsmul(e1_hi, e1_hi, sp1, EW_L2E);
+                held = 1;
+            }
+
+            if (cid == 6 && st >= 2 && st <= n_steps + 1) {
+                const int s = st - 2, nb = mbs[s].nb, mbuf = s & 1;
+                v16f32 *e0_lo = &((v16f32 *)0)[mbuf * 1024 +   0];
+                v16f32 *e0_hi = &((v16f32 *)0)[mbuf * 1024 + 256];
+                v16f32 *e1_lo = &((v16f32 *)0)[mbuf * 1024 + 512];
+                v16f32 *e1_hi = &((v16f32 *)0)[mbuf * 1024 + 768];
+                const int rstr = nb << 1, gstr = rstr << 4;
+                xfence_lock(RS);
+                rs_col_cfg_stride(1, rstr, 1); rs_col_cfg_loop(16);
+                for (int b = 0; b < nb; ++b) {
+                    rs_col_batch(&e0_lo[0*gstr + b*2 + 0][0], &e0_lo[b*32 +  0][0], NBANKS);
+                    rs_col_batch(&e0_lo[0*gstr + b*2 + 1][0], &e0_hi[b*32 +  0][0], NBANKS);
+                    rs_col_batch(&e0_lo[1*gstr + b*2 + 0][0], &e0_lo[b*32 + 16][0], NBANKS);
+                    rs_col_batch(&e0_lo[1*gstr + b*2 + 1][0], &e0_hi[b*32 + 16][0], NBANKS);
+                    rs_col_batch(&e0_lo[2*gstr + b*2 + 0][0], &e1_lo[b*32 +  0][0], NBANKS);
+                    rs_col_batch(&e0_lo[2*gstr + b*2 + 1][0], &e1_hi[b*32 +  0][0], NBANKS);
+                    rs_col_batch(&e0_lo[3*gstr + b*2 + 0][0], &e1_lo[b*32 + 16][0], NBANKS);
+                    rs_col_batch(&e0_lo[3*gstr + b*2 + 1][0], &e1_hi[b*32 + 16][0], NBANKS);
+                }
+                held = 1;
+            }
+
+            if (cid == 7 && st >= 3) {
+                const int s = st - 3, nb = mbs[s].nb, mbuf = s & 1;
+                const int t_loc = mbs[s].t_loc, k_blk = mbs[s].kb_idx;
+                v16f32 *e = &((v16f32 *)0)[mbuf * 1024];
+                const int rstr = nb << 1, gstr = rstr << 4, src_bytes = nb << 7;
+                xfence_lock(DMAOUT);
+                for (int g = 0; g < 4; ++g) {
+                    int row0 = (t_loc << 6) + (g << 4);
+                    long long byte_off = (long long)(row0 * kb + k_blk) << 5;
+                    auto outp = gptr_i8(dst, byte_off);
+                    dma_cfg(DMA_GM | DMA_INT8 | highptr(outp), DMA_L2R | DMA_FP32, 127.0f);
+                    dma_cfg_2d(16, K, src_bytes);
+                    dma_o_2d(lowptr(outp), &e[g * gstr], src_bytes);
+                }
+                held = 1;
+            }
+        }
+        if (held) { xfence_unlock(my_eng); }
+        sync();
+    }
+}

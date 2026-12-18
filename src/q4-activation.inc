@@ -134,7 +134,7 @@ bool common_q4_matmul_shared(CommonQ4Workspace & work, int id, void * y, const C
     if (l.storage!=s.activation || !lease.matches(id,a.k,l.m,l.type,generation) || !w.ready || id!=a.device || s.id!=id || !y) return reject();
     auto e=common_q4::describe(a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
     if (a.abi_version!=1 || a.quant_type!=2 || a.layout!=1 || a.scale_order!=1 || a.kp!=e.kp || a.np!=e.np ||
-        a.scale_offset!=e.scale_offset || a.payload_bytes!=e.payload_bytes || (size_t)l.m*a.n>INT_MAX/4) return reject();
+        a.scale_offset!=e.scale_offset || a.payload_bytes!=common_q4_size(a.k,a.n) || (size_t)l.m*a.n>INT_MAX/4) return reject();
     uintptr_t yp=(uintptr_t)y,wp=(uintptr_t)w.storage;size_t ys=(size_t)l.m*(s.tp_padded_output?a.np:a.n)*4;
     auto overlap=[&](const void * p,size_t n) { uintptr_t v=(uintptr_t)p;return yp<v+n && v<yp+ys; };
     if (yp%4 || yp+ys<yp || wp%256 || wp+a.payload_bytes<wp || overlap(l.input,l.input_bytes) ||

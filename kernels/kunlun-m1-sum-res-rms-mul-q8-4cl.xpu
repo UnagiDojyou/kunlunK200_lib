@@ -45,9 +45,13 @@ __global__ void kunlun_m1_sum_res_rms_mul_q8_4cl(
     GM2LM(residual + off, a.f, 1024);
     if (partial != nullptr) {
         GM2LM(partial + off, b, 1024);
-        GM2LM(peer + off, c, 1024);
+        if (peer != nullptr) {
+            GM2LM(peer + off, c, 1024);
+            for (int j = 0; j < 256; j += 8) {
+                _x256_vvadd_ls(b + j, c + j, b + j);
+            }
+        }
         for (int j = 0; j < 256; j += 8) {
-            _x256_vvadd_ls(b + j, c + j, b + j);
             _x256_vvadd_ls(a.f + j, b + j, a.f + j);
         }
     }
@@ -71,18 +75,17 @@ __global__ void kunlun_m1_sum_res_rms_mul_q8_4cl(
     // Wait: global offset = cid * 256 + cl * 64 (so all 64 cores partition 0..4095 cleanly with ZERO extra GM2LM!)
     const int my_sub = cl * 64;
     const int g_off = off + my_sub;
-    for (int j = 0; j < 64; ++j) mine.f[j] = a.f[my_sub + j];
 
     if (partial != nullptr && res_out != nullptr) {
-        LM2GM(mine.f, res_out + g_off, 256);
+        LM2GM((a.f + my_sub), res_out + g_off, 256);
     }
     GM2LM(norm_w + g_off, b, 256);
     for (int j = 0; j < 64; j += 8) {
-        _x256_svmul_ls(inv_rms, mine.f + j, mine.f + j);
-        _x256_vvmul_ls(mine.f + j, b + j, mine.f + j);
+        _x256_svmul_ls(inv_rms, (a.f + my_sub) + j, (a.f + my_sub) + j);
+        _x256_vvmul_ls((a.f + my_sub) + j, b + j, (a.f + my_sub) + j);
     }
     if (norm_out != nullptr) {
-        LM2GM(mine.f, norm_out + g_off, 256);
+        LM2GM((a.f + my_sub), norm_out + g_off, 256);
     }
     if (act_q != nullptr && act_s != nullptr) {
         const float MAGIC = 12582912.0f;
@@ -91,7 +94,7 @@ __global__ void kunlun_m1_sum_res_rms_mul_q8_4cl(
             int bo = blk * 32;
             unsigned int amax_u = 0;
             for (int j = 0; j < 32; ++j) {
-                unsigned int au = mine.u[bo + j] & 0x7fffffffu;
+                unsigned int au = (a.u + my_sub)[bo + j] & 0x7fffffffu;
                 if (au > amax_u) amax_u = au;
             }
             union { unsigned int u; float f; } mu; mu.u = amax_u;
@@ -100,7 +103,7 @@ __global__ void kunlun_m1_sum_res_rms_mul_q8_4cl(
             float id = amax > 0.0f ? (126.999f / amax) : 0.0f;
             q8_sc[blk] = d;
             for (int j = 0; j < 32; j += 8) {
-                _x256_svmul_ls(id, mine.f + bo + j, qtmp.f + j);
+                _x256_svmul_ls(id, (a.f + my_sub) + bo + j, qtmp.f + j);
                 _x256_svadd_ls(MAGIC, qtmp.f + j, qtmp.f + j);
             }
             for (int w = 0; w < 8; ++w) {
