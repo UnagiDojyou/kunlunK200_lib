@@ -60,7 +60,7 @@ struct Q6KWeight::Impl {
 
 static const void * q6_ensure_w8_sdnn_full(const Q6KWeight::Impl & w) {
     if (w.w8_sdnn_full_ready && w.w8_sdnn_full) return w.w8_sdnn_full->data();
-    if (!w.w8_ready || !w.w8_data || w.info.k != 4096 || (w.info.n % 64) != 0) return nullptr;
+    if (!w.w8_ready || !w.w8_data || w.info.k != 4096 || w.info.n < 256 || (w.info.n % 64) != 0) return nullptr;
     const int id = w.info.device, n = w.info.n, k = w.info.k;
     const int nt = n / 64;
     const int max_lt = (nt + 3) / 4;
@@ -248,6 +248,11 @@ Q6KStatistics Q6KWeight::statistics() const {
 void Q6KWeight::upload(const void *raw, size_t bytes) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     auto &s=*impl_;s.ready=false;
+    s.w8_ready=false; s.w8_sdnn_ready=false;
+    s.w8_data.reset(); s.w8_scales.reset(); s.w8_sdnn_shard.reset();
+    s.w8_sdnn_full.reset(); s.w8_sdnn_full_ready=false;
+    s.w8_sdnn_lf.reset(); s.w8_sdnn_lf_ready=false;
+    s.q4_w60_data.reset(); s.q4_w60_ws_cl.reset(); s.q4_w60_ready=false;
     auto begin=std::chrono::steady_clock::now();
     auto pack=q6_pack(raw,bytes,s.info);
     s.stats.pack_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
@@ -375,7 +380,7 @@ void q6_k_matmul(Q6KWorkspace &workspace, int id, void *y, const Q6KWeight &weig
     require(m>0 && m<=512 && (type==InputType::f32 || type==InputType::f16));
     // q6_k_matmul_w8_fast
     if (m == 1 && w8_pp_enabled() && weight.impl_->w8_ready && type == InputType::f32 &&
-        a.k == 4096 && (a.n % 64) == 0 && (uintptr_t)y % 256 == 0) {
+        a.k == 4096 && a.n >= 256 && (a.n % 64) == 0 && (uintptr_t)y % 256 == 0) {
         const void * wp_sdnn = q6_ensure_w8_sdnn_full(*weight.impl_);
         if (wp_sdnn) {
             s.id = id;

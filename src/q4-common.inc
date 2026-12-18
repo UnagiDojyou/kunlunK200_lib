@@ -2,6 +2,7 @@
 #include "q4-common-pack.h"
 
 bool common_q4_supported(int k, int n) { return k > 0 && k <= 16384 && n > 0 && n <= 32000; }
+static std::atomic<uint64_t> common_q4_generation_counter{0};
 static bool v7_wave60_enabled() {
     const char * s = std::getenv("KUNLUN_V7_WAVE60");
     return !s || std::strcmp(s, "0") != 0;
@@ -148,6 +149,9 @@ struct CommonQ4Weight::Impl {
     bool v7_wave102 = false;
     bool v7_wave60 = false;
     bool v7_wave60_contig_cl = false;
+    bool wave60_selected = false;
+    bool wave102_selected = false;
+    uint64_t generation = 0;
     std::unique_ptr<Buffer> v7_ws_cl;
     bool v7_scales_prescaled = false;
     mutable std::unique_ptr<Buffer> legacy_layout;
@@ -157,7 +161,12 @@ CommonQ4Weight::CommonQ4Weight(int id, int k, int n, void * storage, size_t byte
     std::lock_guard<std::recursive_mutex> lock(mutex);
     require(id >= 0 && id < 2 && common_q4_supported(k,n));
     auto a=common_q4::describe(k,n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
-    size_t pay = common_q4_size(k, n);
+    impl_->generation=++common_q4_generation_counter;
+    impl_->wave60_selected=v7_wave60_eligible(k,n);
+    impl_->wave102_selected=!impl_->wave60_selected && v7_wave102_eligible(k,n);
+    size_t pay=a.payload_bytes;
+    if(impl_->wave60_selected)pay=std::max(pay,v7_wave60_bytes(k,n));
+    else if(impl_->wave102_selected)pay=std::max(pay,v7_wave102_bytes(k,n));
     impl_->info={1,2,1,1,k,n,a.kp,a.np,id,a.scale_offset,pay};
     if (!storage) { impl_->owned.reset(new Buffer(id,pay)); storage=impl_->owned->data(); bytes=pay; }
     require((uintptr_t)storage%256 == 0 && bytes >= pay);
@@ -170,6 +179,7 @@ CommonQ4Weight::~CommonQ4Weight() {
 CommonQ4Info CommonQ4Weight::info() const { return impl_->info; }
 void * CommonQ4Weight::data() const { return impl_->storage; }
 CommonQ4WeightStatistics CommonQ4Weight::statistics() const { std::lock_guard<std::recursive_mutex> lock(mutex); return impl_->stats; }
+uint64_t CommonQ4Weight::generation() const { return impl_ ? impl_->generation : 0; }
 bool CommonQ4Weight::v7_ready() const { return impl_ && impl_->ready && impl_->v7_ready; }
 bool CommonQ4Weight::v7_super96() const { return impl_ && impl_->v7_super96; }
 bool CommonQ4Weight::v7_wave102() const { return impl_ && impl_->ready && impl_->v7_wave102; }
@@ -294,6 +304,7 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes) {
     auto & s=*impl_; auto a=s.info;
     require(raw && bytes == (size_t)a.n*((a.k+31)/32)*18);
     auto begin=std::chrono::steady_clock::now();
+    s.generation=++common_q4_generation_counter;
     s.v7_ready = false; s.v7_super96 = false; s.v7_wave102 = false; s.v7_wave60 = false; s.v7_wave60_contig_cl = false; s.v7_ws_cl.reset(); s.v7_scales_prescaled = false;
     s.legacy_layout.reset();
     s.w8_ready = false; s.w8_on_the_fly = false;
@@ -333,8 +344,8 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes) {
                 inv_ws[r] = rmax > 0.0f ? (127.0f / rmax) : 0.0f;
             }
         }
-        const bool use_wave60  = v7_wave60_eligible(a.k, a.n);
-        const bool use_wave102 = !use_wave60 && v7_wave102_eligible(a.k, a.n);
+        const bool use_wave60  = s.wave60_selected;
+        const bool use_wave102 = s.wave102_selected;
         const size_t upload_sz = use_wave60 ? v7_wave60_bytes(a.k, a.n) : (use_wave102 ? v7_wave102_bytes(a.k, a.n) : total_v7);
         require(upload_sz <= a.payload_bytes);
         std::vector<int8_t> v7buf(upload_sz, 0);
@@ -1008,6 +1019,7 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
         } else {
             check(xpu_wait());
         }
+        s.last_values = aq; s.last_scales = as;
         s.last_rows = 1; s.last_kp = a.k; s.last_components = 1;
         ++s.stats.calls; ++matmuls[id];
         return true;
@@ -1123,6 +1135,7 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
         } else {
             check(xpu_wait());
         }
+        s.last_values = q; s.last_scales = sc;
         s.last_rows = m; s.last_kp = a.k; s.last_components = 2;
         ++s.stats.calls; ++matmuls[id];
         return true;
@@ -1165,7 +1178,7 @@ void common_q4_matmul(CommonQ4Workspace & workspace, int id, void * y, const Com
     require(!s.pending && !s.preparing && !s.post_pending && !s.crop_pending && !s.crop_running);
     require(w.ready && id == a.device && common_q4_supported(a.k,a.n));
     auto expected=common_q4::describe(a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
-    require(a.abi_version==1 && a.quant_type==2 && a.layout==1 && a.scale_order==1 && a.kp==expected.kp && a.np==expected.np && a.scale_offset==expected.scale_offset && a.payload_bytes==common_q4_size(a.k,a.n));
+    require(a.abi_version==1 && a.quant_type==2 && a.layout==1 && a.scale_order==1 && a.kp==expected.kp && a.np==expected.np && a.scale_offset==expected.scale_offset && a.payload_bytes>=expected.payload_bytes);
     require(m>0 && (size_t)m*a.k<=INT_MAX/4 && (size_t)m*a.n<=INT_MAX/4 && input && y && (type==InputType::f32 || type==InputType::f16));
     int bytes=type==InputType::f16?2:4;
     uintptr_t yp=(uintptr_t)y,xp=(uintptr_t)input,wp=(uintptr_t)w.storage;

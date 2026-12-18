@@ -161,3 +161,13 @@ Adds `q6_k_matmul_pair()` for a terminal, single-row 4096 x 32000
 Q6_K output on two PDs. The existing packed ABI and kernel binaries are
 unchanged. Both devices complete before PD1's logits are copied into
 the final PD0 buffer.
+
+### 0.7.16
+
+Adds single-PD M=1 fused decode APIs and V7 wave60/wave102 common-Q4 weight
+layouts. Fixes Q6_K re-upload cache invalidation, row-gather conversion of V7
+weights, quantization diagnostic views, async row-gather validation, and the
+M1 API contract. Use `common_q4_size()` for storage and
+`CommonQ4Weight::generation()` for cache invalidation. See the
+[integration review](docs/tg1pd-35-integration-review.ja.md) and
+[fix report](docs/tg1pd-35-fix-report.ja.md).

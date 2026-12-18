@@ -314,6 +314,9 @@ public:
     CommonQ4Weight & operator=(const CommonQ4Weight &) = delete;
     CommonQ4Info info() const;
     CommonQ4WeightStatistics statistics() const;
+    // Changes on construction and after every upload. Use to invalidate caches
+    // that hold a device copy of this weight.
+    uint64_t generation() const;
     bool v7_ready() const;
     bool v7_super96() const;
     bool v7_wave102() const;
@@ -424,6 +427,9 @@ bool get_rows_f32(Kernel &,int device,void *output,size_t output_bytes,const voi
 // Common ABI v1 only. Contiguous I32 indices and F32 output. M=1..512, K%64=0.
 // Completes before returning. Invalid IDs return false without writing output.
 bool common_q4_get_rows(Kernel &,int device,void *output,size_t output_bytes,const CommonQ4Weight &,const int32_t *indices,size_t index_bytes,int rows);
+// Asynchronous variant. Descriptors, overlap and IDs are validated before
+// launch; the gather itself completes asynchronously. Caller must synchronize
+// the device before reading output or reusing the indices/weight.
 bool common_q4_get_rows_async(Kernel &,int device,void *output,size_t output_bytes,const CommonQ4Weight &,const int32_t *indices,size_t index_bytes,int rows);
 
 struct Statistics {
@@ -610,13 +616,21 @@ void m1_attn_submit(M1DecodeWorkspace & ws, int id, int layer_idx,
                     const void * pos_ptr, int pos_host, int kv_stride_elems,
                     float scale, float freq_base, float freq_scale,
                     bool write_wo_q8 = true, int wo_slot = 0);
+// Single-PD M=1 fused decode for the validated Llama 7B Q4_0 layout.
+// The caller must hold runtime_mutex() across the submit calls and call
+// m1_wait_device(id) before reading outputs or reusing buffers. Weights must
+// be uploaded V7 CommonQ4 weights (4096x4096 attention, 4096x11008 gate/up,
+// 11008x4096 down). norm_w holds 4096 F32 values. F32 activations and caches
+// must be 64-byte aligned; logits must be 256-byte aligned. Submission is
+// asynchronous and fail-fast on invalid arguments. The workspace caches
+// combined QKV packs; CommonQ4Weight::generation() invalidates them on upload.
 void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
                         void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
                         const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv,
                         void * k_cache, void * v_cache, const void * pos_ptr, int pos_host, int kv_stride_elems,
                         float scale, float freq_base, float freq_scale,
                         void * wo_out, const CommonQ4Weight * wwo);
-void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id,
+void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
                        void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
                        const CommonQ4Weight * wg, const CommonQ4Weight * wu, bool swap_glu,
                        void * down_out, const CommonQ4Weight * wd);

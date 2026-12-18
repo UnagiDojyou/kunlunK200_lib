@@ -24,6 +24,10 @@ The backend retains the original GGML Q4 host shadow for tensor reads, partial u
 
 The typed library handle checks ABI version, quant_type=2, layout, scale order, padded dimensions, payload size, initialization and PD. Legacy pointers cannot be passed as common handles. GGML additionally checks K/N/type/device and the stored region pointer. There are no separate PP and TG weight copies. Workspaces belong to backend contexts/PDs; the synchronous library call and shared runtime mutex keep weights, scratch and shared SDK L3 live through completion.
 
+## V7 weight storage (0.7.16)
+
+When `KUNLUN_V7_GEMV` is enabled, eligible weights are stored in an internal V7 layout, including the wave60 and wave102 layouts for the 7B Q4_0 shapes. `v7_wave60()`, `v7_wave102()` and `v7_super96()` report the selected layout. `common_q4_size()` and `CommonQ4Info.payload_bytes` give the required allocation size; the ABI `layout=1` metadata describes the legacy Micro32Bank format, not the internal V7 bytes. Legacy kernels, including row gather, reconstruct Micro32Bank on first use and cache it. `CommonQ4Weight::generation()` changes on construction and upload; device caches that copy weights must compare it. Set the V7/wave flags before constructing weights; changing them later does not reinterpret an existing handle.
+
 ## Dispatch
 
 M=1 uses two-component A8 common-F GEMV. M>1 uses Row A8 SD GEMM, chunks <=128 and physical rows 8/32/64/128. Padding, cropping and one-row tails of matrix requests remain on XPU. Combined512/256, Wide, Rows64/128, Combo2/4 retain the tested kernel variants and L1D capacity checks; see vendor/KunlunK200/docs/common-q4.md.
@@ -62,14 +66,16 @@ For an installed package, use KUNLUN_USE_SYSTEM_LIBRARY=ON, CMAKE_PREFIX_PATH po
 
 ## Numerical and performance limits
 
-Common-F preserves original W4 values and FP16 block scales. GEMM Row A8 changes activation values; CPU-logit or CDNN quality equivalence is not claimed. The historical 7B Row A8 PPL 6.0438 to 6.1421 is a prior CPU experiment, not a PPL measurement of this integrated mixed PP/TG path. Current evidence separates implementation error from quantization error and measures teacher-forced logits/KL plus independent generation.
+Common-F preserves original W4 values and FP16 block scales. GEMM Row A8 changes activation values; CPU-logit or CDNN quality equivalence is not claimed. With V7 enabled, the legacy path reconstructs weights from the W8-normalized V7 pack; at K=N=4096 the implementation NMSE is about 4e-5 for F16 and about 1.7e-4 for W8 prefill. `k200-common-q4-bench` uses 1e-4 for V7 legacy and 3e-4 for W8 prefill; the exact legacy profile remains 1e-10. Set `KUNLUN_V7_GEMV=0` and `KUNLUN_W8_PP=0` before upload for exact legacy Q4 behavior. The historical 7B Row A8 PPL 6.0438 to 6.1421 is a prior CPU experiment, not a PPL measurement of this integrated mixed PP/TG path. Current evidence separates implementation error from quantization error and measures teacher-forced logits/KL plus independent generation.
 
 Formal legacy compact-2d, standalone dual16 and common-F are different baselines. Common-F GEMV has a known up-to-about-6% SD-body regression against standalone dual16; full LLM TG can differ more because launch, synchronization, CPU attention and F16 KV transfers remain. Common Q4 forward does not read activation back for quantization; other model operations still transfer data. See the Japanese integration report and its raw timing/memory/counter tables before choosing a mode. No default or remote branch is updated by this integration.
 
 ## Quantization diagnostic view (0.4)
 
-The diagnostic buffers are device pointers, not activation readbacks. For components=1, values are signed INT8 rows with byte stride kp; FP32 scales have stride 16 floats (64 bytes), and entry row*16 is the row scale. Only the last logical chunk is represented by rows; padding rows are not part of that logical count.
+The diagnostic buffers are device pointers, not activation readbacks. For components=1 at M=1 (V7 path), values are kp signed INT8 codes and scales are one FP32 per 32-value block (kp/32 values), so `qa[j] = values[j] * scales[j/32]`. For components=1 at M>1 (legacy common GEMM), values are rows of kp INT8 codes and `scales[row*16]` is the row scale. Only the last logical chunk is represented by rows; padding rows are not part of that logical count.
 
-For components=2 (M=1), logical K index j maps to i=(j/32)*64+j%32. The main code is values[i], the residual is values[2*kp+i], and FP32 scales[0]/scales[1] reconstruct their sum. The buffer reserves 4*kp+1024 bytes. components=0 denotes exact CL and has no quantized activation view. These are diagnostic execution formats; they must not be mistaken for the persistent weight ABI.
+For components=2 at M=1 (legacy common GEMV), logical K index j maps to `i=(j/32)*64+j%32`. The main code is `values[i]`, the residual is `values[2*kp+i]`, and `scales[0]`/`scales[1]` reconstruct their sum. The buffer reserves 4*kp+1024 bytes. components=0 denotes exact CL and has no quantized activation view. These are diagnostic execution formats; they must not be mistaken for the persistent weight ABI.
+
+For components=2 with W8 prefill (M>=2 or wave60 M=1, F32), values hold the primary codes in `values[row*k+j]` and the residual in `values[(m+row)*k+j]`; `scales[row]` is the row maximum. Reconstruct with `primary*(rmax/127) + residual*(rmax/(254*127))`.
 
 GPU-to-CPU copies used by validation tools occur after timed execution. Steady transfer claims refer to observed memcpy API calls, excluding launch-argument command traffic and internal HBM/L3 DMA.

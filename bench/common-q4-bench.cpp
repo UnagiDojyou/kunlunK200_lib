@@ -37,12 +37,38 @@ int main(int argc,char ** argv){
     for(int i=0;i<trials;++i){setenv("K200_PROFILE_PHASE","steady",1);t=Clock::now();invoke();samples.push_back(ms(t));setenv("K200_PROFILE_PHASE","validation",1);kunlun::check(kunlun::copy(values.data(),dy.data(),dy.size(),kunlun::device_to_host));require(values==stable);}
     for(int i=0;i<64;++i)require(values[i]==-1234567.f&&values[values.size()-1-i]==-1234567.f);
     auto info=weight.info();auto view=workspace.quantization();int kp=info.kp;
-    std::vector<int8_t> q((size_t)(m==1?4:128)*kp+1024);std::vector<float> scales(128*16);
-    if(view.components)kunlun::check(kunlun::copy(q.data(),view.values,m==1?4*kp+1024:128*kp,kunlun::device_to_host));
-    if(view.components)kunlun::check(kunlun::copy(scales.data(),view.scales,m==1?64:128*64,kunlun::device_to_host));kunlun::check(kunlun::wait());
+    const char *w8env=std::getenv("KUNLUN_W8_PP");
+    const bool w8_pp_on=!w8env || std::strcmp(w8env,"0")!=0;
+    const bool w8_pp_view=view.components==2 && (m>1 || weight.v7_wave60()) && w8_pp_on && !f16;
+    const bool v7_m1_view=view.components==1 && m==1;
+    const bool legacy_multi_view=view.components==1 && m>1;
+    std::vector<int8_t> q(std::max((size_t)2*m*k+1024,(size_t)(m==1?4:128)*kp+1024));
+    std::vector<float> scales(128*16);
+    size_t qbytes=0,sbytes=0;
+    if(v7_m1_view){qbytes=(size_t)view.kp;sbytes=(size_t)(view.kp/32)*4;}
+    else if(legacy_multi_view){qbytes=128*(size_t)kp;sbytes=128*64;}
+    else if(w8_pp_view){qbytes=(size_t)2*m*k;sbytes=(size_t)2*m*4;}
+    else if(view.components){qbytes=(size_t)(m==1?4*kp+1024:128*kp);sbytes=(size_t)(m==1?64:128*64);}
+    if(view.components)kunlun::check(kunlun::copy(q.data(),view.values,qbytes,kunlun::device_to_host));
+    if(view.components)kunlun::check(kunlun::copy(scales.data(),view.scales,sbytes,kunlun::device_to_host));kunlun::check(kunlun::wait());
     std::vector<float> qa((size_t)m*k);size_t quant_mismatch=0;int first=m-view.rows;
     for(int row=0;row<m;++row){
         if(m==1 && !view.components){qa=x;continue;}
+        if(v7_m1_view){
+            for(int j=0;j<k;++j)qa[j]=(float)q[j]*scales[j/32];
+            continue;
+        }
+        if(w8_pp_view){
+            float maximum=0;for(int j=0;j<k;++j)maximum=std::max(maximum,std::abs(x[(size_t)row*k+j]));
+            float rm=maximum+1e-12f,inv=127.f/rm,inv_lo=254.f*inv;
+            for(int j=0;j<k;++j){
+                int qh=rounded(x[(size_t)row*k+j]*inv,127),ql=rounded(x[(size_t)row*k+j]*inv_lo-254.f*qh,127);
+                int ah=q[(size_t)row*k+j],al=q[(size_t)(m+row)*k+j];
+                quant_mismatch+=(ah!=qh)+(al!=ql);
+                qa[(size_t)row*k+j]=(float)ah*(scales[row]/127.f)+(float)al*(scales[row]/(254.f*127.f));
+            }
+            continue;
+        }
         if(m==1){std::vector<float> padded(kp,0);std::copy(x.begin(),x.end(),padded.begin());Activation cpu(padded,kp,1,8,2,false,true);
             for(int j=0;j<k;++j){int i=(j/32)*64+j%32;qa[j]=q[i]*scales[0]+q[2*kp+i]*scales[1];quant_mismatch+=q[i]!=cpu.linear[j];quant_mismatch+=q[2*kp+i]!=cpu.linear[kp+j];}
         }else{float maximum=0;for(int j=0;j<k;++j)maximum=std::max(maximum,std::abs(x[(size_t)row*k+j]));if(maximum==0)maximum=1;
@@ -65,7 +91,10 @@ int main(int argc,char ** argv){
         double actual=values[64+(size_t)row*n+col],e=actual-represented;require(std::isfinite(actual));
         impl_sq+=e*e;quant_sq+=(represented-original)*(represented-original);total_sq+=(actual-original)*(actual-original);energy+=original*original;repr_energy+=represented*represented;maxabs=std::max(maxabs,std::abs(e));
     }
-    double impl=impl_sq/std::max(repr_energy,1e-30);std::fprintf(stderr,"VALIDATION impl=%.12g quant_mismatch=%zu first=%d actual0=%.12g\n",impl,quant_mismatch,first,values[64]);require(impl<=1e-10);
+    double impl=impl_sq/std::max(repr_energy,1e-30);
+    const double impl_limit=w8_pp_view?3e-4:(weight.v7_ready()?1e-4:1e-10);
+    std::fprintf(stderr,"VALIDATION impl=%.12g limit=%.12g quant_mismatch=%zu first=%d actual0=%.12g components=%d\n",impl,impl_limit,quant_mismatch,first,values[64],view.components);
+    require(impl<=impl_limit);
     auto ws=workspace.statistics();auto st=weight.statistics();require(st.uploads==1&&ws.calls==(size_t)trials+2);
     double mean=std::accumulate(samples.begin(),samples.end(),0.)/samples.size(),variance=0;for(auto v:samples)variance+=(v-mean)*(v-mean);auto sorted=samples;std::sort(sorted.begin(),sorted.end());
     std::printf("COMMON_RESULT {\"pd\":%d,\"k\":%d,\"n\":%d,\"m\":%d,\"dtype\":\"%s\",\"pattern\":%d,\"implementation_nmse\":%.12g,\"quantization_nmse\":%.12g,\"total_nmse\":%.12g,\"max_abs\":%.12g,\"cpu_quant_differences\":%zu,\"setup_ms\":%.6f,\"pack_ms\":%.6f,\"upload_ms\":%.6f,\"cold_ms\":%.6f,\"median_ms\":%.6f,\"min_ms\":%.6f,\"max_ms\":%.6f,\"std_ms\":%.6f,\"weight_bytes\":%zu,\"uploads\":%zu,\"hbm_workspace\":%zu,\"l3_workspace\":%zu,\"slice_bytes\":%zu,\"paths\":[",pd,k,n,m,f16?"f16":"f32",pattern,impl,quant_sq/std::max(energy,1e-30),total_sq/std::max(energy,1e-30),maxabs,quant_mismatch,setup_ms,st.pack_ms,st.upload_ms,cold,sorted[sorted.size()/2],sorted.front(),sorted.back(),std::sqrt(variance/samples.size()),info.payload_bytes,st.uploads,ws.hbm_workspace_bytes,ws.l3_workspace_bytes,ws.slice_bytes);

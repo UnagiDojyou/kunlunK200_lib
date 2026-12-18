@@ -18,6 +18,16 @@ The table lists the values used when these environment variables are unset.
 | KUNLUN_W8_SCRATCH_MB | 8 |
 | KUNLUN_W8_SCRATCH_HBM | 0 |
 | KUNLUN_V7_GEMV | 1 |
+| KUNLUN_V7_WAVE60 | 1 |
+| KUNLUN_V7_WAVE102 | 1 |
+| KUNLUN_QKV1 | 1 |
+| KUNLUN_WO_PT | 1 |
+| KUNLUN_W60_CHAIN | 1 |
+| KUNLUN_L3_RES | 1 |
+| KUNLUN_LMHEAD_Q4 | 0 (opt-in) |
+| KUNLUN_1PD_PROFILE | 0 |
+| KUNLUN_M1_FAST (llama.cpp backend) | 1 |
+| KUNLUN_1PD_M1_DEBUG (llama.cpp backend) | 0 |
 | KUNLUN_XDNN_SWIGLU | 1 |
 | KUNLUN_FAST_KV_CAST | 1 |
 
@@ -38,6 +48,13 @@ performance, memory use and numerical limits.
 These defaults supersede historical opt-in/default-OFF descriptions in dated reports. See the source and latest configuration table for current behavior.
 
 The seven Q4 acceleration flags now default to ON; see docs/RUNTIME_DEFAULTS.md for scope and rollback.
+
+Wave60/wave102 layout selection and the common-Q4 allocation size are fixed when a
+`CommonQ4Weight` is constructed. Set the V7/wave flags before model creation; changing
+them later does not reinterpret an existing handle. `KUNLUN_LMHEAD_Q4` is opt-in and
+re-quantizes the Q6_K output weight to Q4 wave60. With `KUNLUN_V7_WAVE60=1`, the generic
+common-Q4 M=1 path uses the W8 prefill path; the single-PD M=1 fast path uses the wave60
+kernels. `KUNLUN_M1_FAST` and `KUNLUN_1PD_M1_DEBUG` are read by the llama.cpp backend.
 
 ## Two-PD runtime additions in 0.7.13
 

@@ -2,6 +2,8 @@
 
 2026-12-18。worktree `k200-tg1pd-35-lib` の未コミット差分 (`a9cc9ea` 基点) を確認し、`main` に統合した。
 
+> 2026-12-19 追記: 項目 1, 2, 3, 4, 5, 6, 9, 10 は `docs/tg1pd-35-fix-report.ja.md` の修正で対応した。項目 7 (wave60 フォールバックの性能崖) と 8 (メモリ) は未対応。
+
 ## 変更概要
 
 - `M1DecodeWorkspace` に single-PD 用の `m1_submit_1pd_attn()` / `m1_submit_1pd_ffn()` / `m1_submit_1pd_final_lmhead()` を追加。

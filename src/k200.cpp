@@ -853,5 +853,5 @@ void m1_note_sdnn_clobber(int id); }
 #include "m1-decode.inc"
 
 Statistics statistics() { return {{matmuls[0].load(),matmuls[1].load()},peer_copies.load(),peer_bytes.load()}; }
-const char * version() { return "0.7.12"; }
+const char * version() { return "0.7.16"; }
 } // namespace kunlun

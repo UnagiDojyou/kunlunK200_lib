@@ -1,12 +1,16 @@
 #include <kunlun/k200.h>
 #include "native-q4-reference.h"
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 using namespace native_q4_bench;
 static void verify(bool b){if(!b){std::fprintf(stderr,"Q4_DEFAULTS_FAIL\n");std::exit(2);}}
 static std::vector<unsigned char> get(const void*p,size_t n){std::vector<unsigned char>v(n);kunlun::check(kunlun::copy(v.data(),p,n,kunlun::device_to_host));kunlun::check(kunlun::wait());return v;}
 int main(int argc,char**argv){int pd=argc>1?atoi(argv[1]):0;verify(pd==0||pd==1);
+ // This test covers MAC/DMA stream and N-major defaults on the legacy common
+ // layout. V7 changes the M=1 path and is tested separately.
+ setenv("KUNLUN_V7_GEMV","0",1);
  for(auto shape:{std::array<int,3>{4096,4096,1},{2048,2048,1},{4096,4096,128},{512,512,1},{512,512,32}}){
   int k=shape[0],n=shape[1],m=shape[2];Weights raw(k,n);auto x=input(k,m,0);kunlun::CommonQ4Weight w(pd,k,n);w.upload(raw.q4.data(),raw.q4.size());kunlun::Buffer dx(pd,x.size()*4),dy(pd,(size_t)m*n*4);
   kunlun::check(kunlun::copy(dx.data(),x.data(),x.size()*4,kunlun::host_to_device));kunlun::check(kunlun::wait());std::vector<unsigned char>gold;
@@ -17,6 +21,21 @@ int main(int argc,char**argv){int pd=argc>1?atoi(argv[1]):0;verify(pd==0||pd==1)
    verify(stats.stream_sd_calls==(size_t)(on&&supported));verify(stats.baseline_sd_calls==(size_t)(m==1&&!(on&&supported)));
    printf("Q4_DEFAULTS pd=%d K=%d N=%d M=%d mode=%s bitwise=1 stream=%zu baseline=%zu shape_fallbacks=%zu\n",pd,k,n,m,mode,stats.stream_sd_calls,stats.baseline_sd_calls,stats.shape_fallbacks);
   }
+ }
+ // Layout selection is fixed at construction. Changing the wave flags afterward
+ // must not reinterpret the handle or abort a forward call.
+ setenv("KUNLUN_V7_GEMV","1",1);setenv("KUNLUN_V7_WAVE60","0",1);setenv("KUNLUN_V7_WAVE102","1",1);
+ {
+  const int k=4096,n=512;kunlun::CommonQ4Weight w(pd,k,n);auto g0=w.generation();size_t pay=w.info().payload_bytes;
+  setenv("KUNLUN_V7_WAVE102","0",1);
+  Weights raw(k,n);w.upload(raw.q4.data(),raw.q4.size());
+  verify(w.v7_wave102()&&w.v7_ready()&&w.generation()!=g0);
+  auto x=input(k,1,0);kunlun::Buffer dx(pd,x.size()*4),dy(pd,(size_t)n*4);
+  kunlun::check(kunlun::copy(dx.data(),x.data(),x.size()*4,kunlun::host_to_device));kunlun::check(kunlun::wait());
+  kunlun::CommonQ4Workspace ws;kunlun::common_q4_matmul(ws,pd,dy.data(),w,dx.data(),1,kunlun::InputType::f32);
+  std::vector<float> y(n);kunlun::check(kunlun::copy(y.data(),dy.data(),(size_t)n*4,kunlun::device_to_host));kunlun::check(kunlun::wait());
+  for(float v:y)verify(std::isfinite(v));
+  printf("Q4_SNAPSHOT pd=%d K=%d N=%d wave102=1 generation_changed=1 payload=%zu\n",pd,k,n,pay);
  }
  printf("Q4_DEFAULTS_PASS\n");
 }

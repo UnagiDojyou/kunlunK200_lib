@@ -39,5 +39,27 @@ int main(int argc,char**argv){
  }
  auto*di=(int*)ids.data()+64;auto*dy=(float*)output.data()+64;int invalid=-1;check(copy(di,&invalid,4,host_to_device));check(copy(output.data(),values.data(),(k+128)*4,host_to_device));require(!common_q4_get_rows(kernel,pd,dy,k*4,w,di,4,1));check(copy(values.data(),output.data(),(k+128)*4,device_to_host));for(int i=0;i<k+128;++i)require(values[i]==-12345.f);
  invalid=n;check(copy(di,&invalid,4,host_to_device));require(!common_q4_get_rows(kernel,pd,dy,k*4,w,di,4,1));require(!common_q4_get_rows(kernel,pd,dy,k*4-1,w,di,4,1));require(!common_q4_get_rows(kernel,pd,dy,(size_t)512*k*4,w,di,512*4,513));
- auto a=w.info();auto s=w.statistics();printf("GET_ROWS_UNIT_PASS invalid_ids_rejected=1 payload=%zu uploads=%zu pack_ms=%.3f upload_ms=%.3f\n",a.payload_bytes,s.uploads,s.pack_ms,s.upload_ms);
+ // Async variant: valid row, invalid ID, and overlap checks before launch.
+ {
+  int idx=n-1;indices[0]=idx;check(copy(di,&idx,4,host_to_device));
+  check(copy(output.data(),values.data(),((size_t)k+128)*4,host_to_device));
+  require(common_q4_get_rows_async(kernel,pd,dy,k*4,w,di,4,1));check(kunlun::wait());
+  check(copy(values.data(),output.data(),((size_t)k+128)*4,device_to_host));
+  dequantize_row_q4_0(raw.data()+(size_t)idx*row_bytes,reference.data(),k);
+  for(int i=0;i<k;++i)if(memcmp(&reference[i],&values[64+i],4)){std::fprintf(stderr,"ASYNC_DIFF i=%d ref=%g got=%g\n",i,reference[i],values[64+i]);return 2;}
+ }
+ {
+  int bad=-1;check(copy(di,&bad,4,host_to_device));
+  std::fill(values.begin(),values.end(),-12345.f);
+  check(copy(output.data(),values.data(),((size_t)k+128)*4,host_to_device));
+  require(!common_q4_get_rows_async(kernel,pd,dy,k*4,w,di,4,1));
+  check(copy(values.data(),output.data(),((size_t)k+128)*4,device_to_host));
+  for(int i=0;i<k+128;++i)require(values[i]==-12345.f);
+ }
+ {
+  int idx=0;check(copy(di,&idx,4,host_to_device));
+  require(!common_q4_get_rows_async(kernel,pd,(void*)w.data(),k*4,w,di,4,1));
+  require(!common_q4_get_rows_async(kernel,pd,di,k*4,w,di,4,1));
+ }
+ auto a=w.info();auto s=w.statistics();printf("GET_ROWS_UNIT_PASS invalid_ids_rejected=1 async=1 overlap_rejected=1 payload=%zu uploads=%zu pack_ms=%.3f upload_ms=%.3f\n",a.payload_bytes,s.uploads,s.pack_ms,s.upload_ms);
 }

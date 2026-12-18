@@ -84,7 +84,7 @@ struct M1LayerState {
     M1Wave60CfgDev last_down_cfg{};   bool down_valid = false;
     std::unique_ptr<Buffer> qkv1_w;
     std::unique_ptr<Buffer> qkv1_ws_cl;
-    const void * qkv1_src[3] = {nullptr, nullptr, nullptr};
+    uint64_t qkv1_generation[3] = {0, 0, 0};
 };
 
 } // anonymous namespace
@@ -136,7 +136,6 @@ struct M1DecodeWorkspace::Impl {
     std::unique_ptr<Buffer>  w60_tags;    // HBM (proven -2ms vs L3!)
     std::unique_ptr<M1L3Buf> rms_scratch; // 256 + 4 * 4096 B
     std::unique_ptr<M1L3Buf> w60_cfgs;    // 328 * 256 B
-    std::unique_ptr<M1L3Buf> norm_w_pool; // 68 * 16384 B
     std::unique_ptr<M1L3Buf> w60_bar;     // 256 B (4 clusters x 64 B)
     std::unique_ptr<M1L3Buf> rfa_bar;     // 512 B (256 B bar + 256 B max)
     std::unique_ptr<M1L3Buf> l3_partial;  // 16384 B (4096 fp32)
@@ -145,8 +144,6 @@ struct M1DecodeWorkspace::Impl {
     int l3_res_next = 0;
     bool l3_partial_live = false;
     void * pending_w60_cfg = nullptr;
-    std::unordered_map<const void *, const void *> norm_w_map;
-    std::unordered_map<const void *, int> ffn_slot_map;
     M1LmHeadW8LfCfgDev last_lmw8_cfg{}; bool lmw8_valid = false;
     M1Wave60CfgDev last_lmq4_cfg{};     bool lmq4_valid = false;
     float cos_sin_freq_base = 0.0f;
@@ -216,7 +213,6 @@ static void m1_ensure_init(M1DecodeWorkspace::Impl & s, int id) {
     s.kv_peaks.reset(new M1L3Buf(id, aligned(64 * 512)));
     s.rms_scratch.reset(new M1L3Buf(id, aligned(256 + 4 * 4096)));
     s.w60_cfgs.reset(new M1L3Buf(id, aligned(328 * 256)));
-    s.norm_w_pool.reset(new M1L3Buf(id, aligned(68 * 16384)));
     s.w60_bar.reset(new M1L3Buf(id, 256));
     s.rfa_bar.reset(new M1L3Buf(id, 512));
     s.l3_partial.reset(new M1L3Buf(id, aligned(4096 * 4)));
@@ -906,15 +902,6 @@ static inline double m1_now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 }
-static inline const void * m1_cache_norm_w_l3(M1DecodeWorkspace::Impl & s, const void * norm_w) {
-    auto it = s.norm_w_map.find(norm_w);
-    if (it != s.norm_w_map.end()) return it->second;
-    if (s.norm_w_map.size() >= 68 || !s.norm_w_pool) return norm_w;
-    void * dst = (char *)s.norm_w_pool->data() + s.norm_w_map.size() * 16384ULL;
-    check(xpu_memcpy(dst, norm_w, 16384, XPU_DEVICE_TO_DEVICE));
-    s.norm_w_map[norm_w] = dst;
-    return dst;
-}
 static inline bool m1_wo_pt_enabled() {
     const char * e = std::getenv("KUNLUN_WO_PT");
     return !e || std::strcmp(e, "0") != 0;
@@ -1000,10 +987,11 @@ static void m1_ensure_qkv1_wave60(
     M1LayerState & ls, int id,
     const CommonQ4Weight & wq, const CommonQ4Weight & wk, const CommonQ4Weight & wv)
 {
-    const void * s0 = wq.data();
-    const void * s1 = wk.data();
-    const void * s2 = wv.data();
-    if (ls.qkv1_w && ls.qkv1_ws_cl && ls.qkv1_src[0] == s0 && ls.qkv1_src[1] == s1 && ls.qkv1_src[2] == s2) return;
+    const uint64_t g0 = wq.generation();
+    const uint64_t g1 = wk.generation();
+    const uint64_t g2 = wv.generation();
+    if (ls.qkv1_w && ls.qkv1_ws_cl &&
+        ls.qkv1_generation[0] == g0 && ls.qkv1_generation[1] == g1 && ls.qkv1_generation[2] == g2) return;
     const int src_blks = 16 * 128;   // 2048 blocks/cluster per matrix
     const int src_waves = (src_blks + 59) / 60; // 35
     const size_t src_bytes = (size_t)src_waves * 8ULL * 32768ULL;
@@ -1064,8 +1052,25 @@ static void m1_ensure_qkv1_wave60(
     check(xpu_memcpy(ls.qkv1_w->data(), h_dst.data(), dst_bytes, XPU_HOST_TO_DEVICE));
     check(xpu_memcpy(ls.qkv1_ws_cl->data(), h_dst_ws.data(), 12288 * sizeof(float), XPU_HOST_TO_DEVICE));
     check(xpu_wait());
-    ls.qkv1_src[0] = s0; ls.qkv1_src[1] = s1; ls.qkv1_src[2] = s2;
+    ls.qkv1_generation[0] = g0; ls.qkv1_generation[1] = g1; ls.qkv1_generation[2] = g2;
     ls.qkv_valid = false;
+}
+
+static void m1_require_q4_weight(const CommonQ4Weight * w, int id, int k, int n) {
+    require(w && w->info().device == id && w->info().k == k && w->info().n == n && w->v7_ready());
+}
+static void m1_require_f32_ptr(const void * p) {
+    require(p && (uintptr_t)p % 64 == 0);
+}
+static void m1_require_opt_f32_ptr(const void * p) {
+    require(!p || (uintptr_t)p % 64 == 0);
+}
+static void m1_require_eps(float eps) {
+    require(std::isfinite(eps) && eps > 0.0f);
+}
+static void m1_require_attn_scale(float scale, float freq_base, float freq_scale) {
+    require(std::isfinite(scale) && scale > 0.0f && std::isfinite(freq_base) && freq_base > 0.0f &&
+            std::isfinite(freq_scale) && freq_scale > 0.0f);
 }
 
 void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
@@ -1076,6 +1081,23 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
                         void * wo_out, const CommonQ4Weight * wwo)
 {
     auto & s = *ws.impl_;
+    require(id == 0 || id == 1);
+    require(layer_idx >= 0 && layer_idx < 64);
+    m1_require_q4_weight(wq, id, 4096, 4096);
+    m1_require_q4_weight(wk, id, 4096, 4096);
+    m1_require_q4_weight(wv, id, 4096, 4096);
+    m1_require_q4_weight(wwo, id, 4096, 4096);
+    m1_require_opt_f32_ptr(res_out);
+    m1_require_opt_f32_ptr(partial);
+    m1_require_f32_ptr(residual);
+    m1_require_f32_ptr(norm_w);
+    m1_require_f32_ptr(k_cache);
+    m1_require_f32_ptr(v_cache);
+    m1_require_f32_ptr(wo_out);
+    require(pos_ptr && (uintptr_t)pos_ptr % 4 == 0);
+    require(pos_host >= 0 && kv_stride_elems > 0);
+    m1_require_eps(eps);
+    m1_require_attn_scale(scale, freq_base, freq_scale);
     if (s.id != id) {
         std::lock_guard<std::recursive_mutex> lock(mutex);
         m1_ensure_init(s, id);
@@ -1102,7 +1124,6 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
         if (use_l3_res && s.partial_buf && wo_out == s.partial_buf->data()) {
             wo_out_eff = s.l3_partial->data();
         }
-        const void * nw_l3 = m1_cache_norm_w_l3(s, norm_w);
         const bool safe_4cl = !res_out_eff || (res_out_eff != partial_eff && res_out_eff != residual_eff);
         void * q_buf = s.gate_buf[0]->data();
         void * k_buf = (char *)q_buf + 4096 * 4;
@@ -1111,14 +1132,15 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
 
         if (!safe_4cl) {
             m1_flush_pending_w60(s);
-            m1_launch_sdnn_rms_pt(s, res_out_eff, s.act_q[0]->data(), s.act_s[0]->data(), partial_eff, residual_eff, nw_l3, eps);
+            m1_launch_sdnn_rms_pt(s, res_out_eff, s.act_q[0]->data(), s.act_s[0]->data(), partial_eff, residual_eff, norm_w, eps);
         }
         if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_attn_rms += _t - _tp; _tp = _t; }
 
         {
             const bool use_qkv1 = m1_qkv1_enabled() && wq->info().n == 4096 && wq->info().k == 4096 && wk->info().n == 4096 && wv->info().n == 4096;
             if (use_qkv1) {
-                if (!ls.qkv1_w || !ls.qkv1_ws_cl || ls.qkv1_src[0] != wq->data() || ls.qkv1_src[1] != wk->data() || ls.qkv1_src[2] != wv->data()) {
+                if (!ls.qkv1_w || !ls.qkv1_ws_cl ||
+                    ls.qkv1_generation[0] != wq->generation() || ls.qkv1_generation[1] != wk->generation() || ls.qkv1_generation[2] != wv->generation()) {
                     m1_flush_pending_w60(s);
                     m1_ensure_qkv1_wave60(ls, id, *wq, *wk, *wv);
                 }
@@ -1150,7 +1172,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             cfg.res_out = (uint64_t)(uintptr_t)res_out_eff;
             cfg.partial = (uint64_t)(uintptr_t)partial_eff;
             cfg.residual = (uint64_t)(uintptr_t)residual_eff;
-            cfg.norm_w = (uint64_t)(uintptr_t)nw_l3;
+            cfg.norm_w = (uint64_t)(uintptr_t)norm_w;
             cfg.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
             cfg.eps = eps;
             cfg.k_val = wq->info().k;
@@ -1447,12 +1469,23 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
     if (g_m1_prof1pd.enabled) { xpu_wait(); g_m1_prof1pd.t_wo += m1_now_ms() - _tp; }
 }
 
-void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id,
+void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
                        void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
                        const CommonQ4Weight * wg, const CommonQ4Weight * wu, bool swap_glu,
                        void * down_out, const CommonQ4Weight * wd)
 {
     auto & s = *ws.impl_;
+    require(id == 0 || id == 1);
+    require(layer_idx >= 0 && layer_idx < 64);
+    m1_require_q4_weight(wg, id, 4096, 11008);
+    m1_require_q4_weight(wu, id, 4096, 11008);
+    m1_require_q4_weight(wd, id, 11008, 4096);
+    m1_require_f32_ptr(res_out);
+    m1_require_f32_ptr(partial);
+    m1_require_f32_ptr(residual);
+    m1_require_f32_ptr(norm_w);
+    m1_require_f32_ptr(down_out);
+    m1_require_eps(eps);
     if (s.id != id) {
         std::lock_guard<std::recursive_mutex> lock(mutex);
         m1_ensure_init(s, id);
@@ -1463,11 +1496,7 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id,
     const CommonQ4Weight * w_gate_c = swap_glu ? wu : wg;
     const CommonQ4Weight * w_up_c   = swap_glu ? wg : wu;
     if (w_gate_c && w_up_c && wd && w_gate_c->v7_wave60() && w_up_c->v7_wave60() && wd->v7_wave60()) {
-        int slot_idx = 0;
-        auto it = s.ffn_slot_map.find(w_gate_c);
-        if (it != s.ffn_slot_map.end()) slot_idx = it->second;
-        else { slot_idx = (int)s.ffn_slot_map.size() & 63; s.ffn_slot_map[w_gate_c] = slot_idx; }
-        auto & ls = s.layers[slot_idx];
+        auto & ls = s.layers[layer_idx];
         m1_flush_pending_w60(s);
         const bool use_l3_res = m1_l3_res_enabled() && (w_gate_c->info().k <= 4096) && (wd->info().n <= 4096);
         const void * partial_eff  = use_l3_res ? m1_resolve_l3_in(s, partial)  : partial;
@@ -1477,10 +1506,9 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id,
         if (use_l3_res && s.partial_buf && down_out == s.partial_buf->data()) {
             down_out_eff = s.l3_partial->data();
         }
-        const void * nw_l3 = m1_cache_norm_w_l3(s, norm_w);
         const bool safe_4cl = !res_out_eff || (res_out_eff != partial_eff && res_out_eff != residual_eff);
         if (!safe_4cl) {
-            m1_launch_sdnn_rms_pt(s, res_out_eff, s.act_q[0]->data(), s.act_s[0]->data(), partial_eff, residual_eff, nw_l3, eps);
+            m1_launch_sdnn_rms_pt(s, res_out_eff, s.act_q[0]->data(), s.act_s[0]->data(), partial_eff, residual_eff, norm_w, eps);
         }
         if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_ffn_rms += _t - _tp; _tp = _t; }
 
@@ -1505,13 +1533,13 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id,
             gcfg.res_out = (uint64_t)(uintptr_t)res_out_eff;
             gcfg.partial = (uint64_t)(uintptr_t)partial_eff;
             gcfg.residual = (uint64_t)(uintptr_t)residual_eff;
-            gcfg.norm_w = (uint64_t)(uintptr_t)nw_l3;
+            gcfg.norm_w = (uint64_t)(uintptr_t)norm_w;
             gcfg.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
             gcfg.eps = eps;
             gcfg.n_per_mat = w_gate_c->info().n;
             gcfg.k_val = w_gate_c->info().k;
             gcfg.rms_enable = safe_4cl ? 1 : 0;
-            void * cfg_dev = (char *)s.w60_cfgs->data() + (size_t)(slot_idx * 5 + 3) * 256ULL;
+            void * cfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 3) * 256ULL;
             if (!ls.gu_valid || std::memcmp(&ls.last_gu_cfg, &gcfg, sizeof(gcfg)) != 0) {
                 check(xpu_memcpy(cfg_dev, &gcfg, sizeof(gcfg), XPU_HOST_TO_DEVICE));
                 ls.last_gu_cfg = gcfg; ls.gu_valid = true;
@@ -1536,7 +1564,7 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id,
             dcfg.nmat = 1;
             dcfg.act_s_groups = 4;
             dcfg.rms_enable = 0;
-            void * cfg_dev = (char *)s.w60_cfgs->data() + (size_t)(slot_idx * 5 + 4) * 256ULL;
+            void * cfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 4) * 256ULL;
             if (!ls.down_valid || std::memcmp(&ls.last_down_cfg, &dcfg, sizeof(dcfg)) != 0) {
                 check(xpu_memcpy(cfg_dev, &dcfg, sizeof(dcfg), XPU_HOST_TO_DEVICE));
                 ls.last_down_cfg = dcfg; ls.down_valid = true;
@@ -1629,6 +1657,16 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
                                 void * logits_out, const Q6KWeight & w_out)
 {
     auto & s = *ws.impl_;
+    require(id == 0 || id == 1);
+    require(w_out.info().device == id && w_out.info().k == 4096 && w_out.info().n >= 256 &&
+            w_out.info().n <= 32000 && (w_out.info().n % 64) == 0 && w_out.impl_->ready);
+    m1_require_opt_f32_ptr(res_out);
+    m1_require_opt_f32_ptr(norm_out);
+    m1_require_f32_ptr(partial);
+    m1_require_f32_ptr(residual);
+    m1_require_f32_ptr(norm_w);
+    require(logits_out && (uintptr_t)logits_out % 256 == 0);
+    m1_require_eps(eps);
     if (s.id != id) {
         std::lock_guard<std::recursive_mutex> lock(mutex);
         m1_ensure_init(s, id);
@@ -1643,7 +1681,6 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
     double _tp = g_m1_prof1pd.enabled ? (xpu_wait(), m1_now_ms()) : 0.0;
     const void * partial_eff  = m1_resolve_l3_in(s, partial);
     const void * residual_eff = m1_resolve_l3_in(s, residual);
-    const void * nw_l3 = m1_cache_norm_w_l3(s, norm_w);
     void * aq = s.act_q[0]->data();
     void * as = s.act_s[0]->data();
 
@@ -1651,7 +1688,7 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
         const bool safe_4cl = !res_out || (res_out != partial_eff && res_out != residual_eff);
         if (!safe_4cl) {
             m1_flush_pending_w60(s);
-            m1_launch_sdnn_rms_pt(s, res_out, aq, as, partial_eff, residual_eff, nw_l3, eps);
+            m1_launch_sdnn_rms_pt(s, res_out, aq, as, partial_eff, residual_eff, norm_w, eps);
         }
         if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_final_rms += _t - _tp; _tp = _t; }
         M1Wave60CfgDev lcfg{};
@@ -1665,7 +1702,7 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
         lcfg.res_out = (uint64_t)(uintptr_t)res_out;
         lcfg.partial = (uint64_t)(uintptr_t)partial_eff;
         lcfg.residual = (uint64_t)(uintptr_t)residual_eff;
-        lcfg.norm_w = (uint64_t)(uintptr_t)nw_l3;
+        lcfg.norm_w = (uint64_t)(uintptr_t)norm_w;
         lcfg.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
         lcfg.eps = eps;
         lcfg.n_per_mat = n_vocab; lcfg.k_val = w_out.info().k;
@@ -1678,7 +1715,7 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
         m1_launch_w60_or_chain(s, cfg_dev);
     } else if (wp_lf != nullptr && norm_out == nullptr) {
         m1_flush_pending_w60(s);
-        m1_launch_sdnn_rms_pt(s, res_out, aq, as, partial_eff, residual_eff, nw_l3, eps);
+        m1_launch_sdnn_rms_pt(s, res_out, aq, as, partial_eff, residual_eff, norm_w, eps);
         if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_final_rms += _t - _tp; _tp = _t; }
         M1LmHeadW8LfCfgDev lcfg{};
         lcfg.y = (uint64_t)(uintptr_t)logits_out;

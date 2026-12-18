@@ -34,7 +34,7 @@ bool common_q4_matmul_pair(CommonQ4Workspace & work,int id,void * y0,void * y1,
     auto expected=common_q4::describe(a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
     for(const auto &v:{a,b})if(v.abi_version!=1 || v.quant_type!=2 || v.layout!=1 || v.scale_order!=1 ||
         v.k!=v.kp || (!row && v.n!=v.np) || v.kp!=expected.kp || v.np!=expected.np ||
-        v.scale_offset!=expected.scale_offset || v.payload_bytes!=common_q4_size(v.k,v.n))return reject(CommonQ4PairStatus::WeightAbi);
+        v.scale_offset!=expected.scale_offset || v.payload_bytes<expected.payload_bytes)return reject(CommonQ4PairStatus::WeightAbi);
     struct Range{uintptr_t p;size_t bytes;};
     Range outputs[]={{(uintptr_t)y0,(size_t)(glu?a.n:a.np)*4},{(uintptr_t)y1,glu?0:(size_t)a.np*4}};
     Range inputs[]={{(uintptr_t)w0.storage,a.payload_bytes},{(uintptr_t)w1.storage,b.payload_bytes},
