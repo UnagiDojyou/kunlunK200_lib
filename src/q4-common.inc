@@ -34,6 +34,25 @@ static size_t v7_wave102_bytes(int k, int n) {
     const size_t waves = (my_tiles * kb + 119) / 120;
     return waves * 8ULL * 65536ULL;
 }
+static bool pp_w8_enabled() {
+    const char * s = std::getenv("KUNLUN_PP_W8");
+    return !s || std::strcmp(s, "0") != 0;
+}
+static bool pp_w8_eligible(int k, int n) {
+    if (!pp_w8_enabled()) return false;
+    return (k == 4096 && (n == 4096 || n == 11008)) || (k == 11008 && n == 4096);
+}
+static int pp_w8_k_tile_for(int k) {
+    return (k == 11008) ? 1856 : 2048;
+}
+static int pp_w8_k_pad_for(int k) {
+    return (k == 11008) ? 11136 : k;
+}
+static size_t pp_w8_bytes(int k, int n) {
+    return (size_t)n * (size_t)pp_w8_k_pad_for(k);
+}
+static void pp_w8_matmul_single(int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type);
+
 size_t common_q4_size(int k, int n) {
     if (!common_q4_supported(k,n)) return 0;
     size_t base = common_q4::describe(k,n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor).payload_bytes;
@@ -43,6 +62,10 @@ size_t common_q4_size(int k, int n) {
     } else if (v7_wave102_eligible(k, n)) {
         size_t wb = v7_wave102_bytes(k, n);
         if (wb > base) base = wb;
+    }
+    if (pp_w8_eligible(k, n)) {
+        size_t pb = pp_w8_bytes(k, n);
+        if (pb > base) base = pb;
     }
     return base;
 }
@@ -144,6 +167,8 @@ struct CommonQ4Weight::Impl {
     bool ready = false;
     std::unique_ptr<Buffer> w8_data, w8_scales;
     bool w8_ready = false, w8_on_the_fly = false;
+    bool pp_w8_ready = false, pp_w8_neox = false;
+    int pp_w8_k_tile = 0, pp_w8_k_pad = 0;
     bool v7_ready = false;
     bool v7_super96 = false;
     bool v7_wave102 = false;
@@ -167,6 +192,7 @@ CommonQ4Weight::CommonQ4Weight(int id, int k, int n, void * storage, size_t byte
     size_t pay=a.payload_bytes;
     if(impl_->wave60_selected)pay=std::max(pay,v7_wave60_bytes(k,n));
     else if(impl_->wave102_selected)pay=std::max(pay,v7_wave102_bytes(k,n));
+    if(pp_w8_eligible(k,n))pay=std::max(pay,pp_w8_bytes(k,n));
     impl_->info={1,2,1,1,k,n,a.kp,a.np,id,a.scale_offset,pay};
     if (!storage) { impl_->owned.reset(new Buffer(id,pay)); storage=impl_->owned->data(); bytes=pay; }
     require((uintptr_t)storage%256 == 0 && bytes >= pay);
@@ -186,8 +212,12 @@ bool CommonQ4Weight::v7_wave102() const { return impl_ && impl_->ready && impl_-
 bool CommonQ4Weight::v7_wave60() const { return impl_ && impl_->ready && impl_->v7_wave60; }
 const void * CommonQ4Weight::v7_ws_cl_data() const { return (impl_ && impl_->v7_ws_cl) ? impl_->v7_ws_cl->data() : nullptr; }
 const void * CommonQ4Weight::w8_scales_data() const {
-    return (impl_ && impl_->ready && impl_->v7_scales_prescaled && impl_->w8_scales) ? impl_->w8_scales->data() : nullptr;
+    return (impl_ && impl_->ready && (impl_->v7_scales_prescaled || impl_->pp_w8_ready) && impl_->w8_scales) ? impl_->w8_scales->data() : nullptr;
 }
+bool CommonQ4Weight::pp_w8_ready() const { return impl_ && impl_->ready && impl_->pp_w8_ready; }
+bool CommonQ4Weight::pp_w8_neox() const { return impl_ && impl_->ready && impl_->pp_w8_neox; }
+int CommonQ4Weight::pp_w8_k_tile() const { return impl_ ? impl_->pp_w8_k_tile : 0; }
+int CommonQ4Weight::pp_w8_k_pad() const { return impl_ ? impl_->pp_w8_k_pad : 0; }
 // The fast path retains one W4 payload. Recover the original GGUF bytes
 // and cache the common layout only when an older kernel needs it.
 static const void * common_legacy_storage(const CommonQ4Weight::Impl & w) {
@@ -299,7 +329,7 @@ static const void * common_legacy_storage(const CommonQ4Weight::Impl & w) {
     return w.legacy_layout->data();
 }
 
-void CommonQ4Weight::upload(const void * raw, size_t bytes) {
+void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     auto & s=*impl_; auto a=s.info;
     require(raw && bytes == (size_t)a.n*((a.k+31)/32)*18);
@@ -308,7 +338,92 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes) {
     s.v7_ready = false; s.v7_super96 = false; s.v7_wave102 = false; s.v7_wave60 = false; s.v7_wave60_contig_cl = false; s.v7_ws_cl.reset(); s.v7_scales_prescaled = false;
     s.legacy_layout.reset();
     s.w8_ready = false; s.w8_on_the_fly = false;
+    s.pp_w8_ready = false; s.pp_w8_neox = false; s.pp_w8_k_tile = 0; s.pp_w8_k_pad = 0;
     s.w8_data.reset(); s.w8_scales.reset();
+    if (pp_w8_eligible(a.k, a.n)) {
+        const int K = a.k, N = a.n;
+        const int kb = K / 32;
+        const int k_tile = pp_w8_k_tile_for(K);
+        const int k_pad = pp_w8_k_pad_for(K);
+        const int n_k = k_pad / k_tile;
+        const int N_cl = N / 4;
+        const size_t total_w8 = (size_t)N * (size_t)k_pad;
+        require(total_w8 <= a.payload_bytes);
+        const auto * src_raw = (const unsigned char *)raw;
+        const bool do_neox = neox_rope_perm && (K == 4096) && (N == 4096);
+        std::vector<int8_t> packed(total_w8, 0);
+        std::vector<float> ws(N, 0.0f);
+        auto run_range = [&](int r0, int r1) {
+            std::vector<float> row_f(K);
+            for (int nr = r0; nr < r1; ++nr) {
+                int src_nr = nr;
+                if (do_neox) {
+                    const int h = nr >> 7;
+                    const int d = nr & 127;
+                    src_nr = (h << 7) + (d < 64 ? (2 * d) : (2 * (d - 64) + 1));
+                }
+                float rmax = 0.0f;
+                for (int b = 0; b < kb; ++b) {
+                    const auto * blk = src_raw + ((size_t)src_nr * kb + b) * 18;
+                    uint16_t h16 = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+                    float d = q4_h2f(h16);
+                    for (int j = 0; j < 16; ++j) {
+                        float v0 = ((int)(blk[2 + j] & 15) - 8) * d;
+                        float v1 = ((int)(blk[2 + j] >> 4) - 8) * d;
+                        row_f[b * 32 + j]      = v0;
+                        row_f[b * 32 + 16 + j] = v1;
+                        float a0 = std::fabs(v0), a1 = std::fabs(v1);
+                        if (a0 > rmax) rmax = a0;
+                        if (a1 > rmax) rmax = a1;
+                    }
+                }
+                const float scale = (rmax > 0.0f) ? (rmax / 127.0f) : 0.0f;
+                const float inv_s = (rmax > 0.0f) ? (127.0f / rmax) : 0.0f;
+                ws[nr] = scale;
+                const int cl = nr / N_cl;
+                const int rem_cl = nr - cl * N_cl;
+                const int tile = rem_cl >> 5;
+                const int tr = rem_cl & 31;
+                const int port = tr >> 4;
+                const int pr = tr & 15;
+                for (int kt = 0; kt < n_k; ++kt) {
+                    const size_t sub_idx = (size_t)tile * (size_t)n_k + (size_t)kt;
+                    const size_t base_off = (sub_idx * 8ULL + (size_t)(cl * 2 + port)) * (size_t)(16 * k_tile) + (size_t)pr * (size_t)k_tile;
+                    const int k0 = kt * k_tile;
+                    const int kend = std::min(k0 + k_tile, K);
+                    for (int kk = k0; kk < kend; ++kk) {
+                        int q = (int)std::lrintf(row_f[kk] * inv_s);
+                        if (q > 127) q = 127; else if (q < -127) q = -127;
+                        packed[base_off + (size_t)(kk - k0)] = (int8_t)q;
+                    }
+                }
+            }
+        };
+        const int n_thr = std::max(1, std::min(6, (int)std::thread::hardware_concurrency()));
+        std::vector<std::thread> thrs;
+        thrs.reserve(n_thr);
+        for (int t = 0; t < n_thr; ++t) {
+            int r0 = (N * t) / n_thr, r1 = (N * (t + 1)) / n_thr;
+            thrs.emplace_back(run_range, r0, r1);
+        }
+        for (auto & th : thrs) th.join();
+        auto mid = std::chrono::steady_clock::now();
+        select(a.device);
+        check(xpu_memcpy(s.storage, packed.data(), total_w8, XPU_HOST_TO_DEVICE));
+        s.w8_scales.reset(new Buffer(a.device, (size_t)N * sizeof(float)));
+        check(xpu_memcpy(s.w8_scales->data(), ws.data(), (size_t)N * sizeof(float), XPU_HOST_TO_DEVICE));
+        check(xpu_wait());
+        auto end = std::chrono::steady_clock::now();
+        s.pp_w8_ready = true;
+        s.pp_w8_neox = do_neox;
+        s.pp_w8_k_tile = k_tile;
+        s.pp_w8_k_pad = k_pad;
+        s.ready = true;
+        ++s.stats.uploads; s.stats.upload_bytes += total_w8;
+        s.stats.pack_ms += std::chrono::duration<double,std::milli>(mid-begin).count();
+        s.stats.upload_ms += std::chrono::duration<double,std::milli>(end-mid).count();
+        return;
+    }
     const bool use_w8 = w8_pp_enabled() && (a.k % 32 == 0);
     if (v7_weight_eligible(a.k, a.n)) {
         const int nt = a.n / 64, kb = a.k / 32;
@@ -1187,6 +1302,11 @@ void common_q4_matmul(CommonQ4Workspace & workspace, int id, void * y, const Com
     require((yp+ys<=xp || xp+xs<=yp) && (yp+ys<=wp || wp+ws<=yp) && (xp+xs<=wp || wp+ws<=xp));
     require(s.id == -1 || s.id == id);s.id=id;select(id);
     common_invalidate(*s.activation);s.last_components=0;
+    if (w.pp_w8_ready) {
+        pp_w8_matmul_single(id, y, w, input, m, type);
+        ++s.stats.calls; ++matmuls[id];
+        return;
+    }
     require(common_execute(s,id,y,a,w,input,m,type));
 }
 

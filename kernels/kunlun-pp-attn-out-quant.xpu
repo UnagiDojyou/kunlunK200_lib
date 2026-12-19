@@ -1,0 +1,92 @@
+#include "xpu/kernel/sdcdnn_header.h"
+
+static inline __device__ _global_ptr_ const float *gptr_cf32(_global_ptr_ const float *p, long long elem_off) {
+    return (_global_ptr_ const float *)((unsigned long long)p + ((unsigned long long)elem_off << 2));
+}
+static inline __device__ _global_ptr_ int8_t *gptr_i8(_global_ptr_ int8_t *p, long long byte_off) {
+    return (_global_ptr_ int8_t *)((unsigned long long)p + (unsigned long long)byte_off);
+}
+
+__global__ void kunlun_pp_attn_out_quant(
+    int8_t *q_out, float *act_s_out, const float *attn_hmd, int M)
+{
+    const int cid = core_id();
+    const int cl  = cluster_id();
+    const int my_rows = (M > cl) ? (((M - 1 - cl) >> 2) + 1) : 0;
+    if (my_rows == 0) return;
+
+    const int my_eng = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==3)?DS_0 : (cid==4)?DS_1 :
+                       (cid==5)?EW : (cid==6)?RS : (cid==7)?DMAOUT : -1;
+    __local__ __attribute__((aligned(64))) float hdr_lm[16];
+    __local__ __attribute__((aligned(64))) float sc_lm[16];
+    const long long head_stride = (long long)M * 128;
+    int held = 0;
+
+    for (int st = 0; st < my_rows + 4; ++st) {
+        if (held) { xfence_unlock(my_eng); held = 0; }
+        sync();
+        if (cid == 0 && st < my_rows) {
+            const int r = cl + (st << 2), b = st & 1;
+            xfence_lock(DMAIN_0);
+            for (int h = 0; h < 16; ++h) {
+                auto xp = gptr_cf32(attn_hmd, (long long)h * head_stride + (long long)r * 128);
+                dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(xp), 0.f);
+                dma_i((float *)(b * 16384 + h * 512), lowptr(xp), 512);
+            }
+            held = 1;
+        } else if (cid == 1 && st < my_rows) {
+            const int r = cl + (st << 2), b = st & 1;
+            xfence_lock(DMAIN_1);
+            for (int h = 0; h < 16; ++h) {
+                auto xp = gptr_cf32(attn_hmd, (long long)(16 + h) * head_stride + (long long)r * 128);
+                dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(xp), 0.f);
+                dma_i((float *)(b * 16384 + h * 512), lowptr(xp), 512);
+            }
+            held = 1;
+        } else if (cid == 3 && st >= 1 && st <= my_rows) {
+            const int b = (st - 1) & 1;
+            xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_coa(128, &((v16f32 *)0)[b * 256][0], (float *)(b * 16384), DS_L1E);
+            held = 1;
+        } else if (cid == 4 && st >= 1 && st <= my_rows) {
+            const int b = (st - 1) & 1;
+            xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_coa(128, &((v16f32 *)0)[b * 256 + 128][0], (float *)(b * 16384), DS_L1E);
+            held = 1;
+        } else if (cid == 5 && st >= 2 && st <= my_rows + 1) {
+            const int s = st - 2, r = cl + (s << 2), b = s & 1;
+            v16f32 *src = &((v16f32 *)0)[b * 256];
+            v16f32 *dst = &((v16f32 *)0)[b * 256];
+            xfence_lock(EW);
+            ew_cfg_activation_type(EW_NOACT); ew_cfg_col_size(NBANKS); ew_cfg_stream_size(256);
+            ew_cfg_coeff_scalar(1.0f, 0.0f, 0.0f);
+            ew_cfg_findmax(1, 0.0f);
+            ew_dsmadd(dst, src, src, EW_L2E);
+            xfence();
+            float gmax = 0.0f;
+            ew_ldmax(gmax);
+            ew_cfg_findmax(0, 0.f);
+            xfence_unlock(EW);
+            hdr_lm[0] = (gmax > 0.0f) ? gmax : 1.0f;
+            LM2SM(hdr_lm, (void *)((s & 3) * 64), 4);
+            sc_lm[0] = gmax * (1.0f / 127.0f);
+            LM2GM(sc_lm, act_s_out + r, 4);
+        } else if (cid == 6 && st >= 3 && st <= my_rows + 2) {
+            const int b = (st - 3) & 1;
+            xfence_lock(RS);
+            rs_row_cfg_stride(1, 1); rs_row_cfg_loop(256);
+            rs_row_batch(&((v16f32 *)0)[b * 256][0], &((v16f32 *)0)[b * 256][0], NBANKS);
+            held = 1;
+        } else if (cid == 7 && st >= 4 && st <= my_rows + 3) {
+            const int s = st - 4, r = cl + (s << 2), b = s & 1;
+            SM2LM((const void *)((s & 3) * 64), hdr_lm, 4);
+            auto qdst = gptr_i8(q_out, (long long)r * 4096);
+            xfence_lock(DMAOUT);
+            dma_cfg(DMA_GM | DMA_INT8 | highptr(qdst), DMA_L2R | DMA_FP32, hdr_lm[0]);
+            dma_o(lowptr(qdst), (v16f32 *)(b * 256 * 64), 16384);
+            held = 1;
+        }
+    }
+    if (held) { xfence_unlock(my_eng); }
+    sync();
+}

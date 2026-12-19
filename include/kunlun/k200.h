@@ -323,8 +323,12 @@ public:
     bool v7_wave60() const;
     const void * v7_ws_cl_data() const;
     const void * w8_scales_data() const;
+    bool pp_w8_ready() const;
+    bool pp_w8_neox() const;
+    int pp_w8_k_tile() const;
+    int pp_w8_k_pad() const;
     void * data() const;
-    void upload(const void * q4, size_t bytes);
+    void upload(const void * q4, size_t bytes, bool neox_rope_perm = false);
     struct Impl;
 private:
     Impl * impl_;
@@ -638,4 +642,54 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
                                 void * res_out, void * norm_out,
                                 const void * partial, const void * residual, const void * norm_w, float eps,
                                 void * logits_out, const Q6KWeight & w_out);
+
+struct PPPrefillLayerSpec {
+    const void * attn_norm_w = nullptr;
+    float attn_eps = 1e-5f;
+    const CommonQ4Weight * wq = nullptr;
+    const CommonQ4Weight * wk = nullptr;
+    const CommonQ4Weight * wv = nullptr;
+    const CommonQ4Weight * wwo = nullptr;
+    void * k_cache = nullptr;
+    void * v_cache = nullptr;
+    const void * ffn_norm_w = nullptr;
+    float ffn_eps = 1e-5f;
+    const CommonQ4Weight * wg = nullptr;
+    const CommonQ4Weight * wu = nullptr;
+    const CommonQ4Weight * wd = nullptr;
+    bool swap_glu = false;
+    bool attn_only = false;
+    void * wo_out_f32 = nullptr;
+};
+
+struct PPPrefillRunSpec {
+    int device = 0;
+    int M = 0;
+    int pos0 = 0;
+    int slot0 = 0;
+    float rope_freq_base = 10000.0f;
+    float rope_freq_scale = 1.0f;
+    float attn_scale = 0.0883883476f;
+    const void * embd_f32 = nullptr;
+    const PPPrefillLayerSpec * layers = nullptr;
+    int n_layers = 0;
+    const void * final_norm_w = nullptr;
+    float final_eps = 1e-5f;
+    void * final_norm_out = nullptr;
+    void * last_res_out = nullptr;
+};
+
+class PPPrefillWorkspace {
+public:
+    PPPrefillWorkspace();
+    ~PPPrefillWorkspace();
+    PPPrefillWorkspace(const PPPrefillWorkspace &) = delete;
+    PPPrefillWorkspace & operator=(const PPPrefillWorkspace &) = delete;
+    struct Impl;
+private:
+    Impl * impl_;
+    friend void pp_prefill_execute(PPPrefillWorkspace & ws, const PPPrefillRunSpec & spec);
+};
+
+void pp_prefill_execute(PPPrefillWorkspace & ws, const PPPrefillRunSpec & spec);
 }

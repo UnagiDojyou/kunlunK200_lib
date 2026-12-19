@@ -1,0 +1,106 @@
+#include "xpu/kernel/sdcdnn_header.h"
+
+static inline __device__ _global_ptr_ float *gptr_f32(_global_ptr_ float *p, long long elem_off) {
+    return (_global_ptr_ float *)((unsigned long long)p + ((unsigned long long)elem_off << 2));
+}
+
+// scores: [H, M, S] FP32 (H=32, S <= 8192, S multiple of 16 OR general!)
+// mask_tab: [M, S] FP32 (0.0f for valid, -1e30f for masked)
+// Cluster cl owns heads h in [cl*8 .. cl*8+7] (for H=32).
+// Each step processes R consecutive rows of scores[h, r0..r0+R-1, :] (R*S*4 <= 32768 B -> 32 KB bursts!!).
+__global__ void kunlun_pp_causal_mask(
+    float *scores, const float *mask_tab, int H, int M, int S, float scale)
+{
+    const int cid = core_id();
+    const int cl  = cluster_id();
+    const int h_per_cl = (H + 3) >> 2;
+    const int h_start = cl * h_per_cl;
+    const int h_end = (h_start + h_per_cl < H) ? (h_start + h_per_cl) : H;
+    const int my_h = h_end - h_start;
+    if (my_h <= 0 || M <= 0 || S <= 0) return;
+
+    int R = 8192 / S; // max rows fitting in 32768 B (8192 floats = 512 v16f32)
+    if (R < 1) R = 1;
+    if (R > M) R = M;
+    const int n_chunks = (M + R - 1) / R;
+    const int total = n_chunks * my_h;
+    const int my_eng = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==3)?DS_0 : (cid==4)?DS_1 :
+                       (cid==5)?EW : (cid==6)?RS : (cid==7)?DMAOUT : -1;
+
+    // Order: outer loop = chunk c (0..n_chunks-1), inner loop = head lh (0..my_h-1)!
+    // That way mask_tab[r0..r0+rc-1] is loaded ONCE per chunk into L1E[1024 + (c&1)*512]!
+    int held = 0;
+    for (int st = 0; st < total + 4; ++st) {
+        if (held) { xfence_unlock(my_eng); held = 0; }
+        sync();
+
+        if (cid == 0 && st < total) {
+            const int c = st / my_h, lh = st - c * my_h, h = h_start + lh, b = st & 1;
+            const int r0 = c * R;
+            const int rc = (r0 + R <= M) ? R : (M - r0);
+            auto sp = gptr_f32(scores, ((long long)h * M + r0) * S);
+            xfence_lock(DMAIN_0);
+            dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(sp), 0.f);
+            dma_i((float *)(b * 32768), lowptr(sp), rc * S * 4);
+            held = 1;
+        } else if (cid == 1 && st < total) {
+            const int c = st / my_h, lh = st - c * my_h;
+            if (lh == 0) {
+                const int r0 = c * R, cb = c & 1;
+                const int rc = (r0 + R <= M) ? R : (M - r0);
+                auto mp = gptr_f32((_global_ptr_ float *)mask_tab, (long long)r0 * S);
+                xfence_lock(DMAIN_1);
+                dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(mp), 0.f);
+                dma_i((float *)(cb * 32768), lowptr(mp), rc * S * 4);
+                held = 1;
+            }
+        } else if (cid == 3 && st >= 1 && st <= total) {
+            const int prev = st - 1, c = prev / my_h, b = prev & 1;
+            const int r0 = c * R, rc = (r0 + R <= M) ? R : (M - r0);
+            const int V = (rc * S + 15) >> 4;
+            xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_coa(V, &((v16f32 *)0)[b * 512][0], (float *)(b * 32768), DS_L1E);
+            held = 1;
+        } else if (cid == 4 && st >= 1 && st <= total) {
+            const int prev = st - 1, c = prev / my_h, lh = prev - c * my_h;
+            if (lh == 0) {
+                const int r0 = c * R, rc = (r0 + R <= M) ? R : (M - r0), cb = c & 1;
+                const int V = (rc * S + 15) >> 4;
+                xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
+                ds_shuffle_coa(V, &((v16f32 *)0)[1024 + cb * 512][0], (float *)(cb * 32768), DS_L1E);
+                held = 1;
+            }
+        } else if (cid == 5 && st >= 2 && st <= total + 1) {
+            const int idx = st - 2, c = idx / my_h, b = idx & 1, cb = c & 1;
+            const int r0 = c * R, rc = (r0 + R <= M) ? R : (M - r0);
+            const int V = (rc * S + 15) >> 4;
+            v16f32 *src = &((v16f32 *)0)[b * 512];
+            v16f32 *msk = &((v16f32 *)0)[1024 + cb * 512];
+            v16f32 *dst = &((v16f32 *)0)[b * 512];
+            xfence_lock(EW);
+            ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+            ew_cfg_stream_size(V);
+            ew_cfg_coeff_scalar(scale, 1.0f, 0.0f);
+            ew_dsmadd(dst, src, msk, EW_L2E);
+            held = 1;
+        } else if (cid == 6 && st >= 3 && st <= total + 2) {
+            const int idx = st - 3, c = idx / my_h, b = idx & 1;
+            const int r0 = c * R, rc = (r0 + R <= M) ? R : (M - r0);
+            const int V = (rc * S + 15) >> 4;
+            xfence_lock(RS);
+            rs_row_cfg_stride(1, 1); rs_row_cfg_loop(V);
+            rs_row_batch(&((v16f32 *)0)[b * 512][0], &((v16f32 *)0)[b * 512][0], NBANKS);
+            held = 1;
+        } else if (cid == 7 && st >= 4 && st <= total + 3) {
+            const int idx = st - 4, c = idx / my_h, lh = idx - c * my_h, h = h_start + lh, b = idx & 1;
+            const int r0 = c * R, rc = (r0 + R <= M) ? R : (M - r0);
+            auto sp = gptr_f32(scores, ((long long)h * M + r0) * S);
+            xfence_lock(DMAOUT);
+            dma_cfg(DMA_GM | DMA_FP32 | highptr(sp), DMA_L2R | DMA_FP32, 0.f);
+            dma_o(lowptr(sp), (v16f32 *)(b * 512 * 64), rc * S * 4);
+            held = 1;
+        }
+    }
+    if (held) { xfence_unlock(my_eng); }
+    sync();
+}

@@ -1,0 +1,219 @@
+#include "xpu/kernel/sdcdnn_header.h"
+
+#define NBANKS 16
+
+struct PPChunkSMDesc {
+    uint64_t S[4];
+    uint64_t exp_ktbl;
+    uint64_t exp_btbl;
+    uint64_t diag_mask; // [8 * 128 * 16] pre-transposed diagonal causal mask (64 KB)
+    int32_t  H;
+    int32_t  M;         // 128
+    int32_t  nc;        // 1..4
+    float    scale;
+};
+
+static inline __device__ _global_ptr_ float *gptr_u64(uint64_t base, long long elem_off) {
+    return (_global_ptr_ float *)(base + ((unsigned long long)elem_off << 2));
+}
+
+__global__ void kunlun_pp_chunk_softmax(const void *desc_gm) {
+    __local__ __attribute__((aligned(64))) PPChunkSMDesc d;
+    GM2LM((_global_ptr_ const void *)desc_gm, &d, sizeof(d));
+
+    const int cid = core_id();
+    const int cl  = cluster_id();
+    const int H = d.H;
+    const int M = d.M; // 128
+    const int nc = d.nc;
+    const int h_per_cl = (H + 3) >> 2;
+    const int h_start = cl * h_per_cl;
+    const int h_end = (h_start + h_per_cl < H) ? (h_start + h_per_cl) : H;
+    const int my_h = h_end - h_start;
+    if (my_h <= 0 || M != 128 || nc <= 0 || nc > 4) return;
+
+    const int n_rb = M >> 4; // 8 row-blocks of 16 rows
+    const int total = my_h * n_rb;
+    const int V = nc * 128;
+
+    // 1. Preload exp_ktbl -> L1E[3072..3583], exp_btbl -> L1E[3584..4095],
+    //    diag_mask (64 KB = 1024 v16f32) -> L1E[1536..2559] ONCE per layer!
+    if (cid == 0) {
+        auto kp = gptr_u64(d.exp_ktbl, 0);
+        auto mp = gptr_u64(d.diag_mask, 0);
+        xfence_lock(DMAIN_0);
+        dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(kp), 0.f);
+        dma_i((float *)0, lowptr(kp), 32768);
+        dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(mp), 0.f);
+        dma_i((float *)32768, lowptr(mp), 65536);
+        xfence_unlock(DMAIN_0);
+    } else if (cid == 1) {
+        auto bp = gptr_u64(d.exp_btbl, 0);
+        xfence_lock(DMAIN_1);
+        dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(bp), 0.f);
+        dma_i((float *)0, lowptr(bp), 32768);
+        xfence_unlock(DMAIN_1);
+    }
+    sync();
+    if (cid == 3) {
+        xfence_lock(DS_0);
+        ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(NBANKS); ds_shuffle_cfg_blkx(16);
+        ds_shuffle_coa(512, &((v16f32 *)0)[3072][0], (float *)0, DS_L1E);
+        ds_shuffle_coa(1024, &((v16f32 *)0)[1536][0], (float *)32768, DS_L1E);
+        xfence_unlock(DS_0);
+    } else if (cid == 4) {
+        xfence_lock(DS_1);
+        ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(NBANKS); ds_shuffle_cfg_blkx(16);
+        ds_shuffle_coa(512, &((v16f32 *)0)[3584][0], (float *)0, DS_L1E);
+        xfence_unlock(DS_1);
+    }
+    sync();
+    if (cid == 5) {
+        xfence_lock(EW);
+        ew_cfg_col_size(NBANKS);
+        ew_cfg_findmax(0, 0.f);
+        ew_cfg_k_table(&((v16f32 *)0)[3072]);
+        ew_cfg_b_table(&((v16f32 *)0)[3584]);
+        ew_cfg_ewtable_type(EW_TABLE_NEGATIVE_SIDE, EW_TABLE_ACCURACY_32, EW_SOFTMAX_TABLE);
+        xfence_unlock(EW);
+    }
+    sync();
+
+    const int my_eng = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==3)?DS_0 : (cid==4)?DS_1 :
+                       (cid==5)?EW : (cid==6)?RS : (cid==7)?DMAOUT : -1;
+    int held = 0;
+
+    for (int st = 0; st < total + 4; ++st) {
+        if (held) { xfence_unlock(my_eng); held = 0; }
+        sync();
+
+        if (cid == 0 && st < total) {
+            const int lh = st >> 3, rb = st & 7, h = h_start + lh, b = st & 1;
+            const long long off = ((long long)h * 128 + (rb << 4)) * 128;
+            xfence_lock(DMAIN_0);
+            auto p0 = gptr_u64(d.S[0], off);
+            dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(p0), 0.f);
+            dma_i((float *)(b * 16384 + 0), lowptr(p0), 8192);
+            if (nc >= 3) {
+                auto p2 = gptr_u64(d.S[2], off);
+                dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(p2), 0.f);
+                dma_i((float *)(b * 16384 + 8192), lowptr(p2), 8192);
+            }
+            held = 1;
+        } else if (cid == 1 && st < total && nc >= 2) {
+            const int lh = st >> 3, rb = st & 7, h = h_start + lh, b = st & 1;
+            const long long off = ((long long)h * 128 + (rb << 4)) * 128;
+            xfence_lock(DMAIN_1);
+            auto p1 = gptr_u64(d.S[1], off);
+            dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(p1), 0.f);
+            dma_i((float *)(b * 16384 + 0), lowptr(p1), 8192);
+            if (nc >= 4) {
+                auto p3 = gptr_u64(d.S[3], off);
+                dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(p3), 0.f);
+                dma_i((float *)(b * 16384 + 8192), lowptr(p3), 8192);
+            }
+            held = 1;
+        } else if (cid == 3 && st >= 1 && st <= total) {
+            const int b = (st - 1) & 1;
+            xfence_lock(DS_0);
+            ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(NBANKS); ds_shuffle_cfg_blkx(128);
+            ds_shuffle_batch(&((v16f32 *)0)[b * 512 + 0][0], (float *)(b * 16384 + 0), 128, DS_L1E);
+            if (nc >= 3) {
+                ds_shuffle_batch(&((v16f32 *)0)[b * 512 + 256][0], (float *)(b * 16384 + 8192), 128, DS_L1E);
+            }
+            held = 1;
+        } else if (cid == 4 && st >= 1 && st <= total && nc >= 2) {
+            const int b = (st - 1) & 1;
+            xfence_lock(DS_1);
+            ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(NBANKS); ds_shuffle_cfg_blkx(128);
+            ds_shuffle_batch(&((v16f32 *)0)[b * 512 + 128][0], (float *)(b * 16384 + 0), 128, DS_L1E);
+            if (nc >= 4) {
+                ds_shuffle_batch(&((v16f32 *)0)[b * 512 + 384][0], (float *)(b * 16384 + 8192), 128, DS_L1E);
+            }
+            held = 1;
+        } else if (cid == 5 && st >= 2 && st <= total + 1) {
+            const int idx = st - 2, rb = idx & 7, b = idx & 1;
+            v16f32 *buf     = &((v16f32 *)0)[b * 512];
+            v16f32 *dst_l2e = &((v16f32 *)0)[b * 512];
+            v16f32 *msk     = &((v16f32 *)0)[1536 + rb * 128];
+            v16f32 *row_max = &((v16f32 *)0)[1024];
+            v16f32 *neg_max = &((v16f32 *)0)[1025];
+            v16f32 *row_sum = &((v16f32 *)0)[1026];
+            v16f32 *inv_sum = &((v16f32 *)0)[1027];
+
+            xfence_lock(EW);
+            ew_cfg_activation_type(EW_NOACT);
+            ew_cfg_findmax(0, 0.f);
+            ew_cfg_col_size(NBANKS);
+            if (nc > 1 && d.scale != 1.0f) {
+                ew_cfg_stream_size((nc - 1) * 128);
+                ew_cfg_coeff_scalar(d.scale, 0.0f, 0.0f);
+                ew_dsmadd(buf, buf, buf, EW_L1E);
+            }
+            ew_cfg_stream_size(128);
+            ew_cfg_coeff_scalar(d.scale, 1.0f, 0.0f);
+            ew_dsmadd(buf + (nc - 1) * 128, buf + (nc - 1) * 128, msk, EW_L1E);
+            xfence();
+
+            ew_cfg_pooling_input(nc * 4, 32);
+            ew_cfg_pooling_output(1, 1);
+            ew_cfg_pooling_filter(nc * 4, 32);
+            ew_cfg_pooling_stride(nc * 4, 32);
+            ew_cfg_pooling_pad_horizontal(0, 0);
+            ew_cfg_pooling_pad_vertical(0, 0);
+            ew_sspooling(row_max, buf, EW_L1E | EW_MAX_POOLING_WITHOUT_INDEX);
+            xfence();
+
+            ew_cfg_stream_size(1);
+            ew_cfg_coeff_scalar(-1.0f, 0.0f, 0.0f);
+            ew_dsmadd(neg_max, row_max, row_max, EW_L1E);
+            xfence();
+
+            ew_cfg_activation_type(EW_USERDEFINE_SOFTMAX);
+            ew_cfg_stream_size(V);
+            ew_cfg_coeff(1.0f, 0.0f, neg_max, EW_COEFF0_SCALAR | EW_COEFF1_SCALAR | EW_COEFF2_VECTOR);
+            ew_dsmadd(buf, buf, buf, EW_L1E);
+            xfence();
+
+            ew_cfg_activation_type(EW_NOACT);
+            ew_cfg_stream_size(V);
+            ew_ssvsum(row_sum, buf, EW_L1E);
+            xfence();
+
+            ew_cfg_stream_size(1);
+            ew_cfg_coeff_scalar(1.0f, 0.0f, 0.0f);
+            ew_dsdiv_sv(inv_sum, row_sum, EW_L1E);
+            xfence();
+
+            ew_cfg_stream_size(V);
+            ew_cfg_coeff(inv_sum, 0.0f, 0.0f, EW_COEFF0_VECTOR | EW_COEFF1_SCALAR | EW_COEFF2_SCALAR);
+            ew_dsmadd(dst_l2e, buf, buf, EW_L2E);
+            held = 1;
+        } else if (cid == 6 && st >= 3 && st <= total + 2) {
+            const int b = (st - 3) & 1;
+            v16f32 *l2e = &((v16f32 *)0)[b * 512];
+            v16f32 *l2r = &((v16f32 *)0)[b * 512];
+            xfence_lock(RS);
+            rs_col_cfg_stride(1, 8, 1);
+            rs_col_cfg_loop(16);
+            for (int k = 0; k < nc; ++k) {
+                for (int g = 0; g < 8; ++g) {
+                    rs_col_batch(&l2r[k * 128 + g][0], &l2e[k * 128 + g * 16][0], NBANKS);
+                }
+            }
+            held = 1;
+        } else if (cid == 7 && st >= 4 && st <= total + 3) {
+            const int idx = st - 4, lh = idx >> 3, rb = idx & 7, h = h_start + lh, b = idx & 1;
+            const long long off = ((long long)h * 128 + (rb << 4)) * 128;
+            xfence_lock(DMAOUT);
+            for (int k = 0; k < nc; ++k) {
+                auto pk = gptr_u64(d.S[k], off);
+                dma_cfg(DMA_GM | DMA_FP32 | highptr(pk), DMA_L2R | DMA_FP32, 0.f);
+                dma_o(lowptr(pk), (v16f32 *)((b * 512 + k * 128) * 64), 8192);
+            }
+            held = 1;
+        }
+    }
+    if (held) { xfence_unlock(my_eng); }
+    sync();
+}
