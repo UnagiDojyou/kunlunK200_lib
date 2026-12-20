@@ -10,6 +10,8 @@ static void checked(bool ok,int line){if(!ok){std::fprintf(stderr,"COMMON BENCH 
 using Clock=std::chrono::steady_clock;
 static double ms(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
 int main(int argc,char ** argv){
+    // PP W8 has a separate LLM validation path and no diagnostic activation view.
+    setenv("KUNLUN_PP_W8","0",1);
     require(argc==9);int pd=std::stoi(argv[1]),k=std::stoi(argv[2]),n=std::stoi(argv[3]),m=std::stoi(argv[4]);
     bool f16=std::string(argv[5])=="f16";int pattern=std::stoi(argv[6]),trials=std::stoi(argv[7]);std::string mode=argv[8];
     require(mode=="common");

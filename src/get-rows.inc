@@ -4,7 +4,7 @@ static bool common_q4_get_rows_prepare(
     const void *&weights, const void *&scales, Kernel::Impl *&p)
 {
     auto a=weight.info();
-    if(a.abi_version!=1 || a.quant_type!=2 || a.layout!=1 || a.scale_order!=1 || !wimpl.ready || a.device!=id || id<0 || id>1 || a.k%64 || rows<1 || rows>512)return false;
+    if(a.abi_version!=1 || a.quant_type!=2 || a.layout!=1 || a.scale_order!=1 || !wimpl.ready || wimpl.pp_w8_ready || a.device!=id || id<0 || id>1 || a.k%64 || rows<1 || rows>512)return false;
     size_t ybytes=(size_t)rows*a.k*4, ibytes=(size_t)rows*4;
     if(!output || !indices || (uintptr_t)output%64 || (uintptr_t)indices%4 || output_bytes<ybytes || index_bytes<ibytes)return false;
     auto overlap=[](const void *a,size_t an,const void *b,size_t bn){auto x=(uintptr_t)a,y=(uintptr_t)b;require(x<=UINTPTR_MAX-an && y<=UINTPTR_MAX-bn);return x<y+bn && y<x+an;};

@@ -10,7 +10,7 @@ static std::vector<unsigned char> get(const void*p,size_t n){std::vector<unsigne
 int main(int argc,char**argv){int pd=argc>1?atoi(argv[1]):0;verify(pd==0||pd==1);
  // This test covers MAC/DMA stream and N-major defaults on the legacy common
  // layout. V7 changes the M=1 path and is tested separately.
- setenv("KUNLUN_V7_GEMV","0",1);
+ setenv("KUNLUN_V7_GEMV","0",1);setenv("KUNLUN_PP_W8","0",1);
  for(auto shape:{std::array<int,3>{4096,4096,1},{2048,2048,1},{4096,4096,128},{512,512,1},{512,512,32}}){
   int k=shape[0],n=shape[1],m=shape[2];Weights raw(k,n);auto x=input(k,m,0);kunlun::CommonQ4Weight w(pd,k,n);w.upload(raw.q4.data(),raw.q4.size());kunlun::Buffer dx(pd,x.size()*4),dy(pd,(size_t)m*n*4);
   kunlun::check(kunlun::copy(dx.data(),x.data(),x.size()*4,kunlun::host_to_device));kunlun::check(kunlun::wait());std::vector<unsigned char>gold;

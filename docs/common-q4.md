@@ -24,6 +24,18 @@ The backend retains the original GGML Q4 host shadow for tensor reads, partial u
 
 The typed library handle checks ABI version, quant_type=2, layout, scale order, padded dimensions, payload size, initialization and PD. Legacy pointers cannot be passed as common handles. GGML additionally checks K/N/type/device and the stored region pointer. There are no separate PP and TG weight copies. Workspaces belong to backend contexts/PDs; the synchronous library call and shared runtime mutex keep weights, scratch and shared SDK L3 live through completion.
 
+## PP W8 weight storage (0.7.17)
+
+With `KUNLUN_PP_W8=1` (default), eligible Q4_0 weights for the 7B prefill shapes
+are stored as rowwise INT8 data with one FP32 row scale. `pp_w8_ready()` and
+`pp_w8_neox()` report the layout; Q/K weights can be permuted for the NeoX RoPE
+path. `common_q4_size()` and `CommonQ4Info.payload_bytes` include this layout.
+PP W8 has no diagnostic activation view (`quantization().components=0`) and is
+rejected by `common_q4_matmul_pair()` and `common_q4_get_rows()`. Set
+`KUNLUN_PP_W8=0` before constructing weights to restore the V7/common layout.
+The layout is selected by shape, so it also applies when the single-PD prefill
+fast path is not used.
+
 ## V7 weight storage (0.7.16)
 
 When `KUNLUN_V7_GEMV` is enabled, eligible weights are stored in an internal V7 layout, including the wave60 and wave102 layouts for the 7B Q4_0 shapes. `v7_wave60()`, `v7_wave102()` and `v7_super96()` report the selected layout. `common_q4_size()` and `CommonQ4Info.payload_bytes` give the required allocation size; the ABI `layout=1` metadata describes the legacy Micro32Bank format, not the internal V7 bytes. Legacy kernels, including row gather, reconstruct Micro32Bank on first use and cache it. `CommonQ4Weight::generation()` changes on construction and upload; device caches that copy weights must compare it. Set the V7/wave flags before constructing weights; changing them later does not reinterpret an existing handle.

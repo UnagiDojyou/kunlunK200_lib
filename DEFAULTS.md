@@ -20,6 +20,12 @@ The table lists the values used when these environment variables are unset.
 | KUNLUN_V7_GEMV | 1 |
 | KUNLUN_V7_WAVE60 | 1 |
 | KUNLUN_V7_WAVE102 | 1 |
+| KUNLUN_PP_W8 | 1 |
+| KUNLUN_PP_FA | 1 |
+| KUNLUN_PP_M512 | 1 |
+| KUNLUN_PP_STEP_PROFILE | 0 |
+| KUNLUN_PP_FAST (llama.cpp backend) | 1 |
+| KUNLUN_PP_DEBUG (llama.cpp backend) | 0 |
 | KUNLUN_QKV1 | 1 |
 | KUNLUN_WO_PT | 1 |
 | KUNLUN_W60_CHAIN | 1 |
@@ -55,6 +61,16 @@ them later does not reinterpret an existing handle. `KUNLUN_LMHEAD_Q4` is opt-in
 re-quantizes the Q6_K output weight to Q4 wave60. With `KUNLUN_V7_WAVE60=1`, the generic
 common-Q4 M=1 path uses the W8 prefill path; the single-PD M=1 fast path uses the wave60
 kernels. `KUNLUN_M1_FAST` and `KUNLUN_1PD_M1_DEBUG` are read by the llama.cpp backend.
+
+PP W8 (`KUNLUN_PP_W8`) selects the rowwise INT8 prefill layout at
+`CommonQ4Weight` construction for the 7B Q4_0 shapes (K=4096/N=4096 or 11008,
+K=11008/N=4096). Set `KUNLUN_PP_W8=0` before loading to restore the previous
+V7/common layout and the single-PD M=1 decode fast path. PP W8 weights have no
+diagnostic activation view and are rejected by the pair and row-gather paths.
+`KUNLUN_PP_FA=0` disables the persistent 256 MB FP16 KV shadow and reduces HBM
+use. `KUNLUN_PP_FAST` and `KUNLUN_PP_DEBUG` are read by the llama.cpp backend.
+The PP W8 layout is selected by shape, not by whether the single-PD prefill fast
+path will actually be used.
 
 ## Two-PD runtime additions in 0.7.13
 

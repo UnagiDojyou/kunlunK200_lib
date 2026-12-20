@@ -328,7 +328,8 @@ public:
     int pp_w8_k_tile() const;
     int pp_w8_k_pad() const;
     void * data() const;
-    void upload(const void * q4, size_t bytes, bool neox_rope_perm = false);
+    void upload(const void * q4, size_t bytes);
+    void upload(const void * q4, size_t bytes, bool neox_rope_perm);
     struct Impl;
 private:
     Impl * impl_;
@@ -643,6 +644,10 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
                                 const void * partial, const void * residual, const void * norm_w, float eps,
                                 void * logits_out, const Q6KWeight & w_out);
 
+// Single-PD prefill workspace. It is bound to one PD, completes before returning,
+// and requires 14 MB of L3 scratch plus the PP W8 weights described by the layer
+// specs. With KUNLUN_PP_FA enabled it allocates a persistent FP16 KV shadow of up
+// to 256 MB. Buffers referenced by the run spec must stay valid until return.
 struct PPPrefillLayerSpec {
     const void * attn_norm_w = nullptr;
     float attn_eps = 1e-5f;

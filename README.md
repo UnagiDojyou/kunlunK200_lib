@@ -171,3 +171,12 @@ M1 API contract. Use `common_q4_size()` for storage and
 `CommonQ4Weight::generation()` for cache invalidation. See the
 [integration review](docs/tg1pd-35-integration-review.ja.md) and
 [fix report](docs/tg1pd-35-fix-report.ja.md).
+
+### 0.7.17
+
+Adds the single-PD prefill W8 fusion API and kernels. Frees PP workspace kernel
+code, ties fallback workspaces to `CommonQ4Workspace`, rejects PP W8 weights in
+the pair and row-gather paths, restores the 2-argument `upload()` symbol as an
+overload, and updates the ABI/defaults documentation. The library version is
+0.7.17. See the [PP integration review](docs/pp1pd-1500-integration-review.ja.md)
+and [fix report](docs/pp1pd-1500-fix-report.ja.md).

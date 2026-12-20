@@ -51,7 +51,7 @@ static int pp_w8_k_pad_for(int k) {
 static size_t pp_w8_bytes(int k, int n) {
     return (size_t)n * (size_t)pp_w8_k_pad_for(k);
 }
-static void pp_w8_matmul_single(int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type);
+static void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type);
 
 size_t common_q4_size(int k, int n) {
     if (!common_q4_supported(k,n)) return 0;
@@ -329,6 +329,7 @@ static const void * common_legacy_storage(const CommonQ4Weight::Impl & w) {
     return w.legacy_layout->data();
 }
 
+void CommonQ4Weight::upload(const void * raw, size_t bytes) { upload(raw, bytes, false); }
 void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     auto & s=*impl_; auto a=s.info;
@@ -746,12 +747,15 @@ struct CommonQ4Workspace::Impl {
     bool mac_invalid_logged=false, mac_shape_logged=false, nmajor_invalid_logged=false, nmajor_shape_logged=false;
     bool gemm_owners_invalid_logged=false, gemm_owners_shape_logged=false;
     int last_rows=0, last_kp=0, last_components=0;
+    void * pp_fallback = nullptr;
 };
 CommonQ4Workspace::CommonQ4Workspace(): impl_(new Impl{}) {}
+static void common_q4_release_pp(CommonQ4Workspace::Impl & s);
 CommonQ4Workspace::~CommonQ4Workspace() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     common_q4_complete(*this);
     common_invalidate(*impl_->activation);
+    common_q4_release_pp(*impl_);
     if (impl_->id >= 0) {
         select(impl_->id); check(xpu_wait());
         for (auto & p : impl_->programs) if (p.code) check(xpu_free(p.code));
@@ -1303,7 +1307,7 @@ void common_q4_matmul(CommonQ4Workspace & workspace, int id, void * y, const Com
     require(s.id == -1 || s.id == id);s.id=id;select(id);
     common_invalidate(*s.activation);s.last_components=0;
     if (w.pp_w8_ready) {
-        pp_w8_matmul_single(id, y, w, input, m, type);
+        pp_w8_matmul_single(s, id, y, w, input, m, type);
         ++s.stats.calls; ++matmuls[id];
         return;
     }

@@ -93,8 +93,14 @@ struct PPPrefillWorkspace::Impl {
 
     ~Impl() {
         std::lock_guard<std::recursive_mutex> lock(mutex);
-        if (persist_k_raw) { select(id); xpu_wait(); xpu_free(persist_k_raw); persist_k_raw = nullptr; }
-        if (persist_v_raw) { select(id); xpu_wait(); xpu_free(persist_v_raw); persist_v_raw = nullptr; }
+        if (id >= 0) {
+            select(id); xpu_wait();
+            for (auto * k : {&k_gemm, &k_gu, &k_rms, &k_rope, &k_unpk, &k_mask, &k_aout, &k_chunk_sm, &k_fa, &k_rope_f16}) {
+                if (k->code) { xpu_free(k->code); k->code = nullptr; }
+            }
+            if (persist_k_raw) { xpu_free(persist_k_raw); persist_k_raw = nullptr; }
+            if (persist_v_raw) { xpu_free(persist_v_raw); persist_v_raw = nullptr; }
+        }
         if (vendor) { xdnn::destroy_context(vendor); vendor = nullptr; }
     }
 
@@ -122,7 +128,8 @@ struct PPPrefillWorkspace::Impl {
     void * fa_v_layer(int l) const { return (char *)persist_v_raw + (size_t)l * kFaLayerBytes; }
 
     void init(int device) {
-        if (initialized && id == device) return;
+        require(id == -1 || id == device);
+        if (initialized) return;
         select(device);
         id = device;
         load_kernel(k_gemm, "kunlun-w8-pp-gemm",        device, true);
@@ -224,34 +231,32 @@ struct PPPrefillWorkspace::Impl {
 PPPrefillWorkspace::PPPrefillWorkspace() : impl_(new Impl{}) {}
 PPPrefillWorkspace::~PPPrefillWorkspace() { delete impl_; }
 
-namespace {
-std::unique_ptr<PPPrefillWorkspace::Impl> pp_fallback_ws[2];
-
-PPPrefillWorkspace::Impl & get_pp_fallback_ws(int id) {
-    if (!pp_fallback_ws[id]) pp_fallback_ws[id].reset(new PPPrefillWorkspace::Impl{});
-    pp_fallback_ws[id]->init(id);
-    return *pp_fallback_ws[id];
+static void common_q4_release_pp(CommonQ4Workspace::Impl & s) {
+    if (!s.pp_fallback) return;
+    delete static_cast<PPPrefillWorkspace::Impl *>(s.pp_fallback);
+    s.pp_fallback = nullptr;
 }
-} // namespace
 
-static void pp_w8_matmul_single(int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type) {
-    auto & ws = get_pp_fallback_ws(id);
+static void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type) {
+    auto * ws = static_cast<PPPrefillWorkspace::Impl *>(s.pp_fallback);
+    if (!ws) { ws = new PPPrefillWorkspace::Impl{}; s.pp_fallback = ws; }
+    ws->init(id);
     select(id);
-    require(ws.l3->reserve(14ULL * 1024ULL * 1024ULL));
+    require(ws->l3->reserve(14ULL * 1024ULL * 1024ULL));
     const int K = w.info.k, N = w.info.n;
     const int k_tile = w.pp_w8_k_tile, k_pad = w.pp_w8_k_pad;
     const int n_k = k_pad / k_tile;
     const void * x_f32 = input;
     if (type == InputType::f16) {
         size_t need = (size_t)m * K * 4;
-        if (!ws.fallback_x_f32 || ws.fallback_x_f32->size() < need) {
-            ws.fallback_x_f32.reset(new Buffer(id, need));
+        if (!ws->fallback_x_f32 || ws->fallback_x_f32->size() < need) {
+            ws->fallback_x_f32.reset(new Buffer(id, need));
         }
-        check(xdnn::cast<float16, float>(ws.vendor, (const float16 *)input, (float *)ws.fallback_x_f32->data(), m * K));
-        x_f32 = ws.fallback_x_f32->data();
+        check(xdnn::cast<float16, float>(ws->vendor, (const float16 *)input, (float *)ws->fallback_x_f32->data(), m * K));
+        x_f32 = ws->fallback_x_f32->data();
     }
 
-    char * l3c = (char *)ws.l3->pointer;
+    char * l3c = (char *)ws->l3->pointer;
     void * x_q8  = l3c + 12ULL * 1024 * 1024;
     void * act_s = l3c + 13ULL * 1024 * 1024 + 768ULL * 1024;
     void * ss_sc = (char *)act_s + 2048;
@@ -264,7 +269,7 @@ static void pp_w8_matmul_single(int id, void * y, const CommonQ4Weight::Impl & w
         float zero_eps = 0.0f;
         int mode0 = 0;
         int ld_in0 = K, ld_p20 = K;
-        native_launch(ws.k_rms, {
+        native_launch(ws->k_rms, {
             native_arg(x_q8), native_arg(act_s), native_arg(nullp), native_arg(nullp),
             native_arg(x_ptr), native_arg(nullp), native_arg(nullp), native_arg(nullp), native_arg(nullp),
             native_arg(ss_sc), native_arg(mc), native_arg(K), native_arg(k_pad), native_arg(ld_in0), native_arg(ld_p20), native_arg(zero_eps), native_arg(mode0)
@@ -276,14 +281,14 @@ static void pp_w8_matmul_single(int id, void * y, const CommonQ4Weight::Impl & w
         hd.W[0] = (uint64_t)(uintptr_t)w.storage;
         hd.act_s = (uint64_t)(uintptr_t)act_s;
         hd.ws[0] = (uint64_t)(uintptr_t)w.w8_scales->data();
-        hd.tags = (uint64_t)(uintptr_t)ws.tags->data();
+        hd.tags = (uint64_t)(uintptr_t)ws->tags->data();
         hd.M = mc; hd.N = N; hd.K_sub = k_pad; hd.k_tile = k_tile;
         hd.k_off = 0; hd.k_stride_x = k_pad;
         hd.kt_start = 0; hd.w_tile_stride_kt = n_k;
         hd.ldy = N; hd.nmat = 1;
-        void * d_desc = ws.desc_ring->data();
+        void * d_desc = ws->desc_ring->data();
         check(xpu_memcpy(d_desc, &hd, sizeof(hd), XPU_HOST_TO_DEVICE));
-        native_launch(ws.k_gemm, {native_arg(d_desc), native_arg(mc)}, 8);
+        native_launch(ws->k_gemm, {native_arg(d_desc), native_arg(mc)}, 8);
         check(xpu_wait());
     }
     m1_note_sdnn_clobber(id);

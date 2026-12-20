@@ -29,7 +29,7 @@ bool common_q4_matmul_pair(CommonQ4Workspace & work,int id,void * y0,void * y1,
     for(const char *name:{"KUNLUN_Q4_MAC_DMA","KUNLUN_Q4_DMA_ADDR32"}){
         const char *value=std::getenv(name);if(value && std::strcmp(value,"1"))return reject(CommonQ4PairStatus::Configuration);
     }
-    if(w0.v7_ready || w1.v7_ready)return reject(CommonQ4PairStatus::WeightAbi);
+    if(w0.v7_ready || w1.v7_ready || w0.pp_w8_ready || w1.pp_w8_ready)return reject(CommonQ4PairStatus::WeightAbi);
     if(a.k==4096){const char *value=std::getenv("KUNLUN_Q4_NMAJOR");if(value && std::strcmp(value,"1"))return reject(CommonQ4PairStatus::Configuration);}
     auto expected=common_q4::describe(a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
     for(const auto &v:{a,b})if(v.abi_version!=1 || v.quant_type!=2 || v.layout!=1 || v.scale_order!=1 ||
