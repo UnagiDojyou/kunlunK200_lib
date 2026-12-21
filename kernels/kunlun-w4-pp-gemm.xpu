@@ -1,0 +1,634 @@
+#include "xpu/kernel/sdcdnn_header.h"
+
+struct W8PPGemmDesc {
+    uint64_t Y[3], X, W[3], act_s, ws[3], tags;
+    int32_t  M, N, K_sub, k_tile, k_off, k_stride_x, kt_start, w_tile_stride_kt, ldy, nmat;
+};
+
+static inline __device__ _global_ptr_ const int8_t *gptr_ci8(uint64_t base, long long off) {
+    return (_global_ptr_ const int8_t *)(base + (unsigned long long)off);
+}
+static inline __device__ _global_ptr_ float *gptr_f32(uint64_t base, long long elem_off) {
+    return (_global_ptr_ float *)(base + ((unsigned long long)elem_off << 2));
+}
+static inline __device__ _global_ptr_ const float *gptr_cf32(uint64_t base, long long elem_off) {
+    return (_global_ptr_ const float *)(base + ((unsigned long long)elem_off << 2));
+}
+static inline __device__ void lm2sm_off(const void *lm, unsigned int sm_off, int bytes) {
+    __asm__ __volatile__("" ::: "memory");
+    LM2SM(lm, (void *)(unsigned long)sm_off, bytes);
+    __asm__ __volatile__("" ::: "memory");
+}
+static inline __device__ void sm2lm_off(unsigned int sm_off, void *lm, int bytes) {
+    __asm__ __volatile__("" ::: "memory");
+    SM2LM((const void *)(unsigned long)sm_off, lm, bytes);
+    __asm__ __volatile__("" ::: "memory");
+}
+
+// High-throughput W4 (MAC_INT8_D4W8) Prefill GEMM (M=1..512, single weight pass!)
+//   - W is packed signed 4-bit two's complement [-8, +7] in L1D (50% HBM & DMA vs W8!)
+//   - X is signed INT8 in L1W
+__global__ void kunlun_w4_pp_gemm(const W8PPGemmDesc *desc_g, int M_override)
+{
+    __local__ __attribute__((aligned(64))) W8PPGemmDesc d;
+    GM2LM(desc_g, &d, sizeof(W8PPGemmDesc));
+    const int M_chk = (M_override > 0) ? M_override : d.M;
+    if (M_chk <= 256) {
+
+    const int cid = core_id();
+    const int cl  = cluster_id();
+    const int M   = (M_override > 0) ? M_override : d.M;
+    const int N   = d.N;
+    const int K_sub = d.K_sub;
+    const int k_tile = d.k_tile;
+    const int k_off = d.k_off;
+    const int k_stride_x = d.k_stride_x;
+    const int kt_start = d.kt_start;
+    const int w_tile_stride_kt = d.w_tile_stride_kt;
+    const int ldy = d.ldy;
+    const int nmat = d.nmat;
+
+    const int m_pad = (M + 31) & ~31;
+    const int N_cl = N >> 2;
+    const int n_tiles = N_cl >> 5;
+    const int m_strips = m_pad >> 5;
+    const int m_blocks = m_pad >> 4;
+    const int n_k = K_sub / k_tile;
+    const int k_stride = (k_tile + 15) & ~15;
+    const int w_k_bytes = k_tile >> 1;
+    const int w_k_stride = (w_k_bytes + 15) & ~15;
+    const int l1e_stride = m_blocks * 32;
+    const int ws_l1e_base = 3 * l1e_stride;
+    const int as_l1e_base = 3968;
+    const int x_half_tile_bytes = 16 * k_tile;
+    const int w_half_tile_bytes = 16 * w_k_bytes;
+
+    const int mydev = (cid == 0) ? DMAIN_0 : (cid == 1) ? DMAIN_1 :
+                      (cid == 2) ? MAC     : (cid == 3) ? DS_0    :
+                      (cid == 4) ? DS_1    : (cid == 5) ? EW      :
+                      (cid == 6) ? RS      : DMAOUT;
+
+    // 1. Preload X[0..m_pad-1, k_off..k_off+K_sub-1] into L1W ONCE
+    const int x_steps = n_k * m_strips;
+    int p_held = 0;
+    for (int st = 0; st < x_steps + 1; ++st) {
+        if (p_held) { xfence_unlock(mydev); p_held = 0; }
+        sync();
+        if (st < x_steps && (cid == 0 || cid == 1)) {
+            const int kt = st / m_strips;
+            const int ms = st - kt * m_strips;
+            const int b = st & 1;
+            const int row0 = ms * 32 + (cid == 1 ? 16 : 0);
+            auto xp = gptr_ci8(d.X, (long long)row0 * k_stride_x + (long long)(k_off + kt * k_tile));
+            xfence_lock(mydev);
+            dma_cfg((cid == 0 ? DMA_L2_0 : DMA_L2_1) | DMA_INT8, DMA_GM | DMA_INT8 | highptr(xp), 0.f);
+            if (k_stride_x == k_tile) {
+                dma_i((int8_t *)(b * 32768), lowptr(xp), x_half_tile_bytes);
+            } else {
+                dma_cfg_2d(16, k_tile, k_stride_x);
+                dma_i_2d((int8_t *)(b * 32768), lowptr(xp), k_tile);
+            }
+            p_held = 1;
+        }
+        if (st >= 1 && st <= x_steps && (cid == 3 || cid == 4)) {
+            const int prev = st - 1;
+            const int b = prev & 1;
+            const int l1w_off = prev * k_stride;
+            xfence_lock(mydev);
+            ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(k_tile); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_batch(&((v32i8 *)0)[l1w_off][cid == 4 ? 1 : 0], (int8_t *)(b * 32768), k_tile, DS_L1W);
+            p_held = 1;
+        }
+    }
+    if (p_held) { xfence_unlock(mydev); }
+    sync();
+
+    // 2. Load act_s[0..m_pad-1] into L1E[as_l1e_base..]
+    if (cid == 0) {
+        auto asp_g = gptr_cf32(d.act_s, 0);
+        xfence_lock(DMAIN_0);
+        dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(asp_g), 0.f);
+        dma_i((float *)0, lowptr(asp_g), m_pad * 4);
+        xfence_unlock(DMAIN_0);
+    }
+    sync();
+    if (cid == 3) {
+        xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
+        ds_shuffle_coa(m_blocks, &((v16f32 *)0)[as_l1e_base][0], (float *)0, DS_L1E);
+        xfence_unlock(DS_0);
+    }
+    sync();
+
+    const int sub_per_mat = n_tiles * n_k;
+    const int fuse_all = (nmat > 1 && (ws_l1e_base + nmat * N_cl <= as_l1e_base)) ? 1 : 0;
+    const int n_passes = fuse_all ? 1 : nmat;
+    const int mats_per_pass = fuse_all ? nmat : 1;
+
+    for (int pass = 0; pass < n_passes; ++pass) {
+        const int mi_base = fuse_all ? 0 : pass;
+        for (int lm = 0; lm < mats_per_pass; ++lm) {
+            auto wsp_g = gptr_cf32(d.ws[mi_base + lm], (long long)cl * N_cl);
+            if (cid == 0) {
+                xfence_lock(DMAIN_0);
+                dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(wsp_g), 0.f);
+                dma_i((float *)0, lowptr(wsp_g), N_cl * 4);
+                xfence_unlock(DMAIN_0);
+            }
+            sync();
+            if (cid == 3) {
+                xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(0); ds_cfg_output_bank(NBANKS);
+                for (int off = 0; off < N_cl; off += 1024) {
+                    int cnt = (N_cl - off > 1024) ? 1024 : (N_cl - off);
+                    ds_shuffle_batch(&((v16f32 *)0)[ws_l1e_base + lm * N_cl + off][0], (float *)(off * 4), cnt, DS_L1E);
+                }
+                xfence_unlock(DS_0);
+            }
+            sync();
+        }
+
+        if (cid == 0) {
+            __local__ __attribute__((aligned(64))) int32_t initv[16];
+            initv[0] = -1;
+            for (unsigned int off = 0; off < 512; off += 64) lm2sm_off(initv, off, 32);
+        }
+        sync();
+
+        const int total_sub = mats_per_pass * sub_per_mat;
+        const int total_tiles = mats_per_pass * n_tiles;
+
+        if (cid == 0 || cid == 1) {
+            const int dst_sram = (cid == 0) ? DMA_L2_0 : DMA_L2_1;
+            const unsigned int dm_off = (cid == 0) ? 0u : 128u;
+            const unsigned int ds_off = (cid == 0) ? 64u : 192u;
+            __local__ __attribute__((aligned(64))) int32_t dm_v[16], ds_v[16];
+            xfence_lock(mydev);
+
+            auto enq = [&](int ns) {
+                const int lm   = ns / sub_per_mat;
+                const int lsub = ns - lm * sub_per_mat;
+                const int tile = lsub / n_k;
+                const int kt   = lsub - tile * n_k;
+                const long long sub_idx = (long long)tile * w_tile_stride_kt + (kt_start + kt);
+                const long long w_off = (sub_idx * 8LL + (long long)(cl * 2 + cid)) * (long long)w_half_tile_bytes;
+                auto wp = gptr_ci8(d.W[mi_base + lm], w_off);
+                dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(wp), 0.f);
+                dma_i((int8_t *)((ns & 3) * 32768), lowptr(wp), w_half_tile_bytes);
+            };
+
+            int next_enq = 0;
+            for (; next_enq < 4 && next_enq < total_sub; ++next_enq) enq(next_enq);
+            int ds_seen = -1;
+
+            for (int s = 0; s < total_sub; ++s) {
+                xfence();
+                dm_v[0] = s;
+                lm2sm_off(dm_v, dm_off, 32);
+                if (next_enq < total_sub) {
+                    if (next_enq > ds_seen + 4) { sm2lm_off(ds_off, ds_v, 32); ds_seen = ds_v[0]; }
+                    while (next_enq < total_sub && next_enq <= ds_seen + 4) enq(next_enq++);
+                    while (next_enq < total_sub && next_enq <= s + 2) {
+                        sm2lm_off(ds_off, ds_v, 32); ds_seen = ds_v[0];
+                        if (next_enq <= ds_seen + 4) enq(next_enq++);
+                    }
+                }
+            }
+            xfence_unlock(mydev);
+        } else if (cid == 3 || cid == 4) {
+            const int my = cid - 3;
+            const unsigned int dm_off = (my == 0) ? 0u : 128u;
+            const unsigned int ds_off = (my == 0) ? 64u : 192u;
+            __local__ __attribute__((aligned(64))) int32_t dm_v[16], ds_v[16], mac_v[16];
+            xfence_lock(mydev);
+            ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(w_k_bytes); ds_cfg_output_bank(NBANKS);
+            int dm_seen = -1, mac_seen = -1;
+            for (int s = 0; s < total_sub; ++s) {
+                while (dm_seen < s) { sm2lm_off(dm_off, dm_v, 32); dm_seen = dm_v[0]; }
+                while (s >= 4 && mac_seen < s - 4) { sm2lm_off(256u, mac_v, 32); mac_seen = mac_v[0]; }
+                const int b = s & 3;
+                ds_shuffle_batch(&((v32i8 *)0)[b * w_k_stride][my], (int8_t *)(b * 32768), w_k_bytes, DS_L1D);
+                xfence();
+                ds_v[0] = s;
+                lm2sm_off(ds_v, ds_off, 32);
+            }
+            xfence_unlock(mydev);
+        } else if (cid == 2) {
+            __local__ __attribute__((aligned(64))) int32_t fbuf[80], mac_v[16];
+            xfence_lock(MAC);
+            mm_cfg_stride(1);
+            mm_cfg_dequant_scale(1.0f);
+            mm_cfg_basic_int8(k_tile, 32, 32);
+            int ds0_seen = -1, ds1_seen = -1, ew_seen = -1;
+            for (int s = 0; s < total_sub; ++s) {
+                const int g_tile = s / n_k;
+                const int kt     = s - g_tile * n_k;
+                while (ds0_seen < s || ds1_seen < s || (kt == 0 && g_tile >= 2 && ew_seen < g_tile - 2)) {
+                    sm2lm_off(64u, fbuf, 288);
+                    ds0_seen = fbuf[0]; ds1_seen = fbuf[32]; ew_seen = fbuf[64];
+                }
+                v32i8 *l1d = &((v32i8 *)0)[(s & 3) * w_k_stride];
+                v16f32 *l1e = &((v16f32 *)0)[(g_tile & 1) * l1e_stride];
+                if (kt == 0) {
+                    for (int ns = 0; ns < m_strips; ++ns) {
+                        mm_int4(&l1e[ns * 64], l1d, &((v32i8 *)0)[(kt * m_strips + ns) * k_stride], MAC_INT8_D4W8);
+                    }
+                } else {
+                    for (int ns = 0; ns < m_strips; ++ns) {
+                        mm_acc_int4(&l1e[ns * 64], l1d, &((v32i8 *)0)[(kt * m_strips + ns) * k_stride], MAC_INT8_D4W8);
+                    }
+                }
+                xfence();
+                mac_v[0] = s;
+                lm2sm_off(mac_v, 256u, 32);
+            }
+            xfence_unlock(MAC);
+        } else if (cid == 5) {
+            __local__ __attribute__((aligned(64))) int32_t mac_v[16], rs_v[16], ew_v[16];
+            xfence_lock(EW);
+            ew_cfg_activation_type(EW_NOACT);
+            ew_cfg_findmax(0, 0.f);
+            ew_cfg_col_size(NBANKS);
+
+            v16f32 *as_mat = &((v16f32 *)0)[2 * l1e_stride];
+            v16f32 *fin32  = &((v16f32 *)0)[ws_l1e_base];
+            ew_cfg_stream_size(32);
+            for (int i = 0; i < m_blocks; ++i) {
+                float *asp = &((v16f32 *)0)[as_l1e_base + i][0];
+                ew_cfg_coeff(0.0f, 0.0f, asp, EW_COEFF0_SCALAR | EW_COEFF1_SCALAR | EW_COEFF2_VECTOR);
+                ew_dsmadd(as_mat + i * 32, fin32, fin32, EW_L1E);
+            }
+            xfence();
+
+            ew_cfg_coeff_scalar(0.0f, 0.0f, 1.0f);
+            int mac_seen = -1, rs_seen = -1;
+            for (int g_tile = 0; g_tile < total_tiles; ++g_tile) {
+                const int need_s = (g_tile + 1) * n_k - 1;
+                while (mac_seen < need_s) { sm2lm_off(256u, mac_v, 32); mac_seen = mac_v[0]; }
+                while (g_tile >= 2 && rs_seen < g_tile - 2) { sm2lm_off(384u, rs_v, 32); rs_seen = rs_v[0]; }
+                const int lm   = g_tile / n_tiles;
+                const int tile = g_tile - lm * n_tiles;
+                const int out_buf = g_tile & 1;
+                v16f32 *l1e = &((v16f32 *)0)[out_buf * l1e_stride];
+                v16f32 *l2e = &((v16f32 *)0)[out_buf * l1e_stride];
+                v16f32 *wsp = &((v16f32 *)0)[ws_l1e_base + lm * N_cl + tile * 32];
+                ew_cfg_stream_size(l1e_stride);
+                ew_dsmul(l1e, l1e, as_mat, EW_L1E);
+                xfence();
+                ew_cfg_stream_size(32);
+                for (int i = 0; i < m_blocks; ++i) {
+                    ew_dsmul(l2e + i * 32, l1e + i * 32, wsp, EW_L2E);
+                }
+                xfence();
+                ew_v[0] = g_tile;
+                lm2sm_off(ew_v, 320u, 32);
+            }
+            xfence_unlock(EW);
+        } else if (cid == 6) {
+            __local__ __attribute__((aligned(64))) int32_t ew_v[16], out_v[16], rs_v[16];
+            xfence_lock(RS);
+            rs_col_cfg_stride(1, 2, 1);
+            rs_col_cfg_loop(16);
+            int ew_seen = -1, out_seen = -1;
+            for (int g_tile = 0; g_tile < total_tiles; ++g_tile) {
+                while (ew_seen < g_tile) { sm2lm_off(320u, ew_v, 32); ew_seen = ew_v[0]; }
+                while (g_tile >= 2 && out_seen < g_tile - 2) { sm2lm_off(448u, out_v, 32); out_seen = out_v[0]; }
+                const int out_buf = g_tile & 1;
+                v16f32 *l2e = &((v16f32 *)0)[out_buf * l1e_stride];
+                v16f32 *l2r = (v16f32 *)(out_buf * 65536);
+                for (int i = 0; i < m_blocks; ++i) {
+                    rs_col_batch(&l2r[(i * 16) * 2 + 0][0], &l2e[i * 32 +  0][0], NBANKS);
+                    rs_col_batch(&l2r[(i * 16) * 2 + 1][0], &l2e[i * 32 + 16][0], NBANKS);
+                }
+                xfence();
+                rs_v[0] = g_tile;
+                lm2sm_off(rs_v, 384u, 32);
+            }
+            xfence_unlock(RS);
+        } else if (cid == 7) {
+            __local__ __attribute__((aligned(64))) int32_t rs_v[16], out_v[16];
+            xfence_lock(DMAOUT);
+            int rs_seen = -1;
+            for (int g_tile = 0; g_tile < total_tiles; ++g_tile) {
+                while (rs_seen < g_tile) { sm2lm_off(384u, rs_v, 32); rs_seen = rs_v[0]; }
+                const int lm = g_tile / n_tiles;
+                const int tile = g_tile - lm * n_tiles;
+                const int out_buf = g_tile & 1;
+                const int n_row0 = cl * N_cl + tile * 32;
+                v16f32 *l2r = (v16f32 *)(out_buf * 65536);
+                auto yp = gptr_f32(d.Y[mi_base + lm], (long long)n_row0);
+                dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
+                if (M == 1) {
+                    dma_o(lowptr(yp), l2r, 32 * 4);
+                } else {
+                    dma_cfg_2d(M, ldy * 4, 32 * 4);
+                    dma_o_2d(lowptr(yp), l2r, 32 * 4);
+                }
+                xfence();
+                out_v[0] = g_tile;
+                lm2sm_off(out_v, 448u, 32);
+            }
+            xfence_unlock(DMAOUT);
+        }
+        sync();
+    }
+
+        return;
+    }
+
+    const int cid = core_id(), cl = cluster_id();
+    const int M = (M_override > 0) ? M_override : d.M;
+    const int N = d.N, K_sub = d.K_sub, k_tile = d.k_tile;
+    const int k_off = d.k_off, k_stride_x = d.k_stride_x;
+    const int kt_start = d.kt_start, w_tile_stride_kt = d.w_tile_stride_kt;
+    const int ldy = d.ldy, nmat = d.nmat;
+
+    const int n_mh = (M > 256) ? 2 : 1;
+    const int m_h0 = (M > 256) ? 256 : M;
+    const int m_h1 = (M > 256) ? (M - 256) : 0;
+    const int m_pad = (M + 31) & ~31;
+    const int N_cl = N >> 2, n_tiles = N_cl >> 5;
+    const int m_strips = m_pad >> 5, m_blocks = m_pad >> 4;
+    const int ms_h0 = (m_h0 + 31) >> 5, mb_h0 = (m_h0 + 15) >> 4;
+    const int ms_h1 = (m_h1 + 31) >> 5, mb_h1 = (m_h1 + 15) >> 4;
+    const int n_k = K_sub / k_tile;
+    const int k_stride = (k_tile + 15) & ~15;
+    const int w_k_bytes = k_tile >> 1;
+    const int w_k_stride = (w_k_bytes + 15) & ~15;
+    const int l1e_stride = mb_h0 * 32;
+    const int ws_mat_base = 2048;
+    const int as_l1e_base = 3968;
+    const int x_half_tile_bytes = 16 * k_tile;
+    const int w_half_tile_bytes = 16 * w_k_bytes;
+
+    const int mydev = (cid == 0) ? DMAIN_0 : (cid == 1) ? DMAIN_1 :
+                      (cid == 2) ? MAC     : (cid == 3) ? DS_0    :
+                      (cid == 4) ? DS_1    : (cid == 5) ? EW      :
+                      (cid == 6) ? RS      : DMAOUT;
+
+    // 1. Preload X into L1W ONCE
+    const int x_steps = n_k * m_strips;
+    int p_held = 0;
+    for (int st = 0; st < x_steps + 1; ++st) {
+        if (p_held) { xfence_unlock(mydev); p_held = 0; }
+        sync();
+        if (st < x_steps && (cid == 0 || cid == 1)) {
+            const int kt = st / m_strips, ms = st - kt * m_strips, b = st & 1;
+            const int row0 = ms * 32 + (cid == 1 ? 16 : 0);
+            auto xp = gptr_ci8(d.X, (long long)row0 * k_stride_x + (long long)(k_off + kt * k_tile));
+            xfence_lock(mydev);
+            dma_cfg((cid == 0 ? DMA_L2_0 : DMA_L2_1) | DMA_INT8, DMA_GM | DMA_INT8 | highptr(xp), 0.f);
+            if (k_stride_x == k_tile) dma_i((int8_t *)(b * 32768), lowptr(xp), x_half_tile_bytes);
+            else { dma_cfg_2d(16, k_tile, k_stride_x); dma_i_2d((int8_t *)(b * 32768), lowptr(xp), k_tile); }
+            p_held = 1;
+        }
+        if (st >= 1 && st <= x_steps && (cid == 3 || cid == 4)) {
+            const int prev = st - 1, b = prev & 1;
+            xfence_lock(mydev);
+            ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(k_tile); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_batch(&((v32i8 *)0)[prev * k_stride][cid - 3], (int8_t *)(b * 32768), k_tile, DS_L1W);
+            p_held = 1;
+        }
+    }
+    if (p_held) { xfence_unlock(mydev); }
+    sync();
+
+    // 2. Load act_s -> L1E[3968..] AND ALL ws[0..nmat-1] -> L2_0[98304..] ONCE!
+    if (cid == 0) {
+        auto asp = gptr_cf32(d.act_s, 0);
+        xfence_lock(DMAIN_0);
+        dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(asp), 0.f);
+        dma_i((float *)0, lowptr(asp), m_pad * 4);
+        for (int lm = 0; lm < nmat; ++lm) {
+            auto wsp_g = gptr_cf32(d.ws[lm], (long long)cl * N_cl);
+            dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(wsp_g), 0.f);
+            dma_i((float *)(98304 + lm * N_cl * 4), lowptr(wsp_g), N_cl * 4);
+        }
+        xfence_unlock(DMAIN_0);
+    }
+    sync();
+    if (cid == 3) {
+        xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
+        ds_shuffle_coa(m_blocks, &((v16f32 *)0)[as_l1e_base][0], (float *)0, DS_L1E);
+        xfence_unlock(DS_0);
+    }
+    sync();
+    if (cid == 5) {
+        xfence_lock(EW);
+        ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+        v16f32 *fin32 = &((v16f32 *)0)[as_l1e_base];
+        ew_cfg_stream_size(32);
+        for (int i = 0; i < m_blocks; ++i) {
+            float *asp = &((v16f32 *)0)[as_l1e_base + i][0];
+            ew_cfg_coeff(0.0f, 0.0f, asp, EW_COEFF0_SCALAR | EW_COEFF1_SCALAR | EW_COEFF2_VECTOR);
+            ew_dsmadd(&((v16f32 *)0)[2 * l1e_stride + i * 32], fin32, fin32, EW_L1E);
+        }
+        xfence_unlock(EW);
+    } else if (cid == 0) {
+        __local__ __attribute__((aligned(64))) int32_t initv[16];
+        initv[0] = -1;
+        for (unsigned int off = 0; off < 576; off += 64) lm2sm_off(initv, off, 32);
+    }
+    sync();
+
+    const int sub_per_mat = n_tiles * n_k;
+    const int total_sub   = nmat * sub_per_mat;
+    const int total_tiles = nmat * n_tiles;
+    const int total_out   = total_tiles * n_mh;
+
+    if (cid == 0 || cid == 1) {
+        const int dst_sram = (cid == 0) ? DMA_L2_0 : DMA_L2_1;
+        const unsigned int dm_off = (cid == 0) ? 0u : 128u;
+        const unsigned int ds_off = (cid == 0) ? 64u : 192u;
+        __local__ __attribute__((aligned(64))) int32_t dm_v[16], ds_v[16];
+        xfence_lock(mydev);
+
+        int slot_l2 = 0;
+        auto enq = [&](int ns) {
+            const int lm = ns / sub_per_mat, lsub = ns - lm * sub_per_mat;
+            const int tile = lsub / n_k, kt = lsub - tile * n_k;
+            const long long sub_idx = (long long)tile * w_tile_stride_kt + (kt_start + kt);
+            const long long w_off = (sub_idx * 8LL + (long long)(cl * 2 + cid)) * (long long)w_half_tile_bytes;
+            auto wp = gptr_ci8(d.W[lm], w_off);
+            dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(wp), 0.f);
+            dma_i((int8_t *)(slot_l2 * 32768), lowptr(wp), w_half_tile_bytes);
+            slot_l2 = (slot_l2 == 2) ? 0 : (slot_l2 + 1);
+        };
+
+        int next_enq = 0;
+        for (; next_enq < 3 && next_enq < total_sub; ++next_enq) enq(next_enq);
+        int ds_seen = -1;
+        for (int s = 0; s < total_sub; ++s) {
+            xfence();
+            dm_v[0] = s;
+            lm2sm_off(dm_v, dm_off, 32);
+            if (next_enq < total_sub) {
+                if (next_enq > ds_seen + 3) { sm2lm_off(ds_off, ds_v, 32); ds_seen = ds_v[0]; }
+                while (next_enq < total_sub && next_enq <= ds_seen + 3) enq(next_enq++);
+                while (next_enq < total_sub && next_enq <= s + 2) {
+                    sm2lm_off(ds_off, ds_v, 32); ds_seen = ds_v[0];
+                    if (next_enq <= ds_seen + 3) enq(next_enq++);
+                }
+            }
+        }
+        xfence_unlock(mydev);
+    } else if (cid == 3 || cid == 4) {
+        const int my = cid - 3;
+        const unsigned int dm_off = (my == 0) ? 0u : 128u;
+        const unsigned int ds_off = (my == 0) ? 64u : 192u;
+        __local__ __attribute__((aligned(64))) int32_t dm_v[16], ds_v[16], mac_v[16], ew_v[16];
+        xfence_lock(mydev);
+        int dm_seen = -1, mac_seen = -1, ew_seen = -1;
+        int slot_l2 = 0;
+        for (int s = 0; s < total_sub; ++s) {
+            while (dm_seen < s) { sm2lm_off(dm_off, dm_v, 32); dm_seen = dm_v[0]; }
+            while (s >= 4 && mac_seen < s - 4) { sm2lm_off(256u, mac_v, 32); mac_seen = mac_v[0]; }
+            ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(w_k_bytes); ds_cfg_output_bank(NBANKS);
+            ds_shuffle_batch(&((v32i8 *)0)[(s & 3) * w_k_stride][my], (int8_t *)(slot_l2 * 32768), w_k_bytes, DS_L1D);
+            slot_l2 = (slot_l2 == 2) ? 0 : (slot_l2 + 1);
+            if (my == 0) {
+                const int g_tile = s / n_k;
+                const int kt = s - g_tile * n_k;
+                if (kt == n_k - 1) {
+                    if (g_tile >= 2) {
+                        const int need_ew = (g_tile - 1) * n_mh - 1;
+                        while (ew_seen < need_ew) { sm2lm_off(320u, ew_v, 32); ew_seen = ew_v[0]; }
+                    }
+                    const int lm = g_tile / n_tiles, tile = g_tile - lm * n_tiles;
+                    const int wbase = ws_mat_base + (g_tile & 1) * l1e_stride;
+                    xfence();
+                    ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(0); ds_cfg_output_bank(NBANKS);
+                    for (int mb = 0; mb < mb_h0; ++mb) {
+                        ds_shuffle_batch(&((v16f32 *)0)[wbase + mb * 32][0], (float *)(98304 + (lm * N_cl + tile * 32) * 4), 32, DS_L1E);
+                    }
+                }
+            }
+            xfence();
+            ds_v[0] = s;
+            lm2sm_off(ds_v, ds_off, 32);
+        }
+        xfence_unlock(mydev);
+    } else if (cid == 2) {
+        __local__ __attribute__((aligned(64))) int32_t fbuf[80], mac_v[16];
+        xfence_lock(MAC);
+        mm_cfg_stride(1); mm_cfg_dequant_scale(1.0f); mm_cfg_basic_int8(k_tile, 32, 32);
+        int ds0_seen = -1, ds1_seen = -1, ew_seen = -1;
+        if (n_mh == 1) {
+            for (int s = 0; s < total_sub; ++s) {
+                const int g_tile = s / n_k, kt = s - g_tile * n_k;
+                while (ds0_seen < s || ds1_seen < s || (kt == 0 && g_tile >= 2 && ew_seen < g_tile - 2)) {
+                    sm2lm_off(64u, fbuf, 288);
+                    ds0_seen = fbuf[0]; ds1_seen = fbuf[32]; ew_seen = fbuf[64];
+                }
+                v32i8 *l1d = &((v32i8 *)0)[(s & 3) * w_k_stride];
+                v16f32 *l1e = &((v16f32 *)0)[(g_tile & 1) * l1e_stride];
+                if (kt == 0) { for (int ns = 0; ns < ms_h0; ++ns) mm_int4(&l1e[ns * 64], l1d, &((v32i8 *)0)[(kt * m_strips + ns) * k_stride], MAC_INT8_D4W8); }
+                else         { for (int ns = 0; ns < ms_h0; ++ns) mm_acc_int4(&l1e[ns * 64], l1d, &((v32i8 *)0)[(kt * m_strips + ns) * k_stride], MAC_INT8_D4W8); }
+                xfence();
+                mac_v[0] = s; lm2sm_off(mac_v, 256u, 32);
+                if (kt == n_k - 1) { mac_v[0] = g_tile; lm2sm_off(mac_v, 512u, 32); }
+            }
+        } else {
+            for (int g_tile = 0; g_tile < total_tiles; ++g_tile) {
+                const int s_base = g_tile * n_k, s_last = s_base + n_k - 1;
+                const int oi0 = g_tile * 2;
+                while (ds0_seen < s_last || ds1_seen < s_last || (oi0 >= 2 && ew_seen < oi0 - 2)) {
+                    sm2lm_off(64u, fbuf, 288);
+                    ds0_seen = fbuf[0]; ds1_seen = fbuf[32]; ew_seen = fbuf[64];
+                }
+                v16f32 *l1e0 = &((v16f32 *)0)[0];
+                for (int kt = 0; kt < n_k; ++kt) {
+                    v32i8 *l1d = &((v32i8 *)0)[((s_base + kt) & 3) * w_k_stride];
+                    if (kt == 0) { for (int ns = 0; ns < ms_h0; ++ns) mm_int4(&l1e0[ns * 64], l1d, &((v32i8 *)0)[(kt * m_strips + ns) * k_stride], MAC_INT8_D4W8); }
+                    else         { for (int ns = 0; ns < ms_h0; ++ns) mm_acc_int4(&l1e0[ns * 64], l1d, &((v32i8 *)0)[(kt * m_strips + ns) * k_stride], MAC_INT8_D4W8); }
+                }
+                xfence();
+                mac_v[0] = oi0; lm2sm_off(mac_v, 512u, 32);
+
+                const int oi1 = oi0 + 1;
+                while (oi1 >= 2 && ew_seen < oi1 - 2) { sm2lm_off(320u, fbuf, 32); ew_seen = fbuf[0]; }
+                v16f32 *l1e1 = &((v16f32 *)0)[l1e_stride];
+                for (int kt = 0; kt < n_k; ++kt) {
+                    v32i8 *l1d = &((v32i8 *)0)[((s_base + kt) & 3) * w_k_stride];
+                    if (kt == 0) { for (int ns = 0; ns < ms_h1; ++ns) mm_int4(&l1e1[ns * 64], l1d, &((v32i8 *)0)[(kt * m_strips + 8 + ns) * k_stride], MAC_INT8_D4W8); }
+                    else         { for (int ns = 0; ns < ms_h1; ++ns) mm_acc_int4(&l1e1[ns * 64], l1d, &((v32i8 *)0)[(kt * m_strips + 8 + ns) * k_stride], MAC_INT8_D4W8); }
+                }
+                xfence();
+                mac_v[0] = oi1; lm2sm_off(mac_v, 512u, 32);
+                mac_v[0] = s_last; lm2sm_off(mac_v, 256u, 32);
+            }
+        }
+        xfence_unlock(MAC);
+    } else if (cid == 5) {
+        __local__ __attribute__((aligned(64))) int32_t mac_v[16], rs_v[16], ew_v[16];
+        xfence_lock(EW);
+        ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+        ew_cfg_coeff_scalar(0.0f, 0.0f, 1.0f);
+        int mac_seen = -1, rs_seen = -1;
+        for (int oi = 0; oi < total_out; ++oi) {
+            while (mac_seen < oi) { sm2lm_off(512u, mac_v, 32); mac_seen = mac_v[0]; }
+            while (oi >= 2 && rs_seen < oi - 2) { sm2lm_off(384u, rs_v, 32); rs_seen = rs_v[0]; }
+            const int g_tile = (n_mh == 1) ? oi : (oi >> 1);
+            const int mh     = (n_mh == 1) ? 0  : (oi & 1);
+            const int out_buf = oi & 1;
+            const int stride_cur = ((mh == 0) ? mb_h0 : mb_h1) * 32;
+            v16f32 *l1e   = &((v16f32 *)0)[out_buf * l1e_stride];
+            v16f32 *l2e   = &((v16f32 *)0)[out_buf * l1e_stride];
+            v16f32 *asm_p = &((v16f32 *)0)[(2 + mh) * l1e_stride];
+            v16f32 *wsm_p = &((v16f32 *)0)[ws_mat_base + (g_tile & 1) * l1e_stride];
+            ew_cfg_stream_size(stride_cur);
+            ew_dsmul(l1e, l1e, asm_p, EW_L1E);
+            if (stride_cur < 256) xfence();
+            ew_dsmul(l2e, l1e, wsm_p, EW_L2E);
+            xfence();
+            ew_v[0] = oi;
+            lm2sm_off(ew_v, 320u, 32);
+        }
+        xfence_unlock(EW);
+    } else if (cid == 6) {
+        __local__ __attribute__((aligned(64))) int32_t ew_v[16], out_v[16], rs_v[16];
+        xfence_lock(RS);
+        rs_col_cfg_stride(1, 2, 1); rs_col_cfg_loop(16);
+        int ew_seen = -1, out_seen = -1;
+        for (int oi = 0; oi < total_out; ++oi) {
+            while (ew_seen < oi) { sm2lm_off(320u, ew_v, 32); ew_seen = ew_v[0]; }
+            while (oi >= 2 && out_seen < oi - 2) { sm2lm_off(448u, out_v, 32); out_seen = out_v[0]; }
+            const int mh = (n_mh == 1) ? 0 : (oi & 1);
+            const int mb_cur = (mh == 0) ? mb_h0 : mb_h1;
+            const int out_buf = oi & 1;
+            v16f32 *l2e = &((v16f32 *)0)[out_buf * l1e_stride];
+            v16f32 *l2r = (v16f32 *)(out_buf * 65536);
+            for (int i = 0; i < mb_cur; ++i) {
+                rs_col_batch(&l2r[(i * 16) * 2 + 0][0], &l2e[i * 32 +  0][0], NBANKS);
+                rs_col_batch(&l2r[(i * 16) * 2 + 1][0], &l2e[i * 32 + 16][0], NBANKS);
+            }
+            xfence();
+            rs_v[0] = oi;
+            lm2sm_off(rs_v, 384u, 32);
+        }
+        xfence_unlock(RS);
+    } else if (cid == 7) {
+        __local__ __attribute__((aligned(64))) int32_t rs_v[16], out_v[16];
+        xfence_lock(DMAOUT);
+        int rs_seen = -1;
+        for (int oi = 0; oi < total_out; ++oi) {
+            while (rs_seen < oi) { sm2lm_off(384u, rs_v, 32); rs_seen = rs_v[0]; }
+            const int g_tile = (n_mh == 1) ? oi : (oi >> 1);
+            const int mh     = (n_mh == 1) ? 0  : (oi & 1);
+            const int lm     = g_tile / n_tiles;
+            const int tile   = g_tile - lm * n_tiles;
+            const int out_buf = oi & 1;
+            const int m_cur  = (mh == 0) ? m_h0 : m_h1;
+            const int n_row0 = cl * N_cl + tile * 32;
+            v16f32 *l2r = (v16f32 *)(out_buf * 65536);
+            auto yp = gptr_f32(d.Y[lm], (long long)(mh * 256) * ldy + (long long)n_row0);
+            dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
+            if (m_cur == 1) { dma_o(lowptr(yp), l2r, 32 * 4); }
+            else { dma_cfg_2d(m_cur, ldy * 4, 32 * 4); dma_o_2d(lowptr(yp), l2r, 32 * 4); }
+            xfence();
+            out_v[0] = oi;
+            lm2sm_off(out_v, 448u, 32);
+        }
+        xfence_unlock(DMAOUT);
+    }
+    sync();
+
+}

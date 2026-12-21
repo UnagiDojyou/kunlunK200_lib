@@ -3,7 +3,7 @@
 struct PPRopeKVDesc {
     uint64_t Q_in, K_in, V_in, cos_tab, sin_tab;
     uint64_t Q_hmd, K_hsd, V_hsd, K_cache, V_cache;
-    int32_t  M, S, pos0, slot0;
+    int32_t  M, S, pos0, slot0, ld_qkv;
 };
 
 static inline __device__ _global_ptr_ const float *gptr_cf32(uint64_t base, long long elem_off) {
@@ -32,6 +32,7 @@ __global__ void kunlun_pp_rope_kv(const PPRopeKVDesc *desc_g)
     const int cid = core_id();
     const int cl  = cluster_id();
     const int M   = d.M;
+    const int ld_qkv = (d.ld_qkv > 0) ? d.ld_qkv : 4096;
     const int my_rows = (M > cl) ? (((M - 1 - cl) >> 2) + 1) : 0;
     if (my_rows == 0) return;
 
@@ -47,7 +48,7 @@ __global__ void kunlun_pp_rope_kv(const PPRopeKVDesc *desc_g)
         if (cid == 0 && st < total) {
             const int s = st / 3, grp = st - s * 3, r = cl + (s << 2), b = st & 1;
             uint64_t src_base = (grp == 0) ? d.Q_in : ((grp == 1) ? d.K_in : d.V_in);
-            auto sp = gptr_cf32(src_base, (long long)r * 4096);
+            auto sp = gptr_cf32(src_base, (long long)r * ld_qkv);
             xfence_lock(DMAIN_0);
             dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(sp), 0.f);
             dma_i((float *)(b * 16384), lowptr(sp), 8192);
@@ -64,7 +65,7 @@ __global__ void kunlun_pp_rope_kv(const PPRopeKVDesc *desc_g)
         } else if (cid == 1 && st < total) {
             const int s = st / 3, grp = st - s * 3, r = cl + (s << 2), b = st & 1;
             uint64_t src_base = (grp == 0) ? d.Q_in : ((grp == 1) ? d.K_in : d.V_in);
-            auto sp = gptr_cf32(src_base, (long long)r * 4096 + 2048);
+            auto sp = gptr_cf32(src_base, (long long)r * ld_qkv + 2048);
             xfence_lock(DMAIN_1);
             dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(sp), 0.f);
             dma_i((float *)(b * 16384), lowptr(sp), 8192);

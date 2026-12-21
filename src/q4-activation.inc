@@ -131,7 +131,7 @@ bool common_q4_matmul_shared(CommonQ4Workspace & work, int id, void * y, const C
     auto & s=*work.impl_;const auto & l=*lease.impl_;const auto & w=*weight.impl_;auto a=w.info;
     require(!s.pending && !s.preparing && !s.post_pending && !s.crop_pending && !s.crop_running);
     auto reject=[&]() { ++s.activation->stats.rejected_calls;return false; };
-    if (l.storage!=s.activation || !lease.matches(id,a.k,l.m,l.type,generation) || !w.ready || id!=a.device || s.id!=id || !y) return reject();
+    if (l.storage!=s.activation || !lease.matches(id,a.k,l.m,l.type,generation) || !w.ready || w.pp_w8_ready || id!=a.device || s.id!=id || !y) return reject();
     auto e=common_q4::describe(a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
     if (a.abi_version!=1 || a.quant_type!=2 || a.layout!=1 || a.scale_order!=1 || a.kp!=e.kp || a.np!=e.np ||
         a.scale_offset!=e.scale_offset || a.payload_bytes<e.payload_bytes || (size_t)l.m*a.n>INT_MAX/4) return reject();

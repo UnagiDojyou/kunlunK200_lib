@@ -142,8 +142,15 @@ __global__ void kunlun_pp_rms_quant(
         const int kh = K >> 1;
         const int Vh = V >> 1;
         const int half_bytes = kh * 4;
+        const int ld_q_e = (ld_q > 0) ? ld_q : K;
+        const int pad_bytes = (ld_q_e > K) ? (ld_q_e - K) : 0;
         __local__ __attribute__((aligned(64))) float sc_lm[16];
         __local__ __attribute__((aligned(64))) float hdr_lm[16];
+        __local__ __attribute__((aligned(64))) int8_t zpad[256];
+        if (cid == 7 && pad_bytes > 0) {
+            int nzero = (pad_bytes <= 256) ? pad_bytes : 256;
+            for (int i = 0; i < nzero; ++i) zpad[i] = 0;
+        }
         int held = 0;
         for (int st = 0; st < my_rows + 4; ++st) {
             if (held) { xfence_unlock(my_eng); held = 0; }
@@ -202,10 +209,19 @@ __global__ void kunlun_pp_rms_quant(
             } else if (cid == 7 && st >= 4 && st <= my_rows + 3) {
                 const int s = st - 4, r = cl + (s << 2), b = s & 1;
                 SM2LM((const void *)((s & 3) * 64), hdr_lm, 4);
-                auto qdst = gptr_i8(q_out, (long long)r * (ld_q > 0 ? ld_q : K));
+                auto qdst = gptr_i8(q_out, (long long)r * ld_q_e);
                 xfence_lock(DMAOUT);
                 dma_cfg(DMA_GM | DMA_INT8 | highptr(qdst), DMA_L2R | DMA_FP32, hdr_lm[0]);
                 dma_o(lowptr(qdst), (v16f32 *)(b * 768 * 64), K * 4);
+                if (pad_bytes > 0) {
+                    int rem = pad_bytes, off = K;
+                    while (rem > 0) {
+                        int ch = (rem > 256) ? 256 : rem;
+                        LM2GM(zpad, gptr_i8(qdst, off), ch);
+                        off += ch;
+                        rem -= ch;
+                    }
+                }
                 held = 1;
             }
         }

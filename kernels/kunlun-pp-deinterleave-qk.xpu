@@ -1,0 +1,27 @@
+#include "xpu/kernel/cluster_header.h"
+
+// In-place Cluster 4x16 deinterleave of Q[M, 4096] and K[M, 4096] (row stride ld_qkv)
+// from norm RoPE order [e0, o0, e1, o1, ..., e63, o63] to NeoX order [e0..e63, o0..o63] per 128-dim head.
+__global__ void kunlun_pp_deinterleave_qk(float *Q_in, float *K_in, int M, int ld_qkv) {
+    const int tid = cluster_id() * core_num() + core_id();
+    const int step = cluster_num() * core_num();
+    const int total = M * 2;
+    __local__ __attribute__((aligned(64))) float in_h[512];
+    __local__ __attribute__((aligned(64))) float out_h[512];
+
+    for (int idx = tid; idx < total; idx += step) {
+        const int r = idx >> 1;
+        _global_ptr_ float *row = ((idx & 1) == 0 ? Q_in : K_in) + (long long)r * ld_qkv;
+        for (int h = 0; h < 32; h += 4) {
+            GM2LM(row + h * 128, in_h, 2048);
+            for (int hh = 0; hh < 4; ++hh) {
+                int off = hh * 128;
+                for (int j = 0; j < 64; ++j) {
+                    out_h[off + j]      = in_h[off + 2 * j];
+                    out_h[off + 64 + j] = in_h[off + 2 * j + 1];
+                }
+            }
+            LM2GM(out_h, row + h * 128, 2048);
+        }
+    }
+}

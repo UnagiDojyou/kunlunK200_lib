@@ -40,7 +40,7 @@ struct W8PPGuDescHost {
 struct PPRopeKVDescHost {
     uint64_t Q_in, K_in, V_in, cos_tab, sin_tab;
     uint64_t Q_hmd, K_hsd, V_hsd, K_cache, V_cache;
-    int32_t  M, S, pos0, slot0;
+    int32_t  M, S, pos0, slot0, ld_qkv;
 };
 
 struct PPChunkSMDescHost {
@@ -71,10 +71,13 @@ struct PPFlashAttnDescHost {
 struct PPPrefillWorkspace::Impl {
     int id = -1;
     bool initialized = false;
-    Kernel::Impl k_gemm{}, k_gu{}, k_rms{}, k_rope{}, k_unpk{}, k_mask{}, k_aout{}, k_chunk_sm{}, k_fa{}, k_rope_f16{};
+    Kernel::Impl k_gemm{}, k_gu{}, k_gemm_w4{}, k_gu_w4{}, k_rms{}, k_rope{}, k_unpk{}, k_mask{}, k_aout{}, k_chunk_sm{}, k_fa{}, k_rope_f16{};
+    Kernel::Impl k_dq_ppw8{}, k_deint_qk{}, k_neox2norm{};
     xdnn::Context * vendor = nullptr;
     std::shared_ptr<NativeL3> l3;
     std::unique_ptr<Buffer> q_hmd, attn_out_hmd, res_buf, ffn_q8_gm, m512_scratch;
+    std::unique_ptr<Buffer> w8_scr_0, w8_scr_1, w8_i32;
+    std::vector<std::pair<const void *, std::unique_ptr<Buffer>>> neox_scales_cache;
     std::unique_ptr<Buffer> cos_tab, sin_tab, tags, sig_ktbl, sig_btbl, exp_ktbl, exp_btbl, diag_mask, diag_mask_16, ones_i16, desc_ring;
     std::unique_ptr<Buffer> k_hsd, v_hsd, scores, mask_tab;
     std::unique_ptr<Buffer> fallback_x_f32;
@@ -95,7 +98,7 @@ struct PPPrefillWorkspace::Impl {
         std::lock_guard<std::recursive_mutex> lock(mutex);
         if (id >= 0) {
             select(id); xpu_wait();
-            for (auto * k : {&k_gemm, &k_gu, &k_rms, &k_rope, &k_unpk, &k_mask, &k_aout, &k_chunk_sm, &k_fa, &k_rope_f16}) {
+            for (auto * k : {&k_gemm, &k_gu, &k_gemm_w4, &k_gu_w4, &k_rms, &k_rope, &k_unpk, &k_mask, &k_aout, &k_chunk_sm, &k_fa, &k_rope_f16, &k_dq_ppw8, &k_deint_qk, &k_neox2norm}) {
                 if (k->code) { xpu_free(k->code); k->code = nullptr; }
             }
             if (persist_k_raw) { xpu_free(persist_k_raw); persist_k_raw = nullptr; }
@@ -134,6 +137,8 @@ struct PPPrefillWorkspace::Impl {
         id = device;
         load_kernel(k_gemm, "kunlun-w8-pp-gemm",        device, true);
         load_kernel(k_gu,   "kunlun-w8-pp-gu-swiglu",   device, true);
+        load_kernel(k_gemm_w4, "kunlun-w4-pp-gemm",     device, true);
+        load_kernel(k_gu_w4,   "kunlun-w4-pp-gu-swiglu",device, true);
         load_kernel(k_rms,  "kunlun-pp-rms-quant",      device, true);
         load_kernel(k_rope, "kunlun-pp-rope-kv",        device, true);
         load_kernel(k_unpk, "kunlun-pp-kv-unpack",      device, true);
@@ -142,6 +147,9 @@ struct PPPrefillWorkspace::Impl {
         load_kernel(k_chunk_sm, "kunlun-pp-chunk-softmax", device, true);
         load_kernel(k_fa,       "kunlun-pp-flash-attn",    device, true);
         load_kernel(k_rope_f16, "kunlun-pp-rope-kv-f16",   device, true);
+        load_kernel(k_dq_ppw8,  "kunlun-v7-wave60-dequant-ppw8", device, true);
+        load_kernel(k_deint_qk, "kunlun-pp-deinterleave-qk",     device, false);
+        load_kernel(k_neox2norm,"kunlun-pp-neox-to-norm-f16",    device, false);
         if (!vendor) {
             vendor = xdnn::create_context();
             require(vendor);
@@ -155,7 +163,7 @@ struct PPPrefillWorkspace::Impl {
         require(l3->reserve(14ULL * 1024ULL * 1024ULL));
 
         q_hmd.reset(new Buffer(device, 32ULL * 512 * 128 * 4));
-        attn_out_hmd.reset(new Buffer(device, 32ULL * 256 * 128 * 4));
+        attn_out_hmd.reset(new Buffer(device, 32ULL * 512 * 128 * 4));
         res_buf.reset(new Buffer(device, 512ULL * 4096 * 4));
         ffn_q8_gm.reset(new Buffer(device, 256ULL * 11136));
         cos_tab.reset(new Buffer(device, 512ULL * 64 * 4));
@@ -168,7 +176,7 @@ struct PPPrefillWorkspace::Impl {
         diag_mask.reset(new Buffer(device, 8ULL * 128 * 16 * 4));
         diag_mask_16.reset(new Buffer(device, 16ULL * 16 * 4));
         ones_i16.reset(new Buffer(device, 512ULL * 16 * 2));
-        desc_ring.reset(new Buffer(device, 64ULL * 8 * 256));
+        desc_ring.reset(new Buffer(device, 64ULL * 9 * 256));
 
         std::vector<float> htags(2048 * 16);
         for (int i = 0; i < 2048; ++i)
@@ -214,6 +222,51 @@ struct PPPrefillWorkspace::Impl {
         initialized = true;
     }
 
+    void ensure_v7_dq() {
+        if (w8_scr_0 && w8_scr_1 && w8_i32) return;
+        select(id);
+        // Reusable on-the-fly pp_w8 dequant scratch: 43.5 MiB + 43.0 MiB = 86.5 MiB total!
+        constexpr size_t kScr0Bytes = 4096ULL * 11136ULL; // 45,613,056 B (covers wd, wg, or wq+wk)
+        constexpr size_t kScr1Bytes = 11008ULL * 4096ULL; // 45,088,768 B (covers wu or wv)
+        w8_scr_0.reset(new Buffer(id, kScr0Bytes));
+        w8_scr_1.reset(new Buffer(id, kScr1Bytes));
+        w8_i32.reset(new Buffer(id, 17408));
+        // Zero-init scr_0 once so K=11008..11135 tail for wd is always zero.
+        std::vector<int8_t> zeros(kScr0Bytes, 0);
+        check(xpu_memcpy(w8_scr_0->data(), zeros.data(), kScr0Bytes, XPU_HOST_TO_DEVICE));
+        std::vector<int8_t> eye(17408, 0);
+        for (int i = 0; i < 32; ++i) eye[i * 32 + i] = 1;
+        for (int bk = 0; bk < 32; ++bk)
+            for (int r = 0; r < 16; ++r)
+                eye[1024 + bk * 512 + r * 32 + bk] = 1;
+        check(xpu_memcpy(w8_i32->data(), eye.data(), eye.size(), XPU_HOST_TO_DEVICE));
+        check(xpu_wait());
+    }
+
+    const void * get_neox_scales(const CommonQ4Weight * w) {
+        const void * src = w->w8_scales_data();
+        for (const auto & kv : neox_scales_cache) {
+            if (kv.first == src) return kv.second->data();
+        }
+        select(id);
+        check(xpu_wait());
+        std::vector<float> h(4096), p(4096);
+        check(xpu_memcpy(h.data(), src, 4096 * sizeof(float), XPU_DEVICE_TO_HOST));
+        for (int head = 0; head < 32; ++head) {
+            const int off = head * 128;
+            for (int j = 0; j < 64; ++j) {
+                p[off + j]      = h[off + 2 * j];
+                p[off + 64 + j] = h[off + 2 * j + 1];
+            }
+        }
+        std::unique_ptr<Buffer> buf(new Buffer(id, 4096 * sizeof(float)));
+        check(xpu_memcpy(buf->data(), p.data(), 4096 * sizeof(float), XPU_HOST_TO_DEVICE));
+        check(xpu_wait());
+        const void * ret = buf->data();
+        neox_scales_cache.emplace_back(src, std::move(buf));
+        return ret;
+    }
+
     void ensure_s(int S) {
         int need_stride = ((S & 255) == 0) ? (S + 16) : S;
         if (need_stride <= s_cap) return;
@@ -222,8 +275,8 @@ struct PPPrefillWorkspace::Impl {
         check(xpu_wait());
         k_hsd.reset(new Buffer(id, 32ULL * new_cap * 128 * 4));
         v_hsd.reset(new Buffer(id, 32ULL * new_cap * 128 * 4));
-        scores.reset(new Buffer(id, 32ULL * 256 * new_cap * 4));
-        mask_tab.reset(new Buffer(id, 256ULL * new_cap * 4));
+        scores.reset(new Buffer(id, 32ULL * 512 * new_cap * 4));
+        mask_tab.reset(new Buffer(id, 512ULL * new_cap * 4));
         s_cap = new_cap;
     }
 };
@@ -278,7 +331,7 @@ static void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, c
         W8PPGemmDescHost hd{};
         hd.Y[0] = (uint64_t)(uintptr_t)y_ptr;
         hd.X = (uint64_t)(uintptr_t)x_q8;
-        hd.W[0] = (uint64_t)(uintptr_t)w.storage;
+        hd.W[0] = (uint64_t)(uintptr_t)(w.w8_data ? w.w8_data->data() : w.storage);
         hd.act_s = (uint64_t)(uintptr_t)act_s;
         hd.ws[0] = (uint64_t)(uintptr_t)w.w8_scales->data();
         hd.tags = (uint64_t)(uintptr_t)ws->tags->data();
@@ -288,7 +341,7 @@ static void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, c
         hd.ldy = N; hd.nmat = 1;
         void * d_desc = ws->desc_ring->data();
         check(xpu_memcpy(d_desc, &hd, sizeof(hd), XPU_HOST_TO_DEVICE));
-        native_launch(ws->k_gemm, {native_arg(d_desc), native_arg(mc)}, 8);
+        native_launch(w.pp_w4_ready ? ws->k_gemm_w4 : ws->k_gemm, {native_arg(d_desc), native_arg(mc)}, 8);
         check(xpu_wait());
     }
     m1_note_sdnn_clobber(id);
@@ -305,7 +358,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
     require(ws.l3->reserve(14ULL * 1024ULL * 1024ULL));
 
     const bool prof = (std::getenv("KUNLUN_PP_STEP_PROFILE") && std::strcmp(std::getenv("KUNLUN_PP_STEP_PROFILE"), "0") != 0);
-    double t_rms=0, t_qkv=0, t_rope=0, t_unpk=0, t_kq=0, t_mask=0, t_sm=0, t_pv=0, t_aout=0, t_wo=0, t_gu=0, t_q11=0, t_dn=0;
+    double t_rms=0, t_dq=0, t_qkv=0, t_norm=0, t_rope=0, t_unpk=0, t_kq=0, t_mask=0, t_sm=0, t_pv=0, t_aout=0, t_wo=0, t_gu=0, t_q11=0, t_dn=0;
     auto mark = [&](double & acc) {
         if (!prof) return;
         check(xpu_wait());
@@ -331,20 +384,10 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         const int slot0 = spec.slot0 + m_off;
         const int rem = spec.M - m_off;
         int mc = std::min(256, rem);
-        if (allow_m512 && ws.persist_ready && rem > 256 && ((pos0 & 63) == 0) &&
-            (slot0 == pos0) && (spec.n_layers <= PPPrefillWorkspace::Impl::kPersistMaxLayers)) {
+        if (allow_m512 && rem > 256) {
             const int mc512 = std::min(512, rem);
-            if (((mc512 & 63) == 0) && (pos0 + mc512 <= PPPrefillWorkspace::Impl::kPersistSCap)) {
-                bool ok512 = true;
-                if (pos0 > 0) {
-                    for (int l = 0; l < spec.n_layers; ++l) {
-                        if (ws.persist_kc_ptr[l] != spec.layers[l].k_cache || ws.persist_valid_end[l] != pos0) {
-                            ok512 = false;
-                            break;
-                        }
-                    }
-                }
-                if (ok512) mc = mc512;
+            if ((mc512 & 63) == 0) {
+                mc = mc512;
             }
         }
         const int S = pos0 + mc;
@@ -423,18 +466,60 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
 
         const int dn_splits = big_m ? 3 : ((mc > 128) ? 2 : 1);
         void * ffn_q8_ptr = big_m ? (void *)l3c : ((dn_splits > 1) ? ws.ffn_q8_gm->data() : l3_xq8);
-        std::vector<unsigned char> hdescs((size_t)spec.n_layers * 8 * 256, 0);
+        std::vector<unsigned char> hdescs((size_t)spec.n_layers * 9 * 256, 0);
         std::vector<int> layer_kv_stride(spec.n_layers);
         std::vector<void *> layer_kh(spec.n_layers), layer_vh(spec.n_layers);
         std::vector<bool> layer_need_unpk(spec.n_layers, false);
 
+        bool any_v7_dq = false;
+        for (int l = 0; l < spec.n_layers; ++l) {
+            const auto & L = spec.layers[l];
+            if ((L.wq && !L.wq->pp_w8_ready() && L.wq->v7_wave60()) ||
+                (L.wk && !L.wk->pp_w8_ready() && L.wk->v7_wave60()) ||
+                (L.wv && !L.wv->pp_w8_ready() && L.wv->v7_wave60()) ||
+                (L.wwo && !L.wwo->pp_w8_ready() && L.wwo->v7_wave60()) ||
+                (!L.attn_only && ((L.wg && !L.wg->pp_w8_ready() && L.wg->v7_wave60()) ||
+                                  (L.wu && !L.wu->pp_w8_ready() && L.wu->v7_wave60()) ||
+                                  (L.wd && !L.wd->pp_w8_ready() && L.wd->v7_wave60())))) {
+                any_v7_dq = true;
+                break;
+            }
+        }
+        if (any_v7_dq) ws.ensure_v7_dq();
+        void * scr0_base = any_v7_dq ? ws.w8_scr_0->data() : nullptr;
+        void * scr0_hi   = any_v7_dq ? (void *)((char *)ws.w8_scr_0->data() + 16ULL * 1024 * 1024) : nullptr;
+        void * scr1_base = any_v7_dq ? ws.w8_scr_1->data() : nullptr;
+        auto is_v7_dq = [](const CommonQ4Weight * w) { return w && !w->pp_w8_ready() && w->v7_wave60(); };
+        auto dq_launch = [&](void * dst_ppw8, const CommonQ4Weight * w, bool neox_perm = false) {
+            const auto info = w->info();
+            const int nt = info.n / 64, kb = info.k / 32;
+            const int contig_cl = (info.n == 11008) ? 1 : 0;
+            const int k_tile = (info.k == 11008) ? 1856 : 2048;
+            const int k_pad  = (info.k == 11008) ? 11136 : 4096;
+            const int k_tile_blks = k_tile / 32;
+            const int n_k = k_pad / k_tile;
+            const int pack_nk = (nt << 16) | (kb << 1) | contig_cl;
+            const int pack_kt = (neox_perm ? (int)(1u << 31) : 0) | (k_tile_blks << 16) | n_k;
+            const void * w_v7 = w->data();
+            const void * eye  = ws.w8_i32->data();
+            native_launch(ws.k_dq_ppw8, {
+                native_arg(dst_ppw8), native_arg(w_v7), native_arg(eye),
+                native_arg(pack_nk), native_arg(pack_kt)
+            }, 8);
+        };
+
         for (int l = 0; l < spec.n_layers; ++l) {
             const auto & L = spec.layers[l];
             require(L.wq && L.wk && L.wv && L.wwo);
-            require(L.wq->pp_w8_ready() && L.wk->pp_w8_ready() && L.wv->pp_w8_ready() && L.wwo->pp_w8_ready());
+            require((L.wq->pp_w8_ready() || L.wq->v7_wave60()) &&
+                    (L.wk->pp_w8_ready() || L.wk->v7_wave60()) &&
+                    (L.wv->pp_w8_ready() || L.wv->v7_wave60()) &&
+                    (L.wwo->pp_w8_ready() || L.wwo->v7_wave60()));
             if (!L.attn_only) {
                 require(L.wg && L.wu && L.wd);
-                require(L.wg->pp_w8_ready() && L.wu->pp_w8_ready() && L.wd->pp_w8_ready());
+                require((L.wg->pp_w8_ready() || L.wg->v7_wave60()) &&
+                        (L.wu->pp_w8_ready() || L.wu->v7_wave60()) &&
+                        (L.wd->pp_w8_ready() || L.wd->v7_wave60()));
             }
 
             if (use_fa) {
@@ -449,25 +534,38 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 layer_need_unpk[l] = (pos0 > 0);
             }
 
-            unsigned char * base = hdescs.data() + (size_t)l * 8 * 256;
+            unsigned char * base = hdescs.data() + (size_t)l * 9 * 256;
 
-            W8PPGemmDescHost qkv{};
-            qkv.Y[0] = (uint64_t)(uintptr_t)l3_q;
-            qkv.Y[1] = (uint64_t)(uintptr_t)l3_k;
-            qkv.Y[2] = (uint64_t)(uintptr_t)l3_v;
-            qkv.X = (uint64_t)(uintptr_t)l3_xq8;
-            qkv.W[0] = (uint64_t)(uintptr_t)L.wq->data();
-            qkv.W[1] = (uint64_t)(uintptr_t)L.wk->data();
-            qkv.W[2] = (uint64_t)(uintptr_t)L.wv->data();
-            qkv.act_s = (uint64_t)(uintptr_t)l3_as;
-            qkv.ws[0] = (uint64_t)(uintptr_t)L.wq->w8_scales_data();
-            qkv.ws[1] = (uint64_t)(uintptr_t)L.wk->w8_scales_data();
-            qkv.ws[2] = (uint64_t)(uintptr_t)L.wv->w8_scales_data();
-            qkv.tags = (uint64_t)(uintptr_t)ws.tags->data();
-            qkv.M = mc; qkv.N = 4096; qkv.K_sub = 4096; qkv.k_tile = 2048;
-            qkv.k_off = 0; qkv.k_stride_x = 4096; qkv.kt_start = 0; qkv.w_tile_stride_kt = 2;
-            qkv.ldy = qkv_ldy; qkv.nmat = 3;
-            std::memcpy(base + 0 * 256, &qkv, sizeof(qkv));
+            {
+                const CommonQ4Weight * qkv_w[3] = {L.wq, L.wk, L.wv};
+                void * qkv_y[3] = {l3_q, l3_k, l3_v};
+                W8PPGemmDescHost qkv_w8{}, qkv_w4{};
+                auto init_qkv = [&](W8PPGemmDescHost & d) {
+                    d.X = (uint64_t)(uintptr_t)l3_xq8;
+                    d.act_s = (uint64_t)(uintptr_t)l3_as;
+                    d.tags = (uint64_t)(uintptr_t)ws.tags->data();
+                    d.M = mc; d.N = 4096; d.K_sub = 4096; d.k_tile = 2048;
+                    d.k_off = 0; d.k_stride_x = 4096; d.kt_start = 0; d.w_tile_stride_kt = 2;
+                    d.ldy = qkv_ldy; d.nmat = 0;
+                };
+                init_qkv(qkv_w8);
+                init_qkv(qkv_w4);
+                void * qkv_scr[3] = {scr0_base, scr0_hi, scr1_base};
+                bool qkv_w8_all_dq = true;
+                for (int qi = 0; qi < 3; ++qi) {
+                    W8PPGemmDescHost & dst = qkv_w[qi]->pp_w4_ready() ? qkv_w4 : qkv_w8;
+                    if (!qkv_w[qi]->pp_w4_ready() && !is_v7_dq(qkv_w[qi])) qkv_w8_all_dq = false;
+                    const int idx = dst.nmat++;
+                    dst.Y[idx]  = (uint64_t)(uintptr_t)qkv_y[qi];
+                    dst.W[idx]  = (uint64_t)(uintptr_t)(is_v7_dq(qkv_w[qi]) ? qkv_scr[qi] : qkv_w[qi]->pp_weight_data());
+                    const bool use_neox_dq = (qi < 2) && is_v7_dq(qkv_w[qi]) && !qkv_w[qi]->pp_w8_neox();
+                    dst.ws[idx] = (uint64_t)(uintptr_t)(use_neox_dq ? ws.get_neox_scales(qkv_w[qi]) : qkv_w[qi]->w8_scales_data());
+                }
+                if (qkv_w8.nmat > 0) {
+                    std::memcpy(base + 0 * 256, &qkv_w8, sizeof(qkv_w8));
+                }
+                if (qkv_w4.nmat > 0) std::memcpy(base + ((qkv_w8.nmat & 0xFF) > 0 ? 8 : 0) * 256, &qkv_w4, sizeof(qkv_w4));
+            }
 
             if (use_fa) {
                 PPRopeKVF16DescHost rp16{};
@@ -509,7 +607,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 rp.V_hsd = (uint64_t)(uintptr_t)layer_vh[l];
                 rp.K_cache = (uint64_t)(uintptr_t)L.k_cache;
                 rp.V_cache = (uint64_t)(uintptr_t)L.v_cache;
-                rp.M = mc; rp.S = layer_kv_stride[l]; rp.pos0 = pos0; rp.slot0 = slot0;
+                rp.M = mc; rp.S = layer_kv_stride[l]; rp.pos0 = pos0; rp.slot0 = slot0; rp.ld_qkv = qkv_ldy;
                 std::memcpy(base + 1 * 256, &rp, sizeof(rp));
             }
 
@@ -519,7 +617,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             W8PPGemmDescHost wo{};
             wo.Y[0] = (uint64_t)(uintptr_t)wo_dst;
             wo.X = (uint64_t)(uintptr_t)l3_xq8;
-            wo.W[0] = (uint64_t)(uintptr_t)L.wwo->data();
+            wo.W[0] = (uint64_t)(uintptr_t)(is_v7_dq(L.wwo) ? scr0_base : L.wwo->pp_weight_data());
             wo.act_s = (uint64_t)(uintptr_t)l3_as;
             wo.ws[0] = (uint64_t)(uintptr_t)L.wwo->w8_scales_data();
             wo.tags = (uint64_t)(uintptr_t)ws.tags->data();
@@ -534,25 +632,27 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 W8PPGuDescHost gu{};
                 gu.Y = (uint64_t)(uintptr_t)gu_out_ptr;
                 gu.X = (uint64_t)(uintptr_t)l3_xq8;
-                gu.W_g = (uint64_t)(uintptr_t)w_gate->data();
-                gu.W_u = (uint64_t)(uintptr_t)w_up->data();
+                gu.W_g = (uint64_t)(uintptr_t)(is_v7_dq(w_gate) ? scr0_base : w_gate->pp_weight_data());
+                gu.W_u = (uint64_t)(uintptr_t)(is_v7_dq(w_up)   ? scr1_base : w_up->pp_weight_data());
                 gu.act_s = (uint64_t)(uintptr_t)l3_as;
                 gu.ws_g = (uint64_t)(uintptr_t)w_gate->w8_scales_data();
                 gu.ws_u = (uint64_t)(uintptr_t)w_up->w8_scales_data();
                 gu.sig_ktbl = (uint64_t)(uintptr_t)ws.sig_ktbl->data();
                 gu.sig_btbl = (uint64_t)(uintptr_t)ws.sig_btbl->data();
                 gu.tags = (uint64_t)(uintptr_t)ws.tags->data();
-                gu.M = mc; gu.N = 11008; gu.K = 4096; gu.ldy = gu_ldy; gu.load_lut = 1;
+                gu.M = mc; gu.N = 11008; gu.K = 4096; gu.ldy = gu_ldy;
+                gu.load_lut = 1;
                 std::memcpy(base + 3 * 256, &gu, sizeof(gu));
 
-                const int dk_tile = L.wd->pp_w8_k_tile();
-                const int dk_pad  = L.wd->pp_w8_k_pad();
+                const int dk_tile = is_v7_dq(L.wd) ? 1856 : L.wd->pp_w8_k_tile();
+                const int dk_pad  = is_v7_dq(L.wd) ? 11136 : L.wd->pp_w8_k_pad();
+                const void * wd_ptr = is_v7_dq(L.wd) ? scr0_base : L.wd->pp_weight_data();
                 const int dn_k    = dk_pad / dk_tile;
                 if (dn_splits == 1) {
                     W8PPGemmDescHost dn{};
                     dn.Y[0] = (uint64_t)(uintptr_t)dn0_ptr;
                     dn.X = (uint64_t)(uintptr_t)ffn_q8_ptr;
-                    dn.W[0] = (uint64_t)(uintptr_t)L.wd->data();
+                    dn.W[0] = (uint64_t)(uintptr_t)wd_ptr;
                     dn.act_s = (uint64_t)(uintptr_t)l3_as;
                     dn.ws[0] = (uint64_t)(uintptr_t)L.wd->w8_scales_data();
                     dn.tags = (uint64_t)(uintptr_t)ws.tags->data();
@@ -564,7 +664,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                     W8PPGemmDescHost dn0{}, dn1{};
                     dn0.Y[0] = (uint64_t)(uintptr_t)dn0_ptr;
                     dn0.X = (uint64_t)(uintptr_t)ffn_q8_ptr;
-                    dn0.W[0] = (uint64_t)(uintptr_t)L.wd->data();
+                    dn0.W[0] = (uint64_t)(uintptr_t)wd_ptr;
                     dn0.act_s = (uint64_t)(uintptr_t)l3_as;
                     dn0.ws[0] = (uint64_t)(uintptr_t)L.wd->w8_scales_data();
                     dn0.tags = (uint64_t)(uintptr_t)ws.tags->data();
@@ -583,7 +683,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                     W8PPGemmDescHost dn0{}, dn1{}, dn2{};
                     dn0.Y[0] = (uint64_t)(uintptr_t)dn0_ptr;
                     dn0.X = (uint64_t)(uintptr_t)ffn_q8_ptr;
-                    dn0.W[0] = (uint64_t)(uintptr_t)L.wd->data();
+                    dn0.W[0] = (uint64_t)(uintptr_t)wd_ptr;
                     dn0.act_s = (uint64_t)(uintptr_t)l3_as;
                     dn0.ws[0] = (uint64_t)(uintptr_t)L.wd->w8_scales_data();
                     dn0.tags = (uint64_t)(uintptr_t)ws.tags->data();
@@ -609,15 +709,16 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         reset_mark();
         for (int l = 0; l < spec.n_layers; ++l) {
             const auto & L = spec.layers[l];
-            char * dbase = (char *)ws.desc_ring->data() + (size_t)l * 8 * 256;
-            void * d_qkv = dbase + 0 * 256;
-            void * d_rp  = dbase + 1 * 256;
-            void * d_wo  = dbase + 2 * 256;
-            void * d_gu  = dbase + 3 * 256;
-            void * d_dn0 = dbase + 4 * 256;
-            void * d_dn1 = dbase + 5 * 256;
-            void * d_fa  = dbase + 6 * 256;
-            void * d_dn2 = dbase + 7 * 256;
+            char * dbase = (char *)ws.desc_ring->data() + (size_t)l * 9 * 256;
+            void * d_qkv  = dbase + 0 * 256;
+            void * d_rp   = dbase + 1 * 256;
+            void * d_wo   = dbase + 2 * 256;
+            void * d_gu   = dbase + 3 * 256;
+            void * d_dn0  = dbase + 4 * 256;
+            void * d_dn1  = dbase + 5 * 256;
+            void * d_fa   = dbase + 6 * 256;
+            void * d_dn2  = dbase + 7 * 256;
+            void * d_qkv2 = dbase + 8 * 256;
 
             // 1. Attn Add + RMSNorm + Quant(4k)
             {
@@ -637,14 +738,36 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 mark(t_rms);
             }
 
-            // 2. Fused QKV GEMM
-            native_launch(ws.k_gemm, {native_arg(d_qkv), native_arg(mc)}, 8);
+            // 2. Fused QKV GEMM (on-the-fly v7_wave60 -> pp_w8 dequant when needed; permute Wq/Wk to NeoX on-the-fly!)
+            const bool norm_rope = !L.wq->pp_w8_neox();
+            if (is_v7_dq(L.wq) || is_v7_dq(L.wk) || is_v7_dq(L.wv)) {
+                if (is_v7_dq(L.wq)) dq_launch(scr0_base, L.wq, norm_rope);
+                if (is_v7_dq(L.wk)) dq_launch(scr0_hi,   L.wk, norm_rope);
+                if (is_v7_dq(L.wv)) dq_launch(scr1_base, L.wv, false);
+                mark(t_dq);
+            }
+            if (L.wq->pp_w4_ready() == L.wk->pp_w4_ready() && L.wq->pp_w4_ready() == L.wv->pp_w4_ready()) {
+                native_launch(L.wq->pp_w4_ready() ? ws.k_gemm_w4 : ws.k_gemm, {native_arg(d_qkv), native_arg(mc)}, 8);
+            } else {
+                native_launch(ws.k_gemm,    {native_arg(d_qkv),  native_arg(mc)}, 8);
+                native_launch(ws.k_gemm_w4, {native_arg(d_qkv2), native_arg(mc)}, 8);
+            }
             mark(t_qkv);
+
+            if (norm_rope && (!is_v7_dq(L.wq) || !is_v7_dq(L.wk))) {
+                native_launch(ws.k_deint_qk, {native_arg(l3_q), native_arg(l3_k), native_arg(mc), native_arg(qkv_ldy)}, 16);
+                mark(t_norm);
+            }
 
             if (use_fa) {
                 // 3. 4-token-batched FP16 RoPE + KV Cache + V_htd
                 native_launch(ws.k_rope_f16, {native_arg(d_rp)}, 8);
                 mark(t_rope);
+
+                if (norm_rope) {
+                    native_launch(ws.k_neox2norm, {native_arg(L.k_cache), native_arg(slot0), native_arg(mc)}, 16);
+                    mark(t_norm);
+                }
 
                 ws.persist_kc_ptr[l] = L.k_cache;
                 ws.persist_valid_end[l] = S;
@@ -668,14 +791,20 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 native_launch(ws.k_rope, {native_arg(d_rp)}, 8);
                 mark(t_rope);
 
+                if (norm_rope) {
+                    native_launch(ws.k_neox2norm, {native_arg(L.k_cache), native_arg(slot0), native_arg(mc)}, 16);
+                    mark(t_norm);
+                }
+
                 // 4. Unpack past KV cache
                 if (layer_need_unpk[l]) {
                     void * kh = layer_kh[l], * vh = layer_vh[l];
                     const void * kc = L.k_cache, * vc = L.v_cache;
                     int kvs = layer_kv_stride[l];
+                    int deint_k = norm_rope ? 1 : 0;
                     native_launch(ws.k_unpk, {
                         native_arg(kh), native_arg(vh), native_arg(kc), native_arg(vc),
-                        native_arg(pos0), native_arg(kvs)
+                        native_arg(pos0), native_arg(kvs), native_arg(deint_k)
                     }, 8);
                     mark(t_unpk);
                 }
@@ -712,7 +841,11 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             }
 
             // 7. WO GEMM
-            native_launch(ws.k_gemm, {native_arg(d_wo), native_arg(mc)}, 8);
+            if (is_v7_dq(L.wwo)) {
+                dq_launch(scr0_base, L.wwo);
+                mark(t_dq);
+            }
+            native_launch(L.wwo->pp_w4_ready() ? ws.k_gemm_w4 : ws.k_gemm, {native_arg(d_wo), native_arg(mc)}, 8);
             mark(t_wo);
 
             if (L.attn_only) break;
@@ -730,7 +863,16 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             }
 
             // 9. Fused Gate + Up + SwiGLU -> gu_out_ptr (ldy = gu_ldy)
-            native_launch(ws.k_gu, {native_arg(d_gu), native_arg(mc)}, 8);
+            {
+                const CommonQ4Weight * w_gate = L.swap_glu ? L.wu : L.wg;
+                const CommonQ4Weight * w_up   = L.swap_glu ? L.wg : L.wu;
+                if (is_v7_dq(w_gate) || is_v7_dq(w_up)) {
+                    if (is_v7_dq(w_gate)) dq_launch(scr0_base, w_gate);
+                    if (is_v7_dq(w_up))   dq_launch(scr1_base, w_up);
+                    mark(t_dq);
+                }
+            }
+            native_launch(L.wg->pp_w4_ready() ? ws.k_gu_w4 : ws.k_gu, {native_arg(d_gu), native_arg(mc)}, 8);
             mark(t_gu);
 
             // 10. 1-Pass Per-Row INT8 Quant(11008 -> ld_q=11136)
@@ -742,12 +884,17 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             mark(t_q11);
 
             // 11. Down GEMM -> dn0 (+ dn1, + dn2 for M>256)
-            native_launch(ws.k_gemm, {native_arg(d_dn0), native_arg(mc)}, 8);
+            if (is_v7_dq(L.wd)) {
+                dq_launch(scr0_base, L.wd);
+                mark(t_dq);
+            }
+            auto & k_dn = L.wd->pp_w4_ready() ? ws.k_gemm_w4 : ws.k_gemm;
+            native_launch(k_dn, {native_arg(d_dn0), native_arg(mc)}, 8);
             if (dn_splits >= 2) {
-                native_launch(ws.k_gemm, {native_arg(d_dn1), native_arg(mc)}, 8);
+                native_launch(k_dn, {native_arg(d_dn1), native_arg(mc)}, 8);
             }
             if (dn_splits >= 3) {
-                native_launch(ws.k_gemm, {native_arg(d_dn2), native_arg(mc)}, 8);
+                native_launch(k_dn, {native_arg(d_dn2), native_arg(mc)}, 8);
             }
             mark(t_dn);
         }
@@ -778,11 +925,11 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
     }
 
     if (prof) {
-        double tot = t_rms+t_qkv+t_rope+t_unpk+t_kq+t_mask+t_sm+t_pv+t_aout+t_wo+t_gu+t_q11+t_dn;
+        double tot = t_rms+t_dq+t_qkv+t_norm+t_rope+t_unpk+t_kq+t_mask+t_sm+t_pv+t_aout+t_wo+t_gu+t_q11+t_dn;
         std::fprintf(stderr,
-            "[PP_STEP M=%d pos0=%d L=%d] tot=%.1fms | rms=%.1f qkv=%.1f rope=%.1f unpk=%.1f kq=%.1f mask=%.1f sm=%.1f pv=%.1f aout=%.1f wo=%.1f gu=%.1f q11=%.1f dn=%.1f\n",
+            "[PP_STEP M=%d pos0=%d L=%d] tot=%.1fms | rms=%.1f dq=%.1f qkv=%.1f norm=%.1f rope=%.1f unpk=%.1f kq=%.1f mask=%.1f sm=%.1f pv=%.1f aout=%.1f wo=%.1f gu=%.1f q11=%.1f dn=%.1f\n",
             spec.M, spec.pos0, spec.n_layers, tot,
-            t_rms, t_qkv, t_rope, t_unpk, t_kq, t_mask, t_sm, t_pv, t_aout, t_wo, t_gu, t_q11, t_dn);
+            t_rms, t_dq, t_qkv, t_norm, t_rope, t_unpk, t_kq, t_mask, t_sm, t_pv, t_aout, t_wo, t_gu, t_q11, t_dn);
     }
 
     m1_note_kv_invalidation(spec.device);

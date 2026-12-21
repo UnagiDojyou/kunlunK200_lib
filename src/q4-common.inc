@@ -48,13 +48,126 @@ static int pp_w8_k_tile_for(int k) {
 static int pp_w8_k_pad_for(int k) {
     return (k == 11008) ? 11136 : k;
 }
+static bool pp_w4_enabled() {
+    const char * s = std::getenv("KUNLUN_PP_W4");
+    return !s || std::strcmp(s, "0") != 0;
+}
+static bool pp_w4_ffn_only() {
+    const char * s = std::getenv("KUNLUN_PP_W4_FFN_ONLY");
+    return s && std::strcmp(s, "1") == 0;
+}
+static double pp_w4_max_nmse() {
+    const char * s = std::getenv("KUNLUN_PP_W4_MAX_NMSE");
+    if (s && *s) return std::strtod(s, nullptr);
+    return 0.02;
+}
+static int parse_blk_layer(const char * name) {
+    if (!name) return -1;
+    const char * p = std::strstr(name, "blk.");
+    if (!p) return -1;
+    p += 4;
+    if (*p < '0' || *p > '9') return -1;
+    int l = 0;
+    while (*p >= '0' && *p <= '9') { l = l * 10 + (*p - '0'); ++p; }
+    return (*p == '.') ? l : -1;
+}
+static bool is_outlier_blk_layer(int l) {
+    return l == 0 || l == 1 || l == 29 || l == 30 || l == 31;
+}
+static bool is_gu_safe_layer(int l) {
+    return l >= 2 && l <= 28;
+}
+static bool is_down_low_sens_layer(int l) {
+    return (l >= 4 && l <= 11) || (l >= 24 && l <= 28);
+}
+static bool pp_w4_layer_in_range(int layer) {
+    const char * s_min = std::getenv("KUNLUN_PP_W4_MIN_L");
+    const char * s_max = std::getenv("KUNLUN_PP_W4_MAX_L");
+    if (s_min && *s_min && layer >= 0 && layer < std::atoi(s_min)) return false;
+    if (s_max && *s_max && layer >= 0 && layer > std::atoi(s_max)) return false;
+    return true;
+}
+static char parse_proj_tag(const char * name) {
+    if (!name) return 0;
+    if (std::strstr(name, "attn_q"))      return 'q';
+    if (std::strstr(name, "attn_k"))      return 'k';
+    if (std::strstr(name, "attn_v"))      return 'v';
+    if (std::strstr(name, "attn_output")) return 'o';
+    if (std::strstr(name, "ffn_gate"))    return 'g';
+    if (std::strstr(name, "ffn_up"))      return 'u';
+    if (std::strstr(name, "ffn_down"))    return 'd';
+    return 0;
+}
+static bool pp_w4_eligible(int k, int n, const char * name = nullptr) {
+    if (!pp_w8_eligible(k, n) || !pp_w4_enabled()) return false;
+    const int layer = parse_blk_layer(name);
+    if (!pp_w4_layer_in_range(layer)) return false;
+    const char * projs = std::getenv("KUNLUN_PP_W4_PROJS");
+    if (projs && *projs) {
+        char tag = parse_proj_tag(name);
+        return tag != 0 && std::strchr(projs, tag) != nullptr;
+    }
+    const char * m = std::getenv("KUNLUN_PP_W4_MODE");
+    if (m && *m) {
+        if (std::strcmp(m, "all") == 0)      return true;
+        if (std::strcmp(m, "all_mid") == 0)  return !is_outlier_blk_layer(layer);
+        if (std::strcmp(m, "attn") == 0)     return (k == 4096 && n == 4096);
+        if (std::strcmp(m, "ffn") == 0)      return !(k == 4096 && n == 4096);
+        if (std::strcmp(m, "gu") == 0)       return (k == 4096 && n == 11008);
+        if (std::strcmp(m, "gu_mid") == 0)   return (k == 4096 && n == 11008) && (layer >= 2 && layer <= 27);
+        if (std::strcmp(m, "gu_2_28") == 0)  return (k == 4096 && n == 11008) && is_gu_safe_layer(layer);
+        if (std::strcmp(m, "guo_2_28") == 0) {
+            char tag = parse_proj_tag(name);
+            return (tag == 'g' || tag == 'u' || tag == 'o') && is_gu_safe_layer(layer);
+        }
+        if (std::strcmp(m, "smart") == 0) {
+            char tag = parse_proj_tag(name);
+            if ((tag == 'g' || tag == 'u' || tag == 'o') && is_gu_safe_layer(layer)) return true;
+            if (tag == 'd' && is_down_low_sens_layer(layer)) return true;
+            return false;
+        }
+        if (std::strcmp(m, "guvo_2_28") == 0) {
+            char tag = parse_proj_tag(name);
+            return (tag == 'g' || tag == 'u' || tag == 'v' || tag == 'o') && is_gu_safe_layer(layer);
+        }
+        if (std::strcmp(m, "gud_2_28") == 0) {
+            char tag = parse_proj_tag(name);
+            return (tag == 'g' || tag == 'u' || tag == 'd') && is_gu_safe_layer(layer);
+        }
+        if (std::strcmp(m, "down") == 0)     return (k == 11008 && n == 4096);
+        if (std::strcmp(m, "down_no1") == 0) return (k == 11008 && n == 4096) && !is_outlier_blk_layer(layer);
+        if (std::strcmp(m, "no_down") == 0)  return !(k == 11008 && n == 4096);
+        if (std::strcmp(m, "ffn_mid") == 0 || std::strcmp(m, "ffn_all_mid") == 0) {
+            if (k == 4096 && n == 4096) return false;
+            return !is_outlier_blk_layer(layer);
+        }
+    }
+    if (pp_w4_ffn_only() && k == 4096 && n == 4096) return false;
+    // Default (smart): sensitivity-aware W4 with coarse-to-fine + iterative LS scale refit:
+    //   - W4 on ffn_gate, ffn_up, attn_output for blk.2..28, plus ffn_down on low-sensitivity blk.4..11,24..28
+    //   - W8 on attn_q/k/v, sensitive ffn_down (blk.12..23), and boundary layers (blk.0,1,29..31)
+    // Saves ~1.74 GB weight HBM vs W8 while keeping PP512 >= W8 speed and PPL within +2.6% of W8.
+    char tag = parse_proj_tag(name);
+    if ((tag == 'g' || tag == 'u' || tag == 'o') && is_gu_safe_layer(layer)) return true;
+    if (tag == 'd' && is_down_low_sens_layer(layer)) return true;
+    return false;
+}
 static size_t pp_w8_bytes(int k, int n) {
     return (size_t)n * (size_t)pp_w8_k_pad_for(k);
+}
+static size_t pp_w4_bytes(int k, int n) {
+    return (size_t)n * (size_t)(pp_w8_k_pad_for(k) / 2);
 }
 static void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type);
 
 size_t common_q4_size(int k, int n) {
+    return common_q4_size(k, n, nullptr);
+}
+size_t common_q4_size(int k, int n, const char * tensor_name) {
     if (!common_q4_supported(k,n)) return 0;
+    if (pp_w4_eligible(k, n, tensor_name)) {
+        return pp_w4_bytes(k, n);
+    }
     size_t base = common_q4::describe(k,n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor).payload_bytes;
     if (v7_wave60_eligible(k, n)) {
         size_t wb = v7_wave60_bytes(k, n);
@@ -167,7 +280,7 @@ struct CommonQ4Weight::Impl {
     bool ready = false;
     std::unique_ptr<Buffer> w8_data, w8_scales;
     bool w8_ready = false, w8_on_the_fly = false;
-    bool pp_w8_ready = false, pp_w8_neox = false;
+    bool pp_w8_ready = false, pp_w4_ready = false, pp_w8_neox = false;
     int pp_w8_k_tile = 0, pp_w8_k_pad = 0;
     bool v7_ready = false;
     bool v7_super96 = false;
@@ -176,23 +289,29 @@ struct CommonQ4Weight::Impl {
     bool v7_wave60_contig_cl = false;
     bool wave60_selected = false;
     bool wave102_selected = false;
+    bool pp_w4_selected = false;
     uint64_t generation = 0;
     std::unique_ptr<Buffer> v7_ws_cl;
     bool v7_scales_prescaled = false;
     mutable std::unique_ptr<Buffer> legacy_layout;
     CommonQ4WeightStatistics stats{};
 };
-CommonQ4Weight::CommonQ4Weight(int id, int k, int n, void * storage, size_t bytes): impl_(new Impl{}) {
+CommonQ4Weight::CommonQ4Weight(int id, int k, int n, void * storage, size_t bytes)
+    : CommonQ4Weight(id, k, n, storage, bytes, nullptr) {}
+CommonQ4Weight::CommonQ4Weight(int id, int k, int n, void * storage, size_t bytes, const char * tensor_name): impl_(new Impl{}) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     require(id >= 0 && id < 2 && common_q4_supported(k,n));
     auto a=common_q4::describe(k,n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
     impl_->generation=++common_q4_generation_counter;
     impl_->wave60_selected=v7_wave60_eligible(k,n);
     impl_->wave102_selected=!impl_->wave60_selected && v7_wave102_eligible(k,n);
-    size_t pay=a.payload_bytes;
-    if(impl_->wave60_selected)pay=std::max(pay,v7_wave60_bytes(k,n));
-    else if(impl_->wave102_selected)pay=std::max(pay,v7_wave102_bytes(k,n));
-    if(pp_w8_eligible(k,n))pay=std::max(pay,pp_w8_bytes(k,n));
+    impl_->pp_w4_selected=pp_w4_eligible(k, n, tensor_name);
+    size_t pay = impl_->pp_w4_selected ? pp_w4_bytes(k, n) : a.payload_bytes;
+    if (!impl_->pp_w4_selected) {
+        if(impl_->wave60_selected)pay=std::max(pay,v7_wave60_bytes(k,n));
+        else if(impl_->wave102_selected)pay=std::max(pay,v7_wave102_bytes(k,n));
+        if(pp_w8_eligible(k,n))pay=std::max(pay,pp_w8_bytes(k,n));
+    }
     impl_->info={1,2,1,1,k,n,a.kp,a.np,id,a.scale_offset,pay};
     if (!storage) { impl_->owned.reset(new Buffer(id,pay)); storage=impl_->owned->data(); bytes=pay; }
     require((uintptr_t)storage%256 == 0 && bytes >= pay);
@@ -215,6 +334,11 @@ const void * CommonQ4Weight::w8_scales_data() const {
     return (impl_ && impl_->ready && (impl_->v7_scales_prescaled || impl_->pp_w8_ready) && impl_->w8_scales) ? impl_->w8_scales->data() : nullptr;
 }
 bool CommonQ4Weight::pp_w8_ready() const { return impl_ && impl_->ready && impl_->pp_w8_ready; }
+bool CommonQ4Weight::pp_w4_ready() const { return impl_ && impl_->ready && impl_->pp_w4_ready; }
+const void * CommonQ4Weight::pp_weight_data() const {
+    if (!impl_) return nullptr;
+    return impl_->w8_data ? impl_->w8_data->data() : impl_->storage;
+}
 bool CommonQ4Weight::pp_w8_neox() const { return impl_ && impl_->ready && impl_->pp_w8_neox; }
 int CommonQ4Weight::pp_w8_k_tile() const { return impl_ ? impl_->pp_w8_k_tile : 0; }
 int CommonQ4Weight::pp_w8_k_pad() const { return impl_ ? impl_->pp_w8_k_pad : 0; }
@@ -339,8 +463,190 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
     s.v7_ready = false; s.v7_super96 = false; s.v7_wave102 = false; s.v7_wave60 = false; s.v7_wave60_contig_cl = false; s.v7_ws_cl.reset(); s.v7_scales_prescaled = false;
     s.legacy_layout.reset();
     s.w8_ready = false; s.w8_on_the_fly = false;
-    s.pp_w8_ready = false; s.pp_w8_neox = false; s.pp_w8_k_tile = 0; s.pp_w8_k_pad = 0;
+    s.pp_w8_ready = false; s.pp_w4_ready = false; s.pp_w8_neox = false; s.pp_w8_k_tile = 0; s.pp_w8_k_pad = 0;
     s.w8_data.reset(); s.w8_scales.reset();
+    if (s.pp_w4_selected) {
+        const int K = a.k, N = a.n;
+        const int kb = K / 32;
+        const int k_tile = pp_w8_k_tile_for(K);
+        const int k_pad = pp_w8_k_pad_for(K);
+        const int w_k_bytes = k_tile / 2;
+        const int n_k = k_pad / k_tile;
+        const int N_cl = N / 4;
+        const size_t total_w4 = pp_w4_bytes(K, N);
+        require(total_w4 <= a.payload_bytes);
+        const auto * src_raw = (const unsigned char *)raw;
+        const bool do_neox = neox_rope_perm && (K == 4096) && (N == 4096);
+        std::vector<int8_t> packed(total_w4, 0);
+        std::vector<float> ws(N, 0.0f);
+        const int n_thr = std::max(1, std::min(6, (int)std::thread::hardware_concurrency()));
+        std::vector<double> thr_err(n_thr, 0.0), thr_sum2(n_thr, 0.0);
+        auto run_range = [&](int ti, int r0, int r1) {
+            std::vector<float> row_f(K);
+            static const float kCoarseRms[7] = {2.0f, 2.6f, 3.2f, 3.8f, 4.6f, 5.6f, 6.8f};
+            static const float kCoarseMax[3] = {0.55f, 0.80f, 1.00f};
+            static const float kRefineMul[4] = {0.92f, 0.96f, 1.04f, 1.08f};
+            double loc_err = 0.0, loc_sum2 = 0.0;
+            for (int nr = r0; nr < r1; ++nr) {
+                int src_nr = nr;
+                if (do_neox) {
+                    const int h = nr >> 7;
+                    const int d = nr & 127;
+                    src_nr = (h << 7) + (d < 64 ? (2 * d) : (2 * (d - 64) + 1));
+                }
+                float rmax = 0.0f;
+                double sum2 = 0.0;
+                for (int b = 0; b < kb; ++b) {
+                    const auto * blk = src_raw + ((size_t)src_nr * kb + b) * 18;
+                    uint16_t h16 = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+                    float d = q4_h2f(h16);
+                    for (int j = 0; j < 16; ++j) {
+                        float v0 = ((int)(blk[2 + j] & 15) - 8) * d;
+                        float v1 = ((int)(blk[2 + j] >> 4) - 8) * d;
+                        row_f[b * 32 + j]      = v0;
+                        row_f[b * 32 + 16 + j] = v1;
+                        sum2 += (double)v0 * v0 + (double)v1 * v1;
+                        float a0 = std::fabs(v0), a1 = std::fabs(v1);
+                        if (a0 > rmax) rmax = a0;
+                        if (a1 > rmax) rmax = a1;
+                    }
+                }
+                float best_scale = 0.0f;
+                double best_err = 0.0;
+                if (rmax > 0.0f) {
+                    const float rms = (float)std::sqrt(sum2 / (double)K);
+                    auto eval_scale = [&](float sc, int step) -> float {
+                        const float inv_sc = 1.0f / sc;
+                        float err = 0.0f;
+                        const float * rp = row_f.data();
+                        for (int kk = 0; kk < K; kk += step) {
+                            float v = rp[kk];
+                            float q = std::floor(v * inv_sc + 0.5f);
+                            if (q > 7.0f) q = 7.0f; else if (q < -8.0f) q = -8.0f;
+                            float diff = q * sc - v;
+                            err += diff * diff;
+                        }
+                        return err;
+                    };
+                    float cands[10];
+                    int nc = 0;
+                    for (int gi = 0; gi < 7; ++gi) {
+                        float a_c = kCoarseRms[gi] * rms;
+                        if (a_c > 0.0f && a_c < rmax) cands[nc++] = a_c / 7.5f;
+                    }
+                    for (int gi = 0; gi < 3; ++gi) {
+                        cands[nc++] = (kCoarseMax[gi] * rmax) / 7.5f;
+                    }
+                    float best_err_f = 1e30f;
+                    for (int ci = 0; ci < nc; ++ci) {
+                        const float sc = cands[ci];
+                        if (sc <= 0.0f) continue;
+                        float err = eval_scale(sc, 2);
+                        if (err < best_err_f) { best_err_f = err; best_scale = sc; }
+                    }
+                    // Full-row baseline + local refinement around the coarse winner
+                    if (best_scale > 0.0f) {
+                        const float base_sc = best_scale;
+                        best_err_f = eval_scale(base_sc, 1);
+                        for (int ri = 0; ri < 4; ++ri) {
+                            const float sc = base_sc * kRefineMul[ri];
+                            if (sc <= 0.0f) continue;
+                            float err = eval_scale(sc, 1);
+                            if (err < best_err_f) { best_err_f = err; best_scale = sc; }
+                        }
+                    }
+                    // Iterative full-row least-squares scale refit: s* = (w . q) / (q . q)
+                    for (int it = 0; it < 3 && best_scale > 0.0f; ++it) {
+                        const float inv_sc = 1.0f / best_scale;
+                        float num = 0.0f, den = 0.0f;
+                        const float * rp = row_f.data();
+                        for (int kk = 0; kk < K; ++kk) {
+                            float v = rp[kk];
+                            float q = std::floor(v * inv_sc + 0.5f);
+                            if (q > 7.0f) q = 7.0f; else if (q < -8.0f) q = -8.0f;
+                            num += v * q;
+                            den += q * q;
+                        }
+                        if (den <= 0.0f || num <= 0.0f) break;
+                        const float s_ls = num / den;
+                        const float err_ls = eval_scale(s_ls, 1);
+                        if (err_ls < best_err_f) {
+                            const bool converged = std::fabs(s_ls - best_scale) <= 1e-4f * best_scale;
+                            best_err_f = err_ls;
+                            best_scale = s_ls;
+                            if (converged) break;
+                        } else {
+                            break;
+                        }
+                    }
+                    best_err = (double)best_err_f;
+                }
+                loc_err += best_err;
+                loc_sum2 += sum2;
+                const float scale = best_scale;
+                const float inv_s = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                ws[nr] = scale;
+                const int cl = nr / N_cl;
+                const int rem_cl = nr - cl * N_cl;
+                const int tile = rem_cl >> 5;
+                const int tr = rem_cl & 31;
+                const int port = tr >> 4;
+                const int pr = tr & 15;
+                for (int kt = 0; kt < n_k; ++kt) {
+                    const size_t sub_idx = (size_t)tile * (size_t)n_k + (size_t)kt;
+                    const size_t base_off = (sub_idx * 8ULL + (size_t)(cl * 2 + port)) * (size_t)(16 * w_k_bytes) + (size_t)pr * (size_t)w_k_bytes;
+                    const int k0 = kt * k_tile;
+                    const int kend = std::min(k0 + k_tile, K);
+                    for (int kk = k0; kk < kend; kk += 2) {
+                        int q0 = (int)std::lrintf(row_f[kk] * inv_s);
+                        if (q0 > 7) q0 = 7; else if (q0 < -8) q0 = -8;
+                        int q1 = 0;
+                        if (kk + 1 < kend) {
+                            q1 = (int)std::lrintf(row_f[kk + 1] * inv_s);
+                            if (q1 > 7) q1 = 7; else if (q1 < -8) q1 = -8;
+                        }
+                        packed[base_off + (size_t)((kk - k0) >> 1)] = (int8_t)((q0 & 0xF) | ((q1 & 0xF) << 4));
+                    }
+                }
+            }
+            thr_err[ti] = loc_err;
+            thr_sum2[ti] = loc_sum2;
+        };
+        std::vector<std::thread> thrs;
+        thrs.reserve(n_thr);
+        for (int t = 0; t < n_thr; ++t) {
+            int r0 = (N * t) / n_thr, r1 = (N * (t + 1)) / n_thr;
+            thrs.emplace_back(run_range, t, r0, r1);
+        }
+        for (auto & th : thrs) th.join();
+        double tot_err = 0.0, tot_sum2 = 0.0;
+        for (int t = 0; t < n_thr; ++t) { tot_err += thr_err[t]; tot_sum2 += thr_sum2[t]; }
+        const double mat_nmse = (tot_sum2 > 0.0) ? (tot_err / tot_sum2) : 0.0;
+        if (mat_nmse <= pp_w4_max_nmse()) {
+            auto mid = std::chrono::steady_clock::now();
+            select(a.device);
+            check(xpu_memcpy(s.storage, packed.data(), total_w4, XPU_HOST_TO_DEVICE));
+            s.w8_scales.reset(new Buffer(a.device, (size_t)N * sizeof(float)));
+            check(xpu_memcpy(s.w8_scales->data(), ws.data(), (size_t)N * sizeof(float), XPU_HOST_TO_DEVICE));
+            check(xpu_wait());
+            auto end = std::chrono::steady_clock::now();
+            s.pp_w8_ready = true;
+            s.pp_w4_ready = true;
+            s.pp_w8_neox = do_neox;
+            s.pp_w8_k_tile = k_tile;
+            s.pp_w8_k_pad = k_pad;
+            s.ready = true;
+            ++s.stats.uploads; s.stats.upload_bytes += total_w4;
+            s.stats.pack_ms += std::chrono::duration<double,std::milli>(mid-begin).count();
+            s.stats.upload_ms += std::chrono::duration<double,std::milli>(end-mid).count();
+            return;
+        }
+        // Outlier matrix (mat_nmse > threshold): fall back to W8 in a dedicated buffer
+        // while keeping s.storage intact so CommonQ4Weight::data() matches GGML's buffer pointer.
+        const size_t total_w8_fb = pp_w8_bytes(K, N);
+        s.w8_data.reset(new Buffer(a.device, total_w8_fb));
+        s.pp_w4_ready = false;
+    }
     if (pp_w8_eligible(a.k, a.n)) {
         const int K = a.k, N = a.n;
         const int kb = K / 32;
@@ -349,7 +655,7 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
         const int n_k = k_pad / k_tile;
         const int N_cl = N / 4;
         const size_t total_w8 = (size_t)N * (size_t)k_pad;
-        require(total_w8 <= a.payload_bytes);
+        require(s.w8_data ? (total_w8 <= s.w8_data->size()) : (total_w8 <= s.info.payload_bytes));
         const auto * src_raw = (const unsigned char *)raw;
         const bool do_neox = neox_rope_perm && (K == 4096) && (N == 4096);
         std::vector<int8_t> packed(total_w8, 0);
@@ -410,7 +716,8 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
         for (auto & th : thrs) th.join();
         auto mid = std::chrono::steady_clock::now();
         select(a.device);
-        check(xpu_memcpy(s.storage, packed.data(), total_w8, XPU_HOST_TO_DEVICE));
+        void * w8_dst = s.w8_data ? s.w8_data->data() : s.storage;
+        check(xpu_memcpy(w8_dst, packed.data(), total_w8, XPU_HOST_TO_DEVICE));
         s.w8_scales.reset(new Buffer(a.device, (size_t)N * sizeof(float)));
         check(xpu_memcpy(s.w8_scales->data(), ws.data(), (size_t)N * sizeof(float), XPU_HOST_TO_DEVICE));
         check(xpu_wait());
@@ -1297,7 +1604,7 @@ void common_q4_matmul(CommonQ4Workspace & workspace, int id, void * y, const Com
     require(!s.pending && !s.preparing && !s.post_pending && !s.crop_pending && !s.crop_running);
     require(w.ready && id == a.device && common_q4_supported(a.k,a.n));
     auto expected=common_q4::describe(a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
-    require(a.abi_version==1 && a.quant_type==2 && a.layout==1 && a.scale_order==1 && a.kp==expected.kp && a.np==expected.np && a.scale_offset==expected.scale_offset && a.payload_bytes>=expected.payload_bytes);
+    require(a.abi_version==1 && a.quant_type==2 && a.layout==1 && a.scale_order==1 && a.kp==expected.kp && a.np==expected.np && a.scale_offset==expected.scale_offset && (w.pp_w8_ready ? (a.payload_bytes>=pp_w4_bytes(a.k,a.n)) : (a.payload_bytes>=expected.payload_bytes)));
     require(m>0 && (size_t)m*a.k<=INT_MAX/4 && (size_t)m*a.n<=INT_MAX/4 && input && y && (type==InputType::f32 || type==InputType::f16));
     int bytes=type==InputType::f16?2:4;
     uintptr_t yp=(uintptr_t)y,xp=(uintptr_t)input,wp=(uintptr_t)w.storage;

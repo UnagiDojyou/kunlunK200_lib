@@ -288,6 +288,7 @@ struct CommonQ4Info {
 };
 bool common_q4_supported(int k, int n);
 size_t common_q4_size(int k, int n);
+size_t common_q4_size(int k, int n, const char * tensor_name);
 
 struct CommonQ4ActivationStatistics {
     size_t prepare_calls, quantized_chunks, quant_kernel_launches;
@@ -309,6 +310,7 @@ public:
     // Borrowed storage must be 256-byte aligned and outlive this handle and calls.
     // Null storage allocates an owned Buffer. No upload occurs in a forward call.
     CommonQ4Weight(int device, int k, int n, void * storage = nullptr, size_t bytes = 0);
+    CommonQ4Weight(int device, int k, int n, void * storage, size_t bytes, const char * tensor_name);
     ~CommonQ4Weight();
     CommonQ4Weight(const CommonQ4Weight &) = delete;
     CommonQ4Weight & operator=(const CommonQ4Weight &) = delete;
@@ -324,6 +326,8 @@ public:
     const void * v7_ws_cl_data() const;
     const void * w8_scales_data() const;
     bool pp_w8_ready() const;
+    bool pp_w4_ready() const;
+    const void * pp_weight_data() const;
     bool pp_w8_neox() const;
     int pp_w8_k_tile() const;
     int pp_w8_k_pad() const;

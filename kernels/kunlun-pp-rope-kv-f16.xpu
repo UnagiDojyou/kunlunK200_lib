@@ -106,18 +106,24 @@ __global__ void kunlun_pp_rope_kv_f16(const void *desc_g) {
             const int idx = st - 2, s = idx >> 2, grp = idx & 3, b = idx & 1, sb = s & 1;
             if (grp < 3) {
                 v16f32 *t0 = &((v16f32 *)0)[2048], *t1 = &((v16f32 *)0)[2304];
+                v16f32 *t2 = &((v16f32 *)0)[3584], *t3 = &((v16f32 *)0)[3840];
                 xfence_lock(EW);
                 ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
                 if (grp < 2) {
                     ew_cfg_stream_size(256);
                     v16f32 *vc = &((v16f32 *)0)[2560 + sb * 512], *vs = vc + 256;
-                    for (int hg = 0; hg < 2; ++hg) {
-                        v16f32 *ev = &((v16f32 *)0)[b * 1024 + hg * 512], *od = ev + 256;
-                        ew_cfg_coeff_scalar(0.f, 0.f, 1.f); ew_dsmul(t0, ev, vc, EW_L1E); ew_dsmul(t1, od, vs, EW_L1E); xfence();
-                        ew_cfg_coeff_scalar(1.f, -1.f, 0.f); ew_dsmadd(ev, t0, t1, EW_L2E);
-                        ew_cfg_coeff_scalar(0.f, 0.f, 1.f); ew_dsmul(t0, ev, vs, EW_L1E); ew_dsmul(t1, od, vc, EW_L1E); xfence();
-                        ew_cfg_coeff_scalar(1.f, 1.f, 0.f); ew_dsmadd(od, t0, t1, EW_L2E);
-                    }
+                    v16f32 *ev0 = &((v16f32 *)0)[b * 1024], *od0 = ev0 + 256;
+                    v16f32 *ev1 = ev0 + 512, *od1 = ev1 + 256;
+                    ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+                    ew_dsmul(t0, ev0, vc, EW_L1E); ew_dsmul(t1, od0, vs, EW_L1E);
+                    ew_dsmul(t2, ev1, vc, EW_L1E); ew_dsmul(t3, od1, vs, EW_L1E); xfence();
+                    ew_cfg_coeff_scalar(1.f, -1.f, 0.f);
+                    ew_dsmadd(ev0, t0, t1, EW_L2E); ew_dsmadd(ev1, t2, t3, EW_L2E);
+                    ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+                    ew_dsmul(t0, ev0, vs, EW_L1E); ew_dsmul(t1, od0, vc, EW_L1E);
+                    ew_dsmul(t2, ev1, vs, EW_L1E); ew_dsmul(t3, od1, vc, EW_L1E); xfence();
+                    ew_cfg_coeff_scalar(1.f, 1.f, 0.f);
+                    ew_dsmadd(od0, t0, t1, EW_L2E); ew_dsmadd(od1, t2, t3, EW_L2E);
                 } else {
                     ew_cfg_stream_size(1024); ew_cfg_coeff_scalar(1.f, 0.f, 0.f);
                     v16f32 *src = &((v16f32 *)0)[b * 1024];
