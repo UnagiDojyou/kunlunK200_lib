@@ -36,11 +36,13 @@ static size_t v7_wave102_bytes(int k, int n) {
 }
 static bool pp_w8_enabled() {
     const char * s = std::getenv("KUNLUN_PP_W8");
-    return !s || std::strcmp(s, "0") != 0;
+    return s && *s && std::strcmp(s, "0") != 0;
+}
+static bool pp_w8_shape(int k, int n) {
+    return (k == 4096 && (n == 4096 || n == 11008)) || (k == 11008 && n == 4096);
 }
 static bool pp_w8_eligible(int k, int n) {
-    if (!pp_w8_enabled()) return false;
-    return (k == 4096 && (n == 4096 || n == 11008)) || (k == 11008 && n == 4096);
+    return pp_w8_enabled() && pp_w8_shape(k, n);
 }
 static int pp_w8_k_tile_for(int k) {
     return (k == 11008) ? 1856 : 2048;
@@ -50,7 +52,7 @@ static int pp_w8_k_pad_for(int k) {
 }
 static bool pp_w4_enabled() {
     const char * s = std::getenv("KUNLUN_PP_W4");
-    return !s || std::strcmp(s, "0") != 0;
+    return s && *s && std::strcmp(s, "0") != 0;
 }
 static bool pp_w4_ffn_only() {
     const char * s = std::getenv("KUNLUN_PP_W4_FFN_ONLY");
@@ -99,7 +101,7 @@ static char parse_proj_tag(const char * name) {
     return 0;
 }
 static bool pp_w4_eligible(int k, int n, const char * name = nullptr) {
-    if (!pp_w8_eligible(k, n) || !pp_w4_enabled()) return false;
+    if (!pp_w8_shape(k, n) || !pp_w4_enabled()) return false;
     const int layer = parse_blk_layer(name);
     if (!pp_w4_layer_in_range(layer)) return false;
     const char * projs = std::getenv("KUNLUN_PP_W4_PROJS");

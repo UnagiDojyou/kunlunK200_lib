@@ -77,7 +77,8 @@ struct PPPrefillWorkspace::Impl {
     std::shared_ptr<NativeL3> l3;
     std::unique_ptr<Buffer> q_hmd, attn_out_hmd, res_buf, ffn_q8_gm, m512_scratch;
     std::unique_ptr<Buffer> w8_scr_0, w8_scr_1, w8_i32;
-    std::vector<std::pair<const void *, std::unique_ptr<Buffer>>> neox_scales_cache;
+    struct NeoxScaleEntry { const void * src; uint64_t generation; std::unique_ptr<Buffer> buf; };
+    std::vector<NeoxScaleEntry> neox_scales_cache;
     std::unique_ptr<Buffer> cos_tab, sin_tab, tags, sig_ktbl, sig_btbl, exp_ktbl, exp_btbl, diag_mask, diag_mask_16, ones_i16, desc_ring;
     std::unique_ptr<Buffer> k_hsd, v_hsd, scores, mask_tab;
     std::unique_ptr<Buffer> fallback_x_f32;
@@ -245,9 +246,13 @@ struct PPPrefillWorkspace::Impl {
 
     const void * get_neox_scales(const CommonQ4Weight * w) {
         const void * src = w->w8_scales_data();
-        for (const auto & kv : neox_scales_cache) {
-            if (kv.first == src) return kv.second->data();
+        require(src);
+        const uint64_t generation = w->generation();
+        NeoxScaleEntry * entry = nullptr;
+        for (auto & e : neox_scales_cache) {
+            if (e.src == src) { entry = &e; break; }
         }
+        if (entry && entry->generation == generation) return entry->buf->data();
         select(id);
         check(xpu_wait());
         std::vector<float> h(4096), p(4096);
@@ -259,11 +264,17 @@ struct PPPrefillWorkspace::Impl {
                 p[off + 64 + j] = h[off + 2 * j + 1];
             }
         }
+        if (entry) {
+            check(xpu_memcpy(entry->buf->data(), p.data(), 4096 * sizeof(float), XPU_HOST_TO_DEVICE));
+            check(xpu_wait());
+            entry->generation = generation;
+            return entry->buf->data();
+        }
         std::unique_ptr<Buffer> buf(new Buffer(id, 4096 * sizeof(float)));
         check(xpu_memcpy(buf->data(), p.data(), 4096 * sizeof(float), XPU_HOST_TO_DEVICE));
         check(xpu_wait());
         const void * ret = buf->data();
-        neox_scales_cache.emplace_back(src, std::move(buf));
+        neox_scales_cache.push_back({src, generation, std::move(buf)});
         return ret;
     }
 
@@ -353,8 +364,19 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
     require(spec.embd_f32 && spec.layers);
     auto & ws = *workspace.impl_;
     ws.init(spec.device);
-    ws.try_init_persist(spec.n_layers);
     select(spec.device);
+    check(xpu_wait());
+    auto is_v7_weight = [](const CommonQ4Weight * w) { return w && !w->pp_w8_ready() && w->v7_wave60(); };
+    bool any_v7 = false;
+    for (int l = 0; l < spec.n_layers; ++l) {
+        const auto & L = spec.layers[l];
+        if (is_v7_weight(L.wq) || is_v7_weight(L.wk) || is_v7_weight(L.wv) || is_v7_weight(L.wwo) ||
+            (!L.attn_only && (is_v7_weight(L.wg) || is_v7_weight(L.wu) || is_v7_weight(L.wd)))) {
+            any_v7 = true;
+            break;
+        }
+    }
+    if (!any_v7) ws.try_init_persist(spec.n_layers);
     require(ws.l3->reserve(14ULL * 1024ULL * 1024ULL));
 
     const bool prof = (std::getenv("KUNLUN_PP_STEP_PROFILE") && std::strcmp(std::getenv("KUNLUN_PP_STEP_PROFILE"), "0") != 0);
@@ -421,7 +443,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         void * scores_ptr = ws.scores->data();
 
         // Check On-Chip SDNN Flash-Attention eligibility for this chunk!
-        bool use_fa = ws.persist_ready && ((mc & 63) == 0) && ((pos0 & 63) == 0) &&
+        bool use_fa = !any_v7 && ws.persist_ready && ((mc & 63) == 0) && ((pos0 & 63) == 0) &&
                       (S <= PPPrefillWorkspace::Impl::kPersistSCap) &&
                       (slot0 == pos0) && (spec.n_layers <= PPPrefillWorkspace::Impl::kPersistMaxLayers);
         if (use_fa && pos0 > 0) {
@@ -471,24 +493,10 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         std::vector<void *> layer_kh(spec.n_layers), layer_vh(spec.n_layers);
         std::vector<bool> layer_need_unpk(spec.n_layers, false);
 
-        bool any_v7_dq = false;
-        for (int l = 0; l < spec.n_layers; ++l) {
-            const auto & L = spec.layers[l];
-            if ((L.wq && !L.wq->pp_w8_ready() && L.wq->v7_wave60()) ||
-                (L.wk && !L.wk->pp_w8_ready() && L.wk->v7_wave60()) ||
-                (L.wv && !L.wv->pp_w8_ready() && L.wv->v7_wave60()) ||
-                (L.wwo && !L.wwo->pp_w8_ready() && L.wwo->v7_wave60()) ||
-                (!L.attn_only && ((L.wg && !L.wg->pp_w8_ready() && L.wg->v7_wave60()) ||
-                                  (L.wu && !L.wu->pp_w8_ready() && L.wu->v7_wave60()) ||
-                                  (L.wd && !L.wd->pp_w8_ready() && L.wd->v7_wave60())))) {
-                any_v7_dq = true;
-                break;
-            }
-        }
-        if (any_v7_dq) ws.ensure_v7_dq();
-        void * scr0_base = any_v7_dq ? ws.w8_scr_0->data() : nullptr;
-        void * scr0_hi   = any_v7_dq ? (void *)((char *)ws.w8_scr_0->data() + 16ULL * 1024 * 1024) : nullptr;
-        void * scr1_base = any_v7_dq ? ws.w8_scr_1->data() : nullptr;
+        if (any_v7) ws.ensure_v7_dq();
+        void * scr0_base = any_v7 ? ws.w8_scr_0->data() : nullptr;
+        void * scr0_hi   = any_v7 ? (void *)((char *)ws.w8_scr_0->data() + 16ULL * 1024 * 1024) : nullptr;
+        void * scr1_base = any_v7 ? ws.w8_scr_1->data() : nullptr;
         auto is_v7_dq = [](const CommonQ4Weight * w) { return w && !w->pp_w8_ready() && w->v7_wave60(); };
         auto dq_launch = [&](void * dst_ppw8, const CommonQ4Weight * w, bool neox_perm = false) {
             const auto info = w->info();
@@ -520,6 +528,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 require((L.wg->pp_w8_ready() || L.wg->v7_wave60()) &&
                         (L.wu->pp_w8_ready() || L.wu->v7_wave60()) &&
                         (L.wd->pp_w8_ready() || L.wd->v7_wave60()));
+                require(L.wg->pp_w4_ready() == L.wu->pp_w4_ready());
             }
 
             if (use_fa) {

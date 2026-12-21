@@ -2,6 +2,8 @@
 
 2026-12-21。worktree `k200-pp1pd-1500-lib` の未コミット差分 (`1ae74af` 基点) を確認し、`main` に統合した。検証ログは `results/k200-pp1pd-layout-20261221.hOy1pp/` に保存した。
 
+> 2026-12-21 追記: 後続修正で既定を V7 統一 (`KUNLUN_PP_W4=0`, `KUNLUN_PP_W8=0`) にし、項目 2, 4, 8 を修正した。詳細は `docs/pp1pd-1500-layout-fix-report.ja.md`。
+
 ## 変更概要
 
 - PP prefill が V7 wave60 重みを直接受け取り、必要な層・射影だけをオンデマンドで PPW8 レイアウトへ変換する経路を追加 (`kunlun-v7-wave60-dequant-ppw8`)。

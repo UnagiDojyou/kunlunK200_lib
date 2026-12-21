@@ -649,9 +649,11 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
                                 void * logits_out, const Q6KWeight & w_out);
 
 // Single-PD prefill workspace. It is bound to one PD, completes before returning,
-// and requires 14 MB of L3 scratch plus the PP W8 weights described by the layer
-// specs. With KUNLUN_PP_FA enabled it allocates a persistent FP16 KV shadow of up
-// to 256 MB. Buffers referenced by the run spec must stay valid until return.
+// and requires 14 MB of L3 scratch plus the PP W8/W4 or V7 weights described by
+// the layer specs. With KUNLUN_PP_FA enabled, PP W8/W4 layers may allocate a
+// persistent FP16 KV shadow of up to 256 MB; V7-converted layers use the
+// non-persistent attention path. Buffers referenced by the run spec must stay
+// valid until return.
 struct PPPrefillLayerSpec {
     const void * attn_norm_w = nullptr;
     float attn_eps = 1e-5f;

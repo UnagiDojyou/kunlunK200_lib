@@ -180,3 +180,13 @@ the pair and row-gather paths, restores the 2-argument `upload()` symbol as an
 overload, and updates the ABI/defaults documentation. The library version is
 0.7.17. See the [PP integration review](docs/pp1pd-1500-integration-review.ja.md)
 and [fix report](docs/pp1pd-1500-fix-report.ja.md).
+
+### 0.7.18
+
+Makes the V7 unified prefill/decode layout the default (`KUNLUN_PP_W4=0`,
+`KUNLUN_PP_W8=0`) and keeps PP W8/W4 opt-in. Disables the persistent FA KV shadow
+for V7-converted layers, rejects mixed W4/W8 gate/up layouts, makes the NeoX K/Q
+scale cache generation-aware, waits for previous device work, and adds missing
+wait/check pairs around pos/kv-slot host reads. The library version is 0.7.18.
+See the [PP layout review](docs/pp1pd-1500-layout-review.ja.md) and
+[fix report](docs/pp1pd-1500-layout-fix-report.ja.md).
