@@ -1,0 +1,148 @@
+#include "xpu/kernel/cluster_header.h"
+
+static inline __device__ _global_ptr_ const int8_t *gptr_ci8(_global_ptr_ const int8_t *p, uint32_t off) {
+    return (_global_ptr_ const int8_t *)((unsigned long long)p + (unsigned long long)off);
+}
+static inline __device__ _global_ptr_ int8_t *gptr_i8(_global_ptr_ int8_t *p, uint32_t off) {
+    return (_global_ptr_ int8_t *)((unsigned long long)p + (unsigned long long)off);
+}
+
+static inline __device__ uint32_t ppw8_row_off_nodiv(
+    int src_nr, int neox_perm, int N_cl, int n_k, int kt, int k_tile, uint32_t half_tile_bytes, int k_in_kt)
+{
+    int nr = src_nr;
+    if (neox_perm) {
+        const int h = src_nr >> 7;
+        const int s = src_nr & 127;
+        nr = (h << 7) + ((s & 1) ? (64 + (s >> 1)) : (s >> 1));
+    }
+    int tgt_cl = 0;
+    int rem_cl = nr;
+    while (rem_cl >= N_cl) {
+        rem_cl -= N_cl;
+        tgt_cl += 1;
+    }
+    const int pp_tile = rem_cl >> 5;
+    const int pp_port = (rem_cl >> 4) & 1;
+    const int pr = rem_cl & 15;
+    const uint32_t sub_idx = (uint32_t)pp_tile * (uint32_t)n_k + (uint32_t)kt;
+    return (sub_idx * 8u + (uint32_t)(tgt_cl * 2 + pp_port)) * half_tile_bytes
+         + (uint32_t)pr * (uint32_t)k_tile + (uint32_t)(k_in_kt << 5);
+}
+
+// CDNN v10 (32-bit offsets, wave-range support via pack_wr = (w_start << 16) | w_end)
+// Bit-exact match with SDNN dequant_v7_wave60_ppw8.
+__global__ void dequant_v7_wave60_ppw8_cdnn(
+    int8_t *dst_ppw8, const int8_t *W_v7, const int8_t *tbl_gm,
+    int pack_nk, int pack_kt, int pack_wr)
+{
+    const int cl = cluster_id();
+    const int bank = core_id();
+    const int nt_total = (pack_nk >> 16) & 0xFFFF;
+    const int kb = (pack_nk >> 1) & 0x7FFF;
+    const int contig_cl = pack_nk & 1;
+    const int k_tile_blks = (pack_kt >> 16) & 0x7FFF;
+    const int neox_perm = (pack_kt >> 31) & 1;
+    const int n_k = pack_kt & 0xFFFF;
+    const int k_tile = k_tile_blks << 5;
+    const int my_tiles_total = nt_total >> 2;
+    const int N_cl = my_tiles_total << 6;
+    const int total_blks_cl = my_tiles_total * kb;
+    const int my_waves = (total_blks_cl + 59) / 60;
+    const uint32_t half_tile_bytes = (uint32_t)(16 * k_tile);
+
+    int w_start = (pack_wr >> 16) & 0xFFFF;
+    int w_end   = pack_wr & 0xFFFF;
+    if (w_end == 0 || w_end > my_waves) w_end = my_waves;
+    if (w_start >= w_end) return;
+
+    // 4 KB precomputed exact round-to-nearest-even LUT loaded via GM2LM
+    __local__ __attribute__((aligned(64))) uint32_t tbl32[256 * 4];
+    GM2LM((_global_ptr_ const int8_t *)tbl_gm, tbl32, 4096);
+    const uint8_t * __restrict__ tbl = (const uint8_t *)tbl32;
+
+    __local__ __attribute__((aligned(64))) uint32_t in_w[240];  // 960 B (30 blocks)
+    __local__ __attribute__((aligned(64))) uint8_t  in_s[128];  // 128 B
+    __local__ __attribute__((aligned(64))) uint32_t out0[240];  // 960 B
+    __local__ __attribute__((aligned(64))) uint32_t out1[240];  // 960 B
+
+    int w_lt = 0, w_kbi = w_start * 60;
+    while (w_kbi >= kb) { w_kbi -= kb; ++w_lt; }
+    int w_kt = 0, w_kikt = w_kbi;
+    while (w_kikt >= k_tile_blks) { w_kikt -= k_tile_blks; ++w_kt; }
+
+    for (int wi = w_start; wi < w_end; ++wi) {
+        const int gblk = wi * 60;
+        int cnt = total_blks_cl - gblk;
+        if (cnt > 60) cnt = 60;
+        const int nsg = (cnt + 31) >> 5;
+        const int w_bank_bytes = cnt * 32;
+        const int s_bank_bytes = nsg * 64;
+
+        for (int port = 0; port < 2; ++port) {
+            const uint32_t slot_off = ((uint32_t)wi * 8u + (uint32_t)(cl * 2 + port)) * 32768u;
+            const uint32_t w_base = slot_off + (uint32_t)bank * (uint32_t)w_bank_bytes;
+            GM2LM(gptr_ci8(W_v7, slot_off + (uint32_t)cnt * 512u + (uint32_t)bank * (uint32_t)s_bank_bytes), in_s, s_bank_bytes);
+
+            int lt = w_lt, kb_i = w_kbi, kt = w_kt, k_in_kt = w_kikt;
+            for (int b0 = 0; b0 < cnt; b0 += 30) {
+                int c = cnt - b0;
+                if (c > 30) c = 30;
+                GM2LM(gptr_ci8(W_v7, w_base + (uint32_t)b0 * 32u), in_w, c * 32);
+
+                for (int bi = 0; bi < c; ++bi) {
+                    const int b = b0 + bi;
+                    const int g = b >> 5, bk = b & 31, h = bk >> 4, k = bk & 15;
+                    const uint32_t s0 = (uint32_t)in_s[g * 64 + h * 32 + k];
+                    const uint32_t s1 = (uint32_t)in_s[g * 64 + h * 32 + 16 + k];
+                    const uint8_t * __restrict__ lut0 = &tbl[s0 << 4];
+                    const uint8_t * __restrict__ lut1 = &tbl[s1 << 4];
+
+                    const uint32_t * __restrict__ wp0 = &in_w[bi * 8];
+                    uint32_t * __restrict__ op0 = &out0[bi * 8];
+                    #define UNPACK4(lut, wp, op, j) do { \
+                        uint32_t w = (wp)[j]; \
+                        (op)[2*(j)]   = (uint32_t)(lut)[w & 15] | ((uint32_t)(lut)[(w >> 4) & 15] << 8) | ((uint32_t)(lut)[(w >> 8) & 15] << 16) | ((uint32_t)(lut)[(w >> 12) & 15] << 24); \
+                        (op)[2*(j)+1] = (uint32_t)(lut)[(w >> 16) & 15] | ((uint32_t)(lut)[(w >> 20) & 15] << 8) | ((uint32_t)(lut)[(w >> 24) & 15] << 16) | ((uint32_t)(lut)[(w >> 28) & 15] << 24); \
+                    } while (0)
+                    UNPACK4(lut0, wp0, op0, 0);
+                    UNPACK4(lut0, wp0, op0, 1);
+                    UNPACK4(lut0, wp0, op0, 2);
+                    UNPACK4(lut0, wp0, op0, 3);
+                    const uint32_t * __restrict__ wp1 = &in_w[bi * 8 + 4];
+                    uint32_t * __restrict__ op1 = &out1[bi * 8];
+                    UNPACK4(lut1, wp1, op1, 0);
+                    UNPACK4(lut1, wp1, op1, 1);
+                    UNPACK4(lut1, wp1, op1, 2);
+                    UNPACK4(lut1, wp1, op1, 3);
+                    #undef UNPACK4
+                }
+
+                int pos = 0;
+                while (pos < c) {
+                    int rem_tile = kb - kb_i;
+                    int rem_kt = k_tile_blks - k_in_kt;
+                    int run = c - pos;
+                    if (run > rem_tile) run = rem_tile;
+                    if (run > rem_kt) run = rem_kt;
+
+                    const int gtile = contig_cl ? (cl * my_tiles_total + lt) : (lt * 4 + cl);
+                    const int nr0 = (gtile << 6) + (port << 5) + bank;
+                    const int nr1 = nr0 + 16;
+                    const uint32_t off0 = ppw8_row_off_nodiv(nr0, neox_perm, N_cl, n_k, kt, k_tile, half_tile_bytes, k_in_kt);
+                    const uint32_t off1 = ppw8_row_off_nodiv(nr1, neox_perm, N_cl, n_k, kt, k_tile, half_tile_bytes, k_in_kt);
+
+                    LM2GM(&out0[pos * 8], gptr_i8(dst_ppw8, off0), run * 32);
+                    LM2GM(&out1[pos * 8], gptr_i8(dst_ppw8, off1), run * 32);
+
+                    pos += run;
+                    kb_i += run;
+                    k_in_kt += run;
+                    if (k_in_kt == k_tile_blks) { k_in_kt = 0; ++kt; }
+                    if (kb_i == kb) { kb_i = 0; kt = 0; k_in_kt = 0; ++lt; }
+                }
+            }
+            if (port == 1) { w_lt = lt; w_kbi = kb_i; w_kt = kt; w_kikt = k_in_kt; }
+        }
+    }
+}

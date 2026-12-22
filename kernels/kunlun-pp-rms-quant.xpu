@@ -144,10 +144,12 @@ __global__ void kunlun_pp_rms_quant(
         const int half_bytes = kh * 4;
         const int ld_q_e = (ld_q > 0) ? ld_q : K;
         const int pad_bytes = (ld_q_e > K) ? (ld_q_e - K) : 0;
+        const int pad_v = pad_bytes >> 4;
+        const int fast_pad = (pad_bytes > 0 && (pad_bytes & 15) == 0 && (V + pad_v) <= 768) ? 1 : 0;
         __local__ __attribute__((aligned(64))) float sc_lm[16];
         __local__ __attribute__((aligned(64))) float hdr_lm[16];
         __local__ __attribute__((aligned(64))) int8_t zpad[256];
-        if (cid == 7 && pad_bytes > 0) {
+        if (cid == 7 && pad_bytes > 0 && !fast_pad) {
             int nzero = (pad_bytes <= 256) ? pad_bytes : 256;
             for (int i = 0; i < nzero; ++i) zpad[i] = 0;
         }
@@ -194,16 +196,21 @@ __global__ void kunlun_pp_rms_quant(
                 float gmax = 0.0f;
                 ew_ldmax(gmax);
                 ew_cfg_findmax(0, 0.0f);
+                if (fast_pad && s < 2) {
+                    ew_cfg_stream_size(pad_v);
+                    ew_cfg_coeff_scalar(0.0f, 0.0f, 0.0f);
+                    ew_dsmadd(dst + V, src, src, EW_L2E);
+                }
                 xfence_unlock(EW);
                 hdr_lm[0] = (gmax > 0.0f) ? gmax : 1.0f;
                 LM2SM(hdr_lm, (void *)((s & 3) * 64), 4);
                 sc_lm[0] = gmax * (1.0f / 127.0f);
                 LM2GM(sc_lm, act_s_out + r, 4);
             } else if (cid == 6 && st >= 3 && st <= my_rows + 2) {
-                const int b = (st - 3) & 1;
+                const int s3 = st - 3, b = s3 & 1;
                 xfence_lock(RS);
                 rs_row_cfg_stride(1, 1);
-                rs_row_cfg_loop(V);
+                rs_row_cfg_loop((fast_pad && s3 < 2) ? (V + pad_v) : V);
                 rs_row_batch(&((v16f32 *)0)[b * 768][0], &((v16f32 *)0)[b * 768][0], NBANKS);
                 held = 1;
             } else if (cid == 7 && st >= 4 && st <= my_rows + 3) {
@@ -212,8 +219,8 @@ __global__ void kunlun_pp_rms_quant(
                 auto qdst = gptr_i8(q_out, (long long)r * ld_q_e);
                 xfence_lock(DMAOUT);
                 dma_cfg(DMA_GM | DMA_INT8 | highptr(qdst), DMA_L2R | DMA_FP32, hdr_lm[0]);
-                dma_o(lowptr(qdst), (v16f32 *)(b * 768 * 64), K * 4);
-                if (pad_bytes > 0) {
+                dma_o(lowptr(qdst), (v16f32 *)(b * 768 * 64), (fast_pad ? ld_q_e : K) * 4);
+                if (pad_bytes > 0 && !fast_pad) {
                     int rem = pad_bytes, off = K;
                     while (rem > 0) {
                         int ch = (rem > 256) ? 256 : rem;

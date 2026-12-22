@@ -23,6 +23,9 @@ The table lists the values used when these environment variables are unset.
 | KUNLUN_PP_W8 | 0 (opt-in) |
 | KUNLUN_PP_W4 | 0 (opt-in) |
 | KUNLUN_PP_FA | 1 |
+| KUNLUN_PP_CDNN_DQ | 1 |
+| KUNLUN_PP_CDNN_KC | 1 |
+| KUNLUN_PP_CDNN_WV | 11 |
 | KUNLUN_PP_M512 | 1 |
 | KUNLUN_PP_STEP_PROFILE | 0 |
 | KUNLUN_PP_FAST (llama.cpp backend) | 1 |
@@ -78,6 +81,12 @@ KV shadow is allocated and used only for PP W8/W4 layers. `KUNLUN_PP_FAST` and
 `KUNLUN_PP_DEBUG` are read by the llama.cpp backend.
 The PP W8/W4 layout is selected by shape and tensor name, not by whether the
 single-PD prefill fast path will actually be used.
+
+For V7 prefill, `KUNLUN_PP_CDNN_DQ` enables the CDNN dequantizer on the
+dedicated prefetch stream, `KUNLUN_PP_CDNN_KC` converts K cache from K_hsd, and
+`KUNLUN_PP_CDNN_WV` sets the WV head-wave split (default 11). These are internal
+performance knobs; the stream is still created when the CDNN kernels are
+disabled.
 
 ## Two-PD runtime additions in 0.7.13
 

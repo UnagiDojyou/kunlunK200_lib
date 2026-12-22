@@ -1,8 +1,11 @@
 #include "xpu/kernel/cluster_header.h"
 
-// In-place FP16 K_cache conversion from NeoX [e0..e63, o0..o63] back to norm [e0, o0, ..., e63, o63]
-// so m1-decode (which uses norm RoPE) reads exact norm-ordered K_cache after fast prefill.
-__global__ void kunlun_pp_neox_to_norm_f16(unsigned short *k_cache, int slot0, int M) {
+// FP16 K_cache conversion from NeoX [e0..e63, o0..o63] back to norm [e0, o0, ..., e63, o63].
+// When k_hsd != nullptr, reads directly from K_hsd [M/64][32H][64][128] FP16 and writes K_cache
+// [slot0+t][32H][128] FP16 (eliminating strided K_cache writes from SDNN k_rope_f16).
+__global__ void kunlun_pp_neox_to_norm_f16(
+    unsigned short *k_cache, const unsigned short *k_hsd, int slot0, int pos0, int M, int do_perm)
+{
     const int tid = cluster_id() * core_num() + core_id();
     const int step = cluster_num() * core_num();
     __local__ __attribute__((aligned(64))) unsigned int in32[1024];
@@ -12,28 +15,43 @@ __global__ void kunlun_pp_neox_to_norm_f16(unsigned short *k_cache, int slot0, i
 
     for (int t = tid; t < M; t += step) {
         _global_ptr_ unsigned short *row = k_cache + (long long)(slot0 + t) * 4096LL;
+        const int kp = pos0 + t;
+        const int kb = kp >> 6;
+        const int kr = kp & 63;
         for (int h = 0; h < 32; h += 16) {
-            GM2LM(row + h * 128, in32, 4096);
-            for (int hh = 0; hh < 16; ++hh) {
-                const unsigned int * __restrict__ ep = in32 + hh * 64;
-                const unsigned int * __restrict__ op = ep + 32;
-                unsigned int * __restrict__ dp = out32 + hh * 64;
-                for (int j = 0; j < 32; j += 4) {
-                    const unsigned int e0 = ep[j + 0], o0 = op[j + 0];
-                    const unsigned int e1 = ep[j + 1], o1 = op[j + 1];
-                    const unsigned int e2 = ep[j + 2], o2 = op[j + 2];
-                    const unsigned int e3 = ep[j + 3], o3 = op[j + 3];
-                    dp[2 * j + 0] = (e0 & lo_mask) | (o0 << 16);
-                    dp[2 * j + 1] = (e0 >> 16)     | (o0 & hi_mask);
-                    dp[2 * j + 2] = (e1 & lo_mask) | (o1 << 16);
-                    dp[2 * j + 3] = (e1 >> 16)     | (o1 & hi_mask);
-                    dp[2 * j + 4] = (e2 & lo_mask) | (o2 << 16);
-                    dp[2 * j + 5] = (e2 >> 16)     | (o2 & hi_mask);
-                    dp[2 * j + 6] = (e3 & lo_mask) | (o3 << 16);
-                    dp[2 * j + 7] = (e3 >> 16)     | (o3 & hi_mask);
+            if (k_hsd != nullptr) {
+                for (int hh = 0; hh < 16; ++hh) {
+                    _global_ptr_ const unsigned short *src =
+                        k_hsd + (((long long)kb * 32 + (long long)(h + hh)) * 64 + (long long)kr) * 128LL;
+                    GM2LM(src, in32 + hh * 64, 256);
                 }
+            } else {
+                GM2LM(row + h * 128, in32, 4096);
             }
-            LM2GM(out32, row + h * 128, 4096);
+            if (do_perm) {
+                for (int hh = 0; hh < 16; ++hh) {
+                    const unsigned int * __restrict__ ep = in32 + hh * 64;
+                    const unsigned int * __restrict__ op = ep + 32;
+                    unsigned int * __restrict__ dp = out32 + hh * 64;
+                    for (int j = 0; j < 32; j += 4) {
+                        const unsigned int e0 = ep[j + 0], o0 = op[j + 0];
+                        const unsigned int e1 = ep[j + 1], o1 = op[j + 1];
+                        const unsigned int e2 = ep[j + 2], o2 = op[j + 2];
+                        const unsigned int e3 = ep[j + 3], o3 = op[j + 3];
+                        dp[2 * j + 0] = (e0 & lo_mask) | (o0 << 16);
+                        dp[2 * j + 1] = (e0 >> 16)     | (o0 & hi_mask);
+                        dp[2 * j + 2] = (e1 & lo_mask) | (o1 << 16);
+                        dp[2 * j + 3] = (e1 >> 16)     | (o1 & hi_mask);
+                        dp[2 * j + 4] = (e2 & lo_mask) | (o2 << 16);
+                        dp[2 * j + 5] = (e2 >> 16)     | (o2 & hi_mask);
+                        dp[2 * j + 6] = (e3 & lo_mask) | (o3 << 16);
+                        dp[2 * j + 7] = (e3 >> 16)     | (o3 & hi_mask);
+                    }
+                }
+                LM2GM(out32, row + h * 128, 4096);
+            } else {
+                LM2GM(in32, row + h * 128, 4096);
+            }
         }
     }
 }

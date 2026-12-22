@@ -2,6 +2,8 @@
 
 2026-12-22。worktree `k200-pp1pd-1500-lib` の差分 (`0746cbe` 基点) を確認し、`main` に統合した。ライブラリは 0.7.19。検証ログは `results/k200-pp1pd-pptg-20261222.Sh24yV/` に保存した。
 
+> 2026-12-22 追記: 0.7.20 で V7 prefill を高速化したが、この文書のランダム TG タイムアウト問題は未解決のまま。詳細は `docs/pp1pd-1500-v7-prefill-review.ja.md`。
+
 ## 変更概要
 
 - `kunlun-lmhead-w8-lf`, `kunlun-w8-pp-gemm`, `kunlun-w8-pp-gu-swiglu`, `kunlun-w4-pp-gemm`, `kunlun-w4-pp-gu-swiglu` の `sm2lm_off` に、依存整数除算によるバックオフ (約 20-30 サイクル) を追加。K200 SDNN SM クロスバーのライブロック対策としている。

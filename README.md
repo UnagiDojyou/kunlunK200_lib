@@ -200,3 +200,13 @@ crossbar livelock. The library version is 0.7.19. Known issue: a 50-repetition
 generation stress still hit a PD0 kernel timeout at TG run 36/50 and TG-only
 run 41/50; the backoff is not yet applied to all M1/PP SM2LM polling sites. See
 the [PP/TG stability review](docs/pp1pd-1500-pptg-stability-review.ja.md).
+
+### 0.7.20
+
+Adds a CDNN V7 dequantizer on a dedicated stream that prefetches the next
+layer's Q/K and WV head waves, and converts K cache directly from K_hsd. The
+SDNN dequantizer is single-port/nb=16 with wave-range support, RMS padding has
+a fast path, and RoPE cos/sin tables are cached. Default V7 PP512 improves from
+about 1188 to about 1470 tok/s with unchanged PPL/logits. The library version
+is 0.7.20. Known issue: the random TG timeout from 0.7.19 remains; see the
+[V7 prefill review](docs/pp1pd-1500-v7-prefill-review.ja.md).

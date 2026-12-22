@@ -171,11 +171,13 @@ __global__ void kunlun_pp_rope_kv_f16(const void *desc_g) {
                 dma_cfg(DMA_GM | DMA_FP16 | highptr(kp), DMA_L2R | DMA_FP32, 0.f);
                 dma_cfg_2d(32, 64 * 256, 2048);
                 dma_o_2d(lowptr(kp), (v16f32 *)l2r_base, 2048);
-                for (int t = 0; t < 4; ++t) {
-                    auto kc = gptr_f16(d.K_cache, (long long)(d.slot0 + r0 + t) * 4096);
-                    dma_cfg(DMA_GM | DMA_FP16 | highptr(kc), DMA_L2R | DMA_FP32, 0.f);
-                    dma_cfg_2d(32, 256, 2048);
-                    dma_o_2d(lowptr(kc), (v16f32 *)(l2r_base + t * 512), 512);
+                if (d.K_cache) {
+                    for (int t = 0; t < 4; ++t) {
+                        auto kc = gptr_f16(d.K_cache, (long long)(d.slot0 + r0 + t) * 4096);
+                        dma_cfg(DMA_GM | DMA_FP16 | highptr(kc), DMA_L2R | DMA_FP32, 0.f);
+                        dma_cfg_2d(32, 256, 2048);
+                        dma_o_2d(lowptr(kc), (v16f32 *)(l2r_base + t * 512), 512);
+                    }
                 }
             } else if (grp == 2) {
                 auto vc = gptr_f16(d.V_cache, (long long)(d.slot0 + r0) * 4096);
