@@ -2,6 +2,8 @@
 
 2026-12-22。worktree `k200-pp1pd-1500-lib` の差分 (`4a2fdc5` 基点) を確認し、`main` に統合した。ライブラリは 0.7.20。検証ログは `results/k200-v7-fast-20261222.mbYdDs/` に保存した。
 
+> 2026-12-23 追記: 0.7.21 で wave60 Q4 GEMV/GU に SM2LM バックオフを追加し、TG50/PG50/TG100 のストレスが完走した。詳細は `docs/pp1pd-1500-tg-timeout-fix-report.ja.md`。
+
 ## 変更概要
 
 - 新しい `kunlun-v7-wave60-dequant-ppw8-cdnn` カーネルを追加。V7 wave60 から PPW8 への dequant を CDNN で行い、専用 XPU ストリーム (`stream_cdnn`) で **次層の Wq/Wk** と WV の先頭 wave を現層の計算と並列に prefetch する。

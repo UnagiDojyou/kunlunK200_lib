@@ -4,6 +4,8 @@
 
 > 2026-12-22 追記: 0.7.20 で V7 prefill を高速化したが、この文書のランダム TG タイムアウト問題は未解決のまま。詳細は `docs/pp1pd-1500-v7-prefill-review.ja.md`。
 
+> 2026-12-23 追記: 0.7.21 で wave60 Q4 GEMV/GU に SM2LM バックオフを追加し、TG 単独 50 回、PP/TG 50 回、TG 単独 100 回のストレスを完走した。残りの M1/FFN カーネルおよび PP の直接 SM2LM サイトは未適用。詳細は `docs/pp1pd-1500-tg-timeout-fix-report.ja.md`。
+
 ## 変更概要
 
 - `kunlun-lmhead-w8-lf`, `kunlun-w8-pp-gemm`, `kunlun-w8-pp-gu-swiglu`, `kunlun-w4-pp-gemm`, `kunlun-w4-pp-gu-swiglu` の `sm2lm_off` に、依存整数除算によるバックオフ (約 20-30 サイクル) を追加。K200 SDNN SM クロスバーのライブロック対策としている。

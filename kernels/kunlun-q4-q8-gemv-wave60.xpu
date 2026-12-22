@@ -4,6 +4,9 @@ static inline __device__ void lm2sm_off(const void* srcptr, unsigned int sm_off,
     __asm__ volatile("s_lm2sm %0, %1, 0(%2) \t\n mfence" :: "r"(size), "r"(srcptr), "r"(sm_off) : "memory");
 }
 static inline __device__ void sm2lm_off(unsigned int sm_off, void* dstptr, int size) {
+    // Dependent int div backoff (~12-15 cycles, branchless) prevents K200 SDNN SM crossbar livelock under multi-core polling.
+    int _t;
+    __asm__ __volatile__("addi %0, zero, 12345\n\tdiv %0, %0, %0\n\tadd %0, %0, zero" : "=&r"(_t) :: "memory");
     __asm__ volatile("l_sm2lm %0, %1, 0(%2) \t\n mfence" :: "r"(size), "r"(dstptr), "r"(sm_off) : "memory");
 }
 

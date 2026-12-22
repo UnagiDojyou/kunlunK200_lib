@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(KunlunK200 VERSION 0.7.20 LANGUAGES CXX)
+project(KunlunK200 VERSION 0.7.21 LANGUAGES CXX)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)

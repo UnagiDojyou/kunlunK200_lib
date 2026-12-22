@@ -210,3 +210,12 @@ a fast path, and RoPE cos/sin tables are cached. Default V7 PP512 improves from
 about 1188 to about 1470 tok/s with unchanged PPL/logits. The library version
 is 0.7.20. Known issue: the random TG timeout from 0.7.19 remains; see the
 [V7 prefill review](docs/pp1pd-1500-v7-prefill-review.ja.md).
+
+### 0.7.21
+
+Adds a single-division SM2LM backoff to the wave60 Q4 GEMV and GU kernels used
+by the default single-PD M=1 decode path. TG-only 50-repetition, PG 50-repetition
+and TG-only 100-repetition stress complete without a timeout; PPL/logits and
+verify results are unchanged. The library version is 0.7.21. Other M1/FFN and
+PP kernels still lack the backoff; see the
+[TG timeout fix report](docs/pp1pd-1500-tg-timeout-fix-report.ja.md).
