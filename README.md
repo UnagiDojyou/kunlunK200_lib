@@ -190,3 +190,13 @@ scale cache generation-aware, waits for previous device work, and adds missing
 wait/check pairs around pos/kv-slot host reads. The library version is 0.7.18.
 See the [PP layout review](docs/pp1pd-1500-layout-review.ja.md) and
 [fix report](docs/pp1pd-1500-layout-fix-report.ja.md).
+
+### 0.7.19
+
+Adds stateless scratch Flash-Attention for V7 prefill at `pos == 0` (no
+persistent KV shadow; restores PP512 to about 1188 tok/s) and adds `sm2lm_off`
+backoff to the Q6 lm_head and PP W8/W4 GEMM/GU kernels to reduce K200 SDNN SM
+crossbar livelock. The library version is 0.7.19. Known issue: a 50-repetition
+generation stress still hit a PD0 kernel timeout at TG run 36/50 and TG-only
+run 41/50; the backoff is not yet applied to all M1/PP SM2LM polling sites. See
+the [PP/TG stability review](docs/pp1pd-1500-pptg-stability-review.ja.md).

@@ -20,7 +20,9 @@ static inline __device__ void lm2sm_off(const void *lm, unsigned int sm_off, int
     __asm__ __volatile__("" ::: "memory");
 }
 static inline __device__ void sm2lm_off(unsigned int sm_off, void *lm, int bytes) {
-    __asm__ __volatile__("" ::: "memory");
+    // Dependent int div backoff (~20-30 cycles, 16 B, branchless) prevents K200 SDNN SM crossbar livelock under 8-core tight polling.
+    int _t;
+    __asm__ __volatile__("addi %0, zero, 12345\n\tdiv %0, %0, %0\n\tdiv %0, %0, %0\n\tadd %0, %0, zero" : "=&r"(_t) :: "memory");
     SM2LM((const void *)(unsigned long)sm_off, lm, bytes);
     __asm__ __volatile__("" ::: "memory");
 }

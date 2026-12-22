@@ -2,6 +2,8 @@
 
 2026-12-21。`pp1pd-1500-layout-review.ja.md` の項目 2, 4, 8 を修正し、V7 統一レイアウトを既定にした。検証ログは `results/k200-pp1pd-layout-20261221.hOy1pp/` に保存した。
 
+> 2026-12-22 追記: 0.7.19 で V7 の scratch FA と SM2LM バックオフを追加したが、50 回ストレスで TG タイムアウトが再現した。詳細は `docs/pp1pd-1500-pptg-stability-review.ja.md`。
+
 ## 既定経路
 
 - `KUNLUN_PP_W4` と `KUNLUN_PP_W8` の既定を **0** に変更した。未設定時は V7 wave60 レイアウトを使い、PP prefill は V7 重みをオンデマンドで PPW8 へ変換する。単一PD M=1 decode 融合経路（V7 要求）が既定で使われる。

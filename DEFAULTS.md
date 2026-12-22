@@ -71,8 +71,10 @@ PP W4 selects name-based subsets (`KUNLUN_PP_W4_MODE`, `KUNLUN_PP_W4_PROJS`,
 `KUNLUN_PP_W4_MIN_L`, `KUNLUN_PP_W4_MAX_L`, `KUNLUN_PP_W4_MAX_NMSE`) and can
 fall back to an extra W8 buffer per matrix. PP W8/W4 weights have no diagnostic
 activation view and are rejected by the pair and row-gather paths.
-`KUNLUN_PP_FA=0` disables the persistent 256 MB FP16 KV shadow; V7 layers do
-not use that shadow even when it is enabled. `KUNLUN_PP_FAST` and
+`KUNLUN_PP_FA=0` disables Flash-Attention for the PP path. V7 layers at
+`pos0 == 0` use a stateless per-layer scratch FA (no persistent 256 MB shadow);
+V7 at `pos0 > 0` uses the non-persistent fallback. The persistent 256 MB FP16
+KV shadow is allocated and used only for PP W8/W4 layers. `KUNLUN_PP_FAST` and
 `KUNLUN_PP_DEBUG` are read by the llama.cpp backend.
 The PP W8/W4 layout is selected by shape and tensor name, not by whether the
 single-PD prefill fast path will actually be used.

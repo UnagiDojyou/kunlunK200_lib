@@ -443,17 +443,24 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         void * scores_ptr = ws.scores->data();
 
         // Check On-Chip SDNN Flash-Attention eligibility for this chunk!
-        bool use_fa = !any_v7 && ws.persist_ready && ((mc & 63) == 0) && ((pos0 & 63) == 0) &&
-                      (S <= PPPrefillWorkspace::Impl::kPersistSCap) &&
-                      (slot0 == pos0) && (spec.n_layers <= PPPrefillWorkspace::Impl::kPersistMaxLayers);
-        if (use_fa && pos0 > 0) {
+        const char * fa_env = std::getenv("KUNLUN_PP_FA");
+        const bool fa_enabled = !(fa_env && std::strcmp(fa_env, "0") == 0);
+        bool use_persist_fa = !any_v7 && ws.persist_ready && ((mc & 63) == 0) && ((pos0 & 63) == 0) &&
+                              (S <= PPPrefillWorkspace::Impl::kPersistSCap) &&
+                              (slot0 == pos0) && (spec.n_layers <= PPPrefillWorkspace::Impl::kPersistMaxLayers);
+        if (use_persist_fa && pos0 > 0) {
             for (int l = 0; l < spec.n_layers; ++l) {
                 if (ws.persist_kc_ptr[l] != spec.layers[l].k_cache || ws.persist_valid_end[l] != pos0) {
-                    use_fa = false;
+                    use_persist_fa = false;
                     break;
                 }
             }
         }
+        // Stateless single-layer scratch FA for pos0 == 0: reuses ws.k_hsd/v_hsd with zero cross-call state
+        // and zero extra HBM, keeping KV lifecycle safety intact for V7 and non-persistent paths.
+        const bool use_scratch_fa = !use_persist_fa && fa_enabled && (pos0 == 0) && (slot0 == 0) &&
+                                    ((mc & 63) == 0) && (mc <= PPPrefillWorkspace::Impl::kPersistSCap);
+        const bool use_fa = use_persist_fa || use_scratch_fa;
         const int non_persist_s_stride = S;
         // For mc <= 128, Q_hmd FP16 (1 MB) fits in L3 at l3c+6MB; for mc>=256, use ws.q_hmd GM!
         void * fa_q_hmd_ptr = small_m ? (void *)(l3c + 6ULL * 1024 * 1024) : q_hmd_ptr;
@@ -532,8 +539,8 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             }
 
             if (use_fa) {
-                layer_kh[l] = ws.fa_k_layer(l);
-                layer_vh[l] = ws.fa_v_layer(l);
+                layer_kh[l] = use_persist_fa ? ws.fa_k_layer(l) : ws.k_hsd->data();
+                layer_vh[l] = use_persist_fa ? ws.fa_v_layer(l) : ws.v_hsd->data();
                 layer_kv_stride[l] = PPPrefillWorkspace::Impl::kPersistSCap;
                 layer_need_unpk[l] = false;
             } else {
@@ -778,8 +785,12 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                     mark(t_norm);
                 }
 
-                ws.persist_kc_ptr[l] = L.k_cache;
-                ws.persist_valid_end[l] = S;
+                if (use_persist_fa) {
+                    ws.persist_kc_ptr[l] = L.k_cache;
+                    ws.persist_valid_end[l] = S;
+                } else if (l < PPPrefillWorkspace::Impl::kPersistMaxLayers) {
+                    ws.persist_valid_end[l] = 0;
+                }
 
                 // 4+5. On-Chip SDNN Flash-Attention (KQ + Causal Mask + Softmax + PV -> L3 row-major [mc, 4096]!)
                 native_launch(ws.k_fa, {native_arg(d_fa)}, 8);
