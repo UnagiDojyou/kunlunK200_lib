@@ -34,13 +34,13 @@ static __device__ __attribute__((noinline)) float run_rms_or_f16_inline(
     int cid, int cl, int rms_enable,
     _global_ptr_ float *res_out, _global_ptr_ const float *partial,
     _global_ptr_ const float *residual, _global_ptr_ const float *norm_w,
-    _global_ptr_ unsigned char *rms_scratch, float eps)
+    _global_ptr_ unsigned char *rms_scratch, float eps, _global_ptr_ const float *peer)
 {
     _global_ptr_ float  *ss_cl = (_global_ptr_ float  *)(rms_scratch + cl * 64);
     _global_ptr_ int8_t *aq_cl = (_global_ptr_ int8_t *)(rms_scratch + 256 + cl * 4096);
     float out_scale = 1.0f;
 
-    if (rms_enable == 1) {
+    if (rms_enable == 1 || rms_enable == 3) {
         if (cid == 0) {
             xfence_lock(DMAIN_0);
             dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(residual), 0.f);
@@ -54,6 +54,10 @@ static __device__ __attribute__((noinline)) float run_rms_or_f16_inline(
             xfence_lock(DMAIN_1);
             dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(norm_w), 0.f);
             dma_i((float *)0, lowptr(norm_w), 16384);
+            if (peer != nullptr) {
+                dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(peer), 0.f);
+                dma_i((float *)16384, lowptr(peer), 16384);
+            }
             xfence_unlock(DMAIN_1);
         }
         sync();
@@ -65,6 +69,7 @@ static __device__ __attribute__((noinline)) float run_rms_or_f16_inline(
         } else if (cid == 4) {
             xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
             ds_shuffle_coa(256, &((v16f32 *)0)[512][0], (float *)0, DS_L1E);
+            if (peer != nullptr) ds_shuffle_coa(256, &((v16f32 *)0)[768][0], (float *)16384, DS_L1E);
             xfence_unlock(DS_1);
         }
         sync();
@@ -75,6 +80,7 @@ static __device__ __attribute__((noinline)) float run_rms_or_f16_inline(
                 xfence_lock(EW);
                 ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
                 ew_cfg_coeff_scalar(1.f, 1.f, 0.f); ew_cfg_stream_size(256);
+                if (peer != nullptr) { ew_dsmadd(vp, vp, vt, EW_L1E); xfence(); }
                 ew_dsmadd(vr, vr, vp, EW_L1E);
                 xfence();
                 if (do_res) {
@@ -321,6 +327,29 @@ static __device__ __attribute__((noinline)) void run_wave60(
             v16f32 *e0 = &((v16f32 *)0)[l1e_base + 0], *e1 = &((v16f32 *)0)[l1e_base + 64];
             v32i8 *w0p = &((v32i8 *)0)[l1w_base + 0], *w1p = &((v32i8 *)0)[l1w_base + 960];
 
+#ifdef KUNLUN_TP_BLOCK_SCALES
+            mm_cfg_basic_int8(32, 1, 128); mm_cfg_dequant_scale(1.0f);
+            for (int b = 0; b + 4 <= cA; b += 4) {
+                int k0 = kb0 + b;
+                mm_cfg_dequant_scale(lm_as[k0+0]); mm_int4(&e0[b+0], &((v32i8 *)0)[(k0+0)*32], &w0p[(b+0)*16], MAC_INT8_D8W4); mm_int4(&e1[b+0], &((v32i8 *)0)[(k0+0)*32], &w1p[(b+0)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_as[k0+1]); mm_int4(&e0[b+1], &((v32i8 *)0)[(k0+1)*32], &w0p[(b+1)*16], MAC_INT8_D8W4); mm_int4(&e1[b+1], &((v32i8 *)0)[(k0+1)*32], &w1p[(b+1)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_as[k0+2]); mm_int4(&e0[b+2], &((v32i8 *)0)[(k0+2)*32], &w0p[(b+2)*16], MAC_INT8_D8W4); mm_int4(&e1[b+2], &((v32i8 *)0)[(k0+2)*32], &w1p[(b+2)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_as[k0+3]); mm_int4(&e0[b+3], &((v32i8 *)0)[(k0+3)*32], &w0p[(b+3)*16], MAC_INT8_D8W4); mm_int4(&e1[b+3], &((v32i8 *)0)[(k0+3)*32], &w1p[(b+3)*16], MAC_INT8_D8W4);
+            }
+            for (int b = (cA & ~3); b < cA; ++b) {
+                int k0 = kb0 + b; mm_cfg_dequant_scale(lm_as[k0]); mm_int4(&e0[b], &((v32i8 *)0)[k0*32], &w0p[b*16], MAC_INT8_D8W4); mm_int4(&e1[b], &((v32i8 *)0)[k0*32], &w1p[b*16], MAC_INT8_D8W4);
+            }
+            for (int b2 = 0; b2 + 4 <= cB; b2 += 4) {
+                int o = cA + b2;
+                mm_cfg_dequant_scale(lm_as[b2+0]); mm_int4(&e0[o+0], &((v32i8 *)0)[(b2+0)*32], &w0p[(o+0)*16], MAC_INT8_D8W4); mm_int4(&e1[o+0], &((v32i8 *)0)[(b2+0)*32], &w1p[(o+0)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_as[b2+1]); mm_int4(&e0[o+1], &((v32i8 *)0)[(b2+1)*32], &w0p[(o+1)*16], MAC_INT8_D8W4); mm_int4(&e1[o+1], &((v32i8 *)0)[(b2+1)*32], &w1p[(o+1)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_as[b2+2]); mm_int4(&e0[o+2], &((v32i8 *)0)[(b2+2)*32], &w0p[(o+2)*16], MAC_INT8_D8W4); mm_int4(&e1[o+2], &((v32i8 *)0)[(b2+2)*32], &w1p[(o+2)*16], MAC_INT8_D8W4);
+                mm_cfg_dequant_scale(lm_as[b2+3]); mm_int4(&e0[o+3], &((v32i8 *)0)[(b2+3)*32], &w0p[(o+3)*16], MAC_INT8_D8W4); mm_int4(&e1[o+3], &((v32i8 *)0)[(b2+3)*32], &w1p[(o+3)*16], MAC_INT8_D8W4);
+            }
+            for (int b2 = (cB & ~3); b2 < cB; ++b2) {
+                int o = cA + b2; mm_cfg_dequant_scale(lm_as[b2]); mm_int4(&e0[o], &((v32i8 *)0)[b2*32], &w0p[o*16], MAC_INT8_D8W4); mm_int4(&e1[o], &((v32i8 *)0)[b2*32], &w1p[o*16], MAC_INT8_D8W4);
+            }
+#else
             mm_cfg_basic_int8(32, 1, 128); mm_cfg_dequant_scale(1.0f);
             for (int b = 0; b + 4 <= cA; b += 4) {
                 int k0 = kb0 + b;
@@ -342,6 +371,7 @@ static __device__ __attribute__((noinline)) void run_wave60(
             for (int b2 = (cB & ~3); b2 < cB; ++b2) {
                 int o = cA + b2; mm_int4(&e0[o], &((v32i8 *)0)[b2*32], &w0p[o*16], MAC_INT8_D8W4); mm_int4(&e1[o], &((v32i8 *)0)[b2*32], &w1p[o*16], MAC_INT8_D8W4);
             }
+#endif
             v16f32 *s0 = &((v16f32 *)0)[l1e_base + 256], *s1 = &((v16f32 *)0)[l1e_base + 320];
             v32i8 *sw0 = &((v32i8 *)0)[l1w_base + 1920], *sw1 = &((v32i8 *)0)[l1w_base + 1984];
             mm_cfg_basic_int8(32, 16, 128); mm_cfg_dequant_scale(1.0f / 8.0f);
@@ -362,7 +392,7 @@ static __device__ __attribute__((noinline)) void run_wave60(
         xfence_lock(EW);
         ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
         v16f32 *acc = &((v16f32 *)0)[2560], *tmpv = &((v16f32 *)0)[(act_s_groups > 1) ? 2640 : 2564];
-        const int grp_blks = (act_s_groups > 1) ? (kb / act_s_groups) : kb;
+        const int grp_blks = (act_s_groups > 1) ? (kb == 172 ? 44 : kb / act_s_groups) : kb;
         int mac_seen = -1, out_seen = -1, mat = 0, w = 0, lt = 0, kb0 = 0, tile_out_cnt = 0, l1e_slot = 0, ewf_cnt = 0;
         for (int s = 0; s < total_steps; ++s) {
             const int rem = total_blks - w * 60, cnt = (rem > 60) ? 60 : rem;
@@ -473,14 +503,19 @@ static __device__ __attribute__((noinline)) void run_wave60(
             const int finishes = (kb0 + cnt >= kb) ? 1 : 0;
             if (finishes) {
                 while (ew_seen < s) { sm2lm_off(320u, tmp, 32); ew_seen = tmp[0]; }
-                const int out_slot = tile_out_cnt & 15, gtile = lt * 4 + cl;
+#ifdef KUNLUN_TP_BLOCK_SCALES
+                const bool padded_gu = my_tiles==22;
+#else
+                const bool padded_gu = false;
+#endif
+                const int out_slot = tile_out_cnt & 15, gtile = padded_gu ? cl * 22 + lt : lt * 4 + cl;
                 xfence_lock(RS); rs_row_cfg_stride(1, 1); rs_row_cfg_loop(4);
                 rs_row_batch(&((v16f32 *)0)[out_slot * 4][0], &((v16f32 *)0)[out_slot * 4][0], NBANKS);
                 xfence_unlock(RS);
                 xfence_lock(DMAOUT);
                 auto yp = gptr_f32(mats[mat].y, (long long)gtile * 64LL);
                 dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
-                dma_o(lowptr(yp), (v16f32 *)(out_slot * 256), 256);
+                if (!padded_gu || gtile < 86) dma_o(lowptr(yp), (v16f32 *)(out_slot * 256), 256);
                 xfence_unlock(DMAOUT);
                 out_v[0] = tile_out_cnt; lm2sm_off(out_v, 384u, 32);
                 tile_out_cnt++;
@@ -514,8 +549,14 @@ __global__ void kunlun_q4_q8_gemv_wave60(_global_ptr_ const Wave60Cfg *cfg_gm, _
             sync();
             GM2LM(cfg2_gm, &cfg, sizeof(Wave60Cfg));
         }
-    const int nt = cfg.n_per_mat / 64, my_tiles = nt / 4, kb = cfg.k_val / 32;
+    const int nt = cfg.n_per_mat / 64, my_tiles = (nt+3) / 4, kb = cfg.k_val / 32;
+#ifdef KUNLUN_TP_BLOCK_SCALES
+    __local__ __attribute__((aligned(64))) float lm_as[176];
+    lm_as[0] = 1.f;
+    if (cid == 2) GM2LM((_global_ptr_ const float *)cfg.act_s4, lm_as, kb * 4);
+#else
     __local__ __attribute__((aligned(64))) float lm_as[16];
+#endif
     _global_ptr_ const int8_t *act_q = (_global_ptr_ const int8_t *)cfg.act_q;
 
     if (cfg.rms_enable != 0) {
@@ -523,7 +564,8 @@ __global__ void kunlun_q4_q8_gemv_wave60(_global_ptr_ const Wave60Cfg *cfg_gm, _
             cid, cl, cfg.rms_enable,
             (_global_ptr_ float *)cfg.res_out, (_global_ptr_ const float *)cfg.partial,
             (_global_ptr_ const float *)cfg.residual, (_global_ptr_ const float *)cfg.norm_w,
-            (_global_ptr_ unsigned char *)cfg.rms_scratch, cfg.eps);
+            (_global_ptr_ unsigned char *)cfg.rms_scratch, cfg.eps,
+            cfg.rms_enable == 3 ? (_global_ptr_ const float *)cfg.act_s4 : nullptr);
         if (cid == 5) lm_as[0] = sc;
         act_q = (_global_ptr_ const int8_t *)(cfg.rms_scratch + 256ULL + (uint64_t)cl * 4096ULL);
     }
@@ -549,7 +591,7 @@ __global__ void kunlun_q4_q8_gemv_wave60(_global_ptr_ const Wave60Cfg *cfg_gm, _
         lm2sm_off(initv, 128u, 32); lm2sm_off(init2, 192u, 32);
         lm2sm_off(initv, 256u, 32); lm2sm_off(initv, 320u, 32); lm2sm_off(initv, 384u, 32);
     } else if (cid == 5 && cfg.rms_enable == 0) {
-        if (act_s4 != nullptr) {
+        if (act_s4 != nullptr && cfg.act_s_groups != 0) {
             if (cfg.act_s_groups > 1) {
                 __local__ __attribute__((aligned(64))) float tmp_as[64];
                 GM2LM(act_s4, tmp_as, 256);

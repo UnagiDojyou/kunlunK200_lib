@@ -1,4 +1,7 @@
 #include <thread>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #include <kunlun/k200.h>
 #include <xpu/runtime.h>
 #include <xpu/xdnn.h>

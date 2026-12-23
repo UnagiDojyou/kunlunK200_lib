@@ -593,6 +593,7 @@ public:
     struct Impl;
     Impl * impl_;
 };
+bool m1_1pd_ffn_ready(const CommonQ4Weight & g, const CommonQ4Weight & u, const CommonQ4Weight & d);
 bool m1_v7_weight_ready(const CommonQ4Weight & w, bool * super96 = nullptr);
 void * m1_peer_recv_buffer(M1DecodeWorkspace & ws, int id);
 void * m1_gate_buf(M1DecodeWorkspace & ws, int id, int which);
@@ -688,6 +689,21 @@ struct PPPrefillRunSpec {
     float final_eps = 1e-5f;
     void * final_norm_out = nullptr;
     void * last_res_out = nullptr;
+};
+
+class TPV7Prefill {
+    struct Impl;
+    Impl *impl_;
+public:
+    TPV7Prefill();
+    ~TPV7Prefill();
+    TPV7Prefill(const TPV7Prefill&)=delete;
+    TPV7Prefill& operator=(const TPV7Prefill&)=delete;
+    void prepare(int device);
+    void attention(int device,void *out,const void *x,int rows,const CommonQ4Weight **weights,
+                   void *k_cache,void *v_cache,float scale,const CommonQ4Weight *wo);
+    void *receive(int device);
+    void run(int device,void *y,const void *x,int rows,const CommonQ4Weight &weight,const CommonQ4Weight *up=nullptr);
 };
 
 class PPPrefillWorkspace {

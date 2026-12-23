@@ -6,6 +6,7 @@
 __global__ void kunlun_pp_neox_to_norm_f16(
     unsigned short *k_cache, const unsigned short *k_hsd, int slot0, int pos0, int M, int do_perm)
 {
+    const int heads = do_perm == 2 ? 16 : 32;
     const int tid = cluster_id() * core_num() + core_id();
     const int step = cluster_num() * core_num();
     __local__ __attribute__((aligned(64))) unsigned int in32[1024];
@@ -14,11 +15,11 @@ __global__ void kunlun_pp_neox_to_norm_f16(
     const unsigned int hi_mask = 0xFFFF0000u;
 
     for (int t = tid; t < M; t += step) {
-        _global_ptr_ unsigned short *row = k_cache + (long long)(slot0 + t) * 4096LL;
+        _global_ptr_ unsigned short *row = k_cache + (long long)(slot0 + t) * (heads * 128LL);
         const int kp = pos0 + t;
         const int kb = kp >> 6;
         const int kr = kp & 63;
-        for (int h = 0; h < 32; h += 16) {
+        for (int h = 0; h < heads; h += 16) {
             if (k_hsd != nullptr) {
                 for (int hh = 0; hh < 16; ++hh) {
                     _global_ptr_ const unsigned short *src =

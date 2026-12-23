@@ -1,3 +1,14 @@
+// The Wave60 GEMV and GU use L1E[2048..3071] as scratch. Share
+// the persistent sigmoid LUT with GU, away from the attention mask.
+#ifdef KUNLUN_TP_W60_FA
+#define FA_K_OFFSET 3072
+#define FA_B_OFFSET 3584
+#define FA_MASK_OFFSET 2048
+#else
+#define FA_K_OFFSET 2048
+#define FA_B_OFFSET 2560
+#define FA_MASK_OFFSET 3072
+#endif
 #include "xpu/kernel/sdcdnn_header.h"
 
 static inline __device__ void lm2sm_off(const void* srcptr, unsigned int sm_off, int size) {
@@ -48,19 +59,19 @@ __global__ void kunlun_m1_flash_attn_fused(
         sync();
         if (cid == 3) {
             xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(16); ds_shuffle_cfg_blkx(16);
-            ds_shuffle_coa(512, &((v16f32 *)0)[2048][0], (float *)0, DS_L1E);
+            ds_shuffle_coa(512, &((v16f32 *)0)[FA_K_OFFSET][0], (float *)0, DS_L1E);
             xfence_unlock(DS_0);
         } else if (cid == 4) {
             xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(16); ds_shuffle_cfg_blkx(16);
-            ds_shuffle_coa(512, &((v16f32 *)0)[2560][0], (float *)0, DS_L1E);
+            ds_shuffle_coa(512, &((v16f32 *)0)[FA_B_OFFSET][0], (float *)0, DS_L1E);
             xfence_unlock(DS_1);
         }
         sync();
         if (cid == 5) {
             xfence_lock(EW);
             ew_cfg_ewtable_type(EW_TABLE_TANH_SIGMOID, EW_TABLE_ACCURACY_32, EW_TANH_TABLE);
-            ew_cfg_k_table(&((v16f32 *)0)[2048]);
-            ew_cfg_b_table(&((v16f32 *)0)[2560]);
+            ew_cfg_k_table(&((v16f32 *)0)[FA_K_OFFSET]);
+            ew_cfg_b_table(&((v16f32 *)0)[FA_B_OFFSET]);
             xfence_unlock(EW);
         }
         sync();
@@ -106,7 +117,7 @@ __global__ void kunlun_m1_flash_attn_fused(
                     ds_shuffle_batch(&((v16i16 *)0)[kh * 128][0], (short *)0 + kh * 128, 128, DS_L1D);
                 }
                 ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16);
-                ds_shuffle_coa(2, &((v16f32 *)0)[3072][0], (float *)4096, DS_L1E);
+                ds_shuffle_coa(2, &((v16f32 *)0)[FA_MASK_OFFSET][0], (float *)4096, DS_L1E);
                 held = 1;
             } else if (cid == 1 && step < nchunks) {
                 int s0 = step * 64, kk = s_aligned - s0; if (kk > 64) kk = 64;
@@ -184,7 +195,7 @@ __global__ void kunlun_m1_flash_attn_fused(
                 // Single-core EW -> RS -> DMAOUT -> GM2LM -> EW -> RS -> DMAOUT with ZERO syncs!
                 v16f32 *vp = (v16f32 *)0 + 256;
                 v16f32 *vq = (v16f32 *)0 + 320;
-                v16f32 *vmask = (v16f32 *)0 + 3072;
+                v16f32 *vmask = (v16f32 *)0 + FA_MASK_OFFSET;
                 xfence_lock(EW);
                 ew_cfg_col_size(16);
                 for (int kh = 0; kh < 4; ++kh) {

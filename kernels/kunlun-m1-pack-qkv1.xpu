@@ -1,0 +1,47 @@
+#include "xpu/kernel/cluster_header.h"
+
+// Merge three V7 K=4096 N=4096 projections. A destination wave can span
+// multiple source waves, including a short wave at a matrix boundary.
+// One worker owns one bank and its packed scale bytes, avoiding partial writes.
+__global__ void kunlun_pack_qkv1(int8_t *dst, float *ws,
+        const int8_t *q, const int8_t *k, const int8_t *v,
+        const float *sq, const float *sk, const float *sv) {
+    __local__ __attribute__((aligned(64))) int8_t data[1920], scale[128], packed[128];
+    const int tid = cluster_id() * core_num() + core_id();
+    const int stride = cluster_num() * core_num();
+    if (tid < 48) {
+        const int m = (tid >> 2) % 3;
+        auto src = m == 0 ? sq : m == 1 ? sk : sv;
+        GM2LM(src + (tid / 12) * 1024 + (tid & 3) * 256, data, 1024);
+        LM2GM(data, ws + tid * 256, 1024);
+    }
+    for (int job = tid; job < 103 * 8 * 16; job += stride) {
+        const int wave = job >> 7, port = (job >> 4) & 7, bank = job & 15;
+        const int count = wave == 102 ? 24 : 60;
+        auto out = dst + (job >> 4) * 32768;
+        for (int i = 0; i < 128; ++i) packed[i] = 0;
+        int done = 0;
+        while (done < count) {
+            int block = wave * 60 + done;
+            int m = block >> 11, src_block = block & 2047;
+            int src_wave = src_block / 60, offset = src_block % 60;
+            int len = src_wave == 34 ? 8 : 60;
+            int take = len - offset;
+            if (take > count - done) take = count - done;
+            auto src = (m == 0 ? q : m == 1 ? k : v) + (src_wave * 8 + port) * 32768;
+            GM2LM(src + (bank * len + offset) * 32, data + done * 32, take * 32);
+            const int bytes = len == 60 ? 128 : 64;
+            GM2LM(src + len * 512 + bank * bytes, scale, bytes);
+            for (int i = 0; i < take; ++i) {
+                int a = offset + i, b = done + i;
+                a += a & ~15; b += b & ~15;
+                packed[b] = scale[a];
+                packed[b + 16] = scale[a + 16];
+            }
+            done += take;
+        }
+        LM2GM(data, out + bank * count * 32, count * 32);
+        const int bytes = count == 60 ? 128 : 64;
+        LM2GM(packed, out + count * 512 + bank * bytes, bytes);
+    }
+}

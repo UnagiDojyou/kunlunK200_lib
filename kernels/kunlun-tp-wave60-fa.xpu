@@ -1,0 +1,2 @@
+#define KUNLUN_TP_W60_FA
+#include "kunlun-m1-flash-attn-fused.xpu"

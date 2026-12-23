@@ -1,0 +1,179 @@
+#include "xpu/kernel/sdcdnn_header.h"
+#define NBANKS 16
+struct PPRopeKVF16Desc {
+    uint64_t Q_in, K_in, V_in, cos_tab, sin_tab;
+    uint64_t Q_hmd, K_hsd, V_htd, K_cache, V_cache;
+    int32_t  M, S_cap, pos0, slot0, ld_qkv;
+};
+static inline __device__ _global_ptr_ const float *gptr_cf32(uint64_t base, long long elem_off) {
+    return (_global_ptr_ const float *)(base + ((unsigned long long)elem_off << 2));
+}
+static inline __device__ _global_ptr_ uint16_t *gptr_f16(uint64_t base, long long elem_off) {
+    return (_global_ptr_ uint16_t *)(base + ((unsigned long long)elem_off << 1));
+}
+__global__ void kunlun_tp_rope_kv_f16(const void *desc_g) {
+    __local__ __attribute__((aligned(64))) PPRopeKVF16Desc d;
+    GM2LM((_global_ptr_ const void *)desc_g, &d, sizeof(d));
+    const int cid = core_id(), cl = cluster_id(), M = d.M, n_grp = M >> 2, ld_qkv = (d.ld_qkv > 0) ? d.ld_qkv : 2048;
+    const int my_g = (n_grp > cl) ? (((n_grp - 1 - cl) >> 2) + 1) : 0;
+    if (my_g == 0) return;
+    const int my_eng = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==3)?DS_0 : (cid==4)?DS_1 :
+                       (cid==5)?EW : (cid==6)?RS : (cid==7)?DMAOUT : -1;
+    // 4 steps per 4-token group: 0=Q, 1=K, 2=V_cache(16KB 1D), 3=V_htd(128x128B 2D, reuses V in L2E!)
+    const int total = my_g * 4;
+    int held = 0;
+    for (int st = 0; st < total + 4; ++st) {
+        if (held) { xfence_unlock(my_eng); held = 0; }
+        sync();
+        if (cid == 0 && st < total) {
+            const int s = st >> 2, grp = st & 3, r0 = (cl + (s << 2)) << 2, b = st & 1;
+            if (grp < 3) {
+                uint64_t src_base = (grp == 0) ? d.Q_in : ((grp == 1) ? d.K_in : d.V_in);
+                auto sp = gptr_cf32(src_base, (long long)r0 * ld_qkv);
+                xfence_lock(DMAIN_0);
+                dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(sp), 0.f);
+                if (ld_qkv == 2048) { dma_i((float *)(b * 32768), lowptr(sp), 16384); }
+                else { dma_cfg_2d(2, 8192, ld_qkv * 4); dma_i_2d((float *)(b * 32768), lowptr(sp), 8192); }
+                if (grp == 0) {
+                    const int sb = s & 1;
+                    auto cp = gptr_cf32(d.cos_tab, (long long)r0 * 64);
+                    auto np = gptr_cf32(d.sin_tab, (long long)r0 * 64);
+                    dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(cp), 0.f);
+                    dma_i((float *)(65536 + sb * 2048 + 0), lowptr(cp), 1024);
+                    dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(np), 0.f);
+                    dma_i((float *)(65536 + sb * 2048 + 1024), lowptr(np), 1024);
+                }
+                held = 1;
+            }
+        } else if (cid == 1 && st < total) {
+            const int s = st >> 2, grp = st & 3, r0 = (cl + (s << 2)) << 2, b = st & 1;
+            if (grp < 3) {
+                uint64_t src_base = (grp == 0) ? d.Q_in : ((grp == 1) ? d.K_in : d.V_in);
+                auto sp = gptr_cf32(src_base, (long long)(r0 + 2) * ld_qkv);
+                xfence_lock(DMAIN_1);
+                dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(sp), 0.f);
+                if (ld_qkv == 2048) { dma_i((float *)(b * 32768), lowptr(sp), 16384); }
+                else { dma_cfg_2d(2, 8192, ld_qkv * 4); dma_i_2d((float *)(b * 32768), lowptr(sp), 8192); }
+                held = 1;
+            }
+        } else if (cid == 3 && st >= 1 && st <= total) {
+            const int prev = st - 1, s = prev >> 2, grp = prev & 3, b = prev & 1;
+            if (grp < 3) {
+                xfence_lock(DS_0);
+                ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(NBANKS);
+                if (grp < 2) {
+                    // Split into contiguous [hg0_ev(256), hg0_od(256)] across t=0..3!
+                    ds_shuffle_cfg_blkx(128);
+                    for (int t = 0; t < 2; ++t) {
+                        ds_shuffle_batch(&((v16f32 *)0)[b * 1024 +   0 + t * 64][0], (float *)(b * 32768 + t * 8192 +    0), 64, DS_L1E);
+                        ds_shuffle_batch(&((v16f32 *)0)[b * 1024 + 256 + t * 64][0], (float *)(b * 32768 + t * 8192 +  256), 64, DS_L1E);
+                    }
+                } else {
+                    ds_shuffle_cfg_blkx(16);
+                    ds_shuffle_coa(256, &((v16f32 *)0)[b * 1024][0], (float *)(b * 32768), DS_L1E);
+                }
+                if (grp == 0) {
+                    const int sb = s & 1;
+                    // Contiguous cos[t=0..3] at [2560+sb*512 + 0..255], sin[t=0..3] at [2560+sb*512 + 256..511]!
+                    ds_shuffle_cfg_blkx(0);
+                    ds_shuffle_batch(&((v16f32 *)0)[2560 + sb * 512 +   0][0], (float *)(65536 + sb * 2048 +    0), 256, DS_L1E);
+                    ds_shuffle_batch(&((v16f32 *)0)[2560 + sb * 512 + 256][0], (float *)(65536 + sb * 2048 + 1024), 256, DS_L1E);
+                }
+                held = 1;
+            }
+        } else if (cid == 4 && st >= 1 && st <= total) {
+            const int prev = st - 1, grp = prev & 3, b = prev & 1;
+            if (grp < 3) {
+                xfence_lock(DS_1);
+                ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(NBANKS);
+                if (grp < 2) {
+                    ds_shuffle_cfg_blkx(128);
+                    for (int t = 0; t < 2; ++t) {
+                        ds_shuffle_batch(&((v16f32 *)0)[b * 1024 +   0 + (t + 2) * 64][0], (float *)(b * 32768 + t * 8192 +    0), 64, DS_L1E);
+                        ds_shuffle_batch(&((v16f32 *)0)[b * 1024 + 256 + (t + 2) * 64][0], (float *)(b * 32768 + t * 8192 +  256), 64, DS_L1E);
+                    }
+                } else {
+                    ds_shuffle_cfg_blkx(16);
+                    ds_shuffle_coa(256, &((v16f32 *)0)[b * 1024 + 256][0], (float *)(b * 32768), DS_L1E);
+                }
+                held = 1;
+            }
+        } else if (cid == 5 && st >= 2 && st <= total + 1) {
+            const int idx = st - 2, s = idx >> 2, grp = idx & 3, b = idx & 1, sb = s & 1;
+            if (grp < 3) {
+                v16f32 *t0 = &((v16f32 *)0)[2048], *t1 = &((v16f32 *)0)[2304];
+                xfence_lock(EW);
+                ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+                if (grp < 2) {
+                    ew_cfg_stream_size(256);
+                    v16f32 *vc = &((v16f32 *)0)[2560 + sb * 512], *vs = vc + 256;
+                    v16f32 *ev0 = &((v16f32 *)0)[b * 1024], *od0 = ev0 + 256;
+                    ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+                    ew_dsmul(t0, ev0, vc, EW_L1E); ew_dsmul(t1, od0, vs, EW_L1E); xfence();
+                    ew_cfg_coeff_scalar(1.f, -1.f, 0.f);
+                    ew_dsmadd(ev0, t0, t1, EW_L2E);
+                    ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+                    ew_dsmul(t0, ev0, vs, EW_L1E); ew_dsmul(t1, od0, vc, EW_L1E); xfence();
+                    ew_cfg_coeff_scalar(1.f, 1.f, 0.f);
+                    ew_dsmadd(od0, t0, t1, EW_L2E);
+                } else {
+                    ew_cfg_stream_size(512); ew_cfg_coeff_scalar(1.f, 0.f, 0.f);
+                    v16f32 *src = &((v16f32 *)0)[b * 1024];
+                    ew_dsmadd(src, src, src, EW_L2E);
+                }
+                held = 1;
+            }
+        } else if (cid == 6 && st >= 3 && st <= total + 2) {
+            const int idx = st - 3, grp = idx & 3, b = idx & 1;
+            v16f32 *l2r = &((v16f32 *)0)[b * 1024];
+            xfence_lock(RS);
+            if (grp < 2) {
+                v16f32 *l2e = &((v16f32 *)0)[b * 1024];
+                rs_col_cfg_stride(1, 32, 1); rs_col_cfg_loop(16);
+                for (int t = 0; t < 4; ++t) for (int k = 0; k < 4; ++k) {
+                    rs_col_batch(&l2r[  0 + t * 8 + k    ][0], &l2e[  0 + t * 64 + k * 16][0], NBANKS);
+                    rs_col_batch(&l2r[  0 + t * 8 + k + 4][0], &l2e[256 + t * 64 + k * 16][0], NBANKS);
+                }
+            } else if (grp == 2) {
+                v16f32 *l2e = &((v16f32 *)0)[0];
+                rs_row_cfg_stride(1, 1); rs_row_cfg_loop(512);
+                rs_row_batch(&l2r[0][0], &l2e[0][0], NBANKS);
+            } else {
+                v16f32 *l2e = &((v16f32 *)0)[0];
+                rs_row_cfg_stride(1, 4); rs_row_cfg_loop(128);
+                for (int t = 0; t < 4; ++t) rs_row_batch(&l2r[t][0], &l2e[t * 128][0], NBANKS);
+            }
+            held = 1;
+        } else if (cid == 7 && st >= 4 && st <= total + 3) {
+            const int idx = st - 4, s = idx >> 2, grp = idx & 3, r0 = (cl + (s << 2)) << 2, b = idx & 1;
+            const int l2r_base = b * 65536;
+            xfence_lock(DMAOUT);
+            if (grp == 0) {
+                const int qb = r0 >> 6, qr = r0 & 63;
+                auto qp = gptr_f16(d.Q_hmd, ((long long)qb * 32 * 64 + qr) * 128);
+                dma_cfg(DMA_GM | DMA_FP16 | highptr(qp), DMA_L2R | DMA_FP32, 0.f);
+                dma_cfg_2d(16, 64 * 256, 2048);
+                dma_o_2d(lowptr(qp), (v16f32 *)l2r_base, 2048);
+            } else if (grp == 1) {
+                const int kp_pos = d.pos0 + r0;
+                const int kb = kp_pos >> 6, kr = kp_pos & 63;
+                auto kp = gptr_f16(d.K_hsd, ((long long)kb * 32 * 64 + kr) * 128);
+                dma_cfg(DMA_GM | DMA_FP16 | highptr(kp), DMA_L2R | DMA_FP32, 0.f);
+                dma_cfg_2d(16, 64 * 256, 2048);
+                dma_o_2d(lowptr(kp), (v16f32 *)l2r_base, 2048);
+            } else if (grp == 2) {
+                auto vc = gptr_f16(d.V_cache, (long long)(d.slot0 + r0) * 2048);
+                dma_cfg(DMA_GM | DMA_FP16 | highptr(vc), DMA_L2R | DMA_FP32, 0.f);
+                dma_o(lowptr(vc), (v16f32 *)l2r_base, 32768);
+            } else {
+                auto vp = gptr_f16(d.V_htd, (long long)(d.pos0 + r0) * 16);
+                dma_cfg(DMA_GM | DMA_FP16 | highptr(vp), DMA_L2R | DMA_FP32, 0.f);
+                dma_cfg_2d(128, d.S_cap * 32, 256);
+                dma_o_2d(lowptr(vp), (v16f32 *)l2r_base, 256);
+            }
+            held = 1;
+        }
+    }
+    if (held) { xfence_unlock(my_eng); }
+    sync();
+}

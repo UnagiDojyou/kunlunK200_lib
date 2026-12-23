@@ -442,9 +442,9 @@ __global__ void kunlun_pp_flash_attn(const void *desc_gm) {
                     const int idx = st - 11, lh = idx / n_qb, qb = idx - lh * n_qb, b = idx & 1;
                     const int h = h_start + lh, r0 = qb << 4;
                     const int rows = (r0 + 16 <= M) ? 16 : (M - r0);
-                    auto op = gptr_f32(d.O_out, (long long)r0 * 4096 + (long long)h * 128);
+                    auto op = gptr_f32(d.O_out, (long long)r0 * (H * 128) + (long long)h * 128);
                     dma_cfg(DMA_GM | DMA_FP32 | highptr(op), DMA_L2R | DMA_FP32, 0.f);
-                    dma_cfg_2d(rows, 4096 * 4, 512);
+                    dma_cfg_2d(rows, H * 128 * 4, 512);
                     dma_o_2d(lowptr(op), (v16f32 *)((1024 + b * 128) * 64), 512);
                 }
                 held = 1;

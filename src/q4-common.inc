@@ -10,10 +10,14 @@ static bool v7_wave60_enabled() {
 static bool v7_wave60_eligible(int k, int n) {
     const char * vg = std::getenv("KUNLUN_V7_GEMV");
     if (vg && std::strcmp(vg, "0") == 0) return false;
+    const char *tp = std::getenv("KUNLUN_TP_W60");
+    if (tp && std::strcmp(tp,"1")==0 && v7_wave60_enabled() &&
+        ((k == 4096 && (n == 5504 || n == 2048)) ||
+         ((k == 5504 || k == 2048) && n == 4096))) return true;
     return v7_wave60_enabled() && (k == 4096 || k == 11008) && n >= 4096 && n <= 16384 && (n % 256) == 0;
 }
 static size_t v7_wave60_bytes(int k, int n) {
-    const size_t my_tiles = (size_t)(n / 64) / 4;
+    const size_t my_tiles = (size_t)((n + 255) / 256);
     const size_t kb = (size_t)(k / 32);
     const size_t waves = (my_tiles * kb + 59) / 60;
     return waves * 8ULL * 32768ULL;
@@ -363,7 +367,7 @@ static const void * common_legacy_storage(const CommonQ4Weight::Impl & w) {
     if (w.v7_wave60 || w.v7_wave102) {
         const int wblk = w.v7_wave60 ? 60 : 120;
         const size_t slot_sz = w.v7_wave60 ? 32768ULL : 65536ULL;
-        const int my_tiles = nt / 4;
+        const int my_tiles = (nt + 3) / 4;
         const int total_blks = my_tiles * kb;
         const int n_waves = (total_blks + wblk - 1) / wblk;
         std::vector<unsigned char> v7((size_t)n_waves * 8ULL * slot_sz);
@@ -386,6 +390,7 @@ static const void * common_legacy_storage(const CommonQ4Weight::Impl & w) {
                         for (int c = 0; c < 32; ++c) {
                             const int col = gtile * 64 + port * 32 + c;
                             const int bank = c & 15, hi16 = c >> 4;
+                            if (col >= a.n) continue;
                             unsigned char * dst = raw.data() + ((size_t)col * kb + bi) * 18;
                             const int8_t * sb = scales + (size_t)bank * ((size_t)n_sgrp * 64) + (size_t)g * 64;
                             float df = (float)sb[half * 32 + hi16 * 16 + k16] * (ws_host[col] * (1.0f / 8.0f));
@@ -596,7 +601,9 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
                 const int pr = tr & 15;
                 for (int kt = 0; kt < n_k; ++kt) {
                     const size_t sub_idx = (size_t)tile * (size_t)n_k + (size_t)kt;
-                    const size_t base_off = (sub_idx * 8ULL + (size_t)(cl * 2 + port)) * (size_t)(16 * w_k_bytes) + (size_t)pr * (size_t)w_k_bytes;
+                    // Adjacent K tiles share a single DMA per port in M=1.
+                    const size_t paired = (sub_idx / 2 * 8 + cl * 2 + port) * 2 + (sub_idx & 1);
+                    const size_t base_off = paired * (size_t)(16 * w_k_bytes) + (size_t)pr * (size_t)w_k_bytes;
                     const int k0 = kt * k_tile;
                     const int kend = std::min(k0 + k_tile, K);
                     for (int kk = k0; kk < kend; kk += 2) {
@@ -775,7 +782,7 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
         require(upload_sz <= a.payload_bytes);
         std::vector<int8_t> v7buf(upload_sz, 0);
         std::vector<float> ws_cl;
-        const bool w60_contig_cl = use_wave60 && (a.n == 11008);
+        const bool w60_contig_cl = use_wave60 && (a.n == 11008 || a.n == 5504);
         if (use_wave60) {
             std::vector<float> d_rmax(a.n, 0.0f);
             ws.assign(a.n, 0.0f);
@@ -789,13 +796,14 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
                 d_rmax[r] = dm;
                 ws[r] = dm * (8.0f / 127.0f);
             }
-            const int my_tiles = nt / 4;
+            const int my_tiles = (nt + 3) / 4;
             const int total_blks = my_tiles * kb;
             const int n_waves = (total_blks + 59) / 60;
-            ws_cl.assign(a.n, 0.0f);
+            ws_cl.assign(my_tiles * 256, 0.0f);
             for (int cl = 0; cl < 4; ++cl) {
                 for (int lt = 0; lt < my_tiles; ++lt) {
                     const int gtile = w60_contig_cl ? (cl * my_tiles + lt) : (lt * 4 + cl);
+                    if (gtile >= nt) continue;
                     std::memcpy(&ws_cl[(cl * my_tiles + lt) * 64], &ws[gtile * 64], 64 * sizeof(float));
                 }
             }
@@ -816,6 +824,7 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
                             const int g = b >> 5, bk = b & 31, half = bk >> 4, k16 = bk & 15;
                             for (int c = 0; c < 32; ++c) {
                                 const int col = gtile * 64 + port * 32 + c;
+                                if (col >= a.n) continue;
                                 const int bank = c & 15, hi16 = c >> 4;
                                 const unsigned char * blk = src_raw + ((size_t)col * kb + bi) * 18;
                                 float df = q4_h2f((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
@@ -1502,7 +1511,7 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
             void * tmp = s.w8_tmp->data();
             const void * w_v7 = w.storage;
             const void * eye = s.w8_i32->data();
-            int pack_nk = (nt << 16) | (kb << 1) | ((w.v7_wave60 ? w.v7_wave60_contig_cl : w.v7_super96) ? 1 : 0);
+            int pack_nk = ((w.v7_wave60 ? ((nt + 3) & ~3) : nt) << 16) | (kb << 1) | ((w.v7_wave60 ? w.v7_wave60_contig_cl : w.v7_super96) ? 1 : 0);
             if (full_contig_dq) {
                 int pack_all = nt; // tile0=0, n_tiles=nt -> all 4 clusters run 100% in parallel!
                 native_launch(common_program(s, 66, "kunlun-v7-wave60-dequant-w8", true),

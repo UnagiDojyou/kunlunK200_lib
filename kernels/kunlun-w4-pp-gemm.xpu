@@ -171,7 +171,7 @@ __global__ void kunlun_w4_pp_gemm(const W8PPGemmDesc *desc_g, int M_override)
                 const int tile = lsub / n_k;
                 const int kt   = lsub - tile * n_k;
                 const long long sub_idx = (long long)tile * w_tile_stride_kt + (kt_start + kt);
-                const long long w_off = (sub_idx * 8LL + (long long)(cl * 2 + cid)) * (long long)w_half_tile_bytes;
+                const long long w_off = (((sub_idx >> 1) * 8LL + cl * 2 + cid) * 2 + (sub_idx & 1)) * (long long)w_half_tile_bytes;
                 auto wp = gptr_ci8(d.W[mi_base + lm], w_off);
                 dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(wp), 0.f);
                 dma_i((int8_t *)((ns & 3) * 32768), lowptr(wp), w_half_tile_bytes);
@@ -448,7 +448,7 @@ __global__ void kunlun_w4_pp_gemm(const W8PPGemmDesc *desc_g, int M_override)
             const int lm = ns / sub_per_mat, lsub = ns - lm * sub_per_mat;
             const int tile = lsub / n_k, kt = lsub - tile * n_k;
             const long long sub_idx = (long long)tile * w_tile_stride_kt + (kt_start + kt);
-            const long long w_off = (sub_idx * 8LL + (long long)(cl * 2 + cid)) * (long long)w_half_tile_bytes;
+            const long long w_off = (((sub_idx >> 1) * 8LL + cl * 2 + cid) * 2 + (sub_idx & 1)) * (long long)w_half_tile_bytes;
             auto wp = gptr_ci8(d.W[lm], w_off);
             dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(wp), 0.f);
             dma_i((int8_t *)(slot_l2 * 32768), lowptr(wp), w_half_tile_bytes);

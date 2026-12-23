@@ -1,0 +1,2 @@
+#define KUNLUN_TP_BLOCK_SCALES
+#include "kunlun-q4-q8-gemv-wave60.xpu"
