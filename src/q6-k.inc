@@ -99,44 +99,16 @@ static const void * q6_ensure_w8_sdnn_full(const Q6KWeight::Impl & w) {
     return w.w8_sdnn_full->data();
 }
 
-static const void * q6_ensure_w8_sdnn_lf(const Q6KWeight::Impl & w) {
+static const void * q6_ensure_w8_sdnn_lf(const Q6KWeight::Impl & w, Kernel::Impl & kernel) {
     if (w.w8_sdnn_lf_ready && w.w8_sdnn_lf) return w.w8_sdnn_lf->data();
     if (!w.w8_ready || !w.w8_data || w.info.k != 4096 || (w.info.n % 256) != 0) return nullptr;
     const int id = w.info.device, n = w.info.n, k = w.info.k;
-    const int nt = n / 64, my_tiles = nt / 4;
-    std::vector<int8_t> w8((size_t)n * k);
     select(id);
-    check(xpu_memcpy(w8.data(), w.w8_data->data(), w8.size(), XPU_DEVICE_TO_HOST));
-    check(xpu_wait());
-    std::vector<int8_t> pack((size_t)my_tiles * 4ULL * 8ULL * 32768ULL, 0);
-    for (int t = 0; t < nt; ++t) {
-        const int cl = t & 3, ltile = t >> 2;
-        for (int ch = 0; ch < 4; ++ch) {
-            const size_t wave = (size_t)ltile * 4 + ch;
-            for (int h = 0; h < 2; ++h) {
-                int8_t * dst_ch = pack.data() + (wave * 8ULL + (size_t)(cl * 2 + h)) * 32768ULL;
-                for (int sub = 0; sub < 2; ++sub) {
-                    int8_t * dst_sub = dst_ch + (size_t)sub * 16384;
-                    for (int b = 0; b < 16; ++b) {
-                        const int kb = ch * 32 + sub * 16 + b;
-                        for (int bank = 0; bank < 16; ++bank) {
-                            const int r0 = t * 64 + h * 32 + bank;
-                            const int r1 = r0 + 16;
-                            const int8_t * sr0 = w8.data() + (size_t)r0 * k + kb * 32;
-                            const int8_t * sr1 = w8.data() + (size_t)r1 * k + kb * 32;
-                            int8_t * db = dst_sub + (size_t)bank * 1024 + (size_t)b * 64;
-                            std::memcpy(db + 0,  sr0 + 0,  16);
-                            std::memcpy(db + 16, sr1 + 0,  16);
-                            std::memcpy(db + 32, sr0 + 16, 16);
-                            std::memcpy(db + 48, sr1 + 16, 16);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    w.w8_sdnn_lf.reset(new Buffer(id, aligned(pack.size())));
-    check(xpu_memcpy(w.w8_sdnn_lf->data(), pack.data(), pack.size(), XPU_HOST_TO_DEVICE));
+    load_kernel(kernel, "kunlun-q6-pack-lf", id);
+    w.w8_sdnn_lf.reset(new Buffer(id, aligned((size_t)n * k)));
+    void * dst = w.w8_sdnn_lf->data();
+    const void * src = w.w8_data->data();
+    native_launch(kernel, {native_arg(dst), native_arg(src), native_arg(n)}, 16);
     check(xpu_wait());
     w.w8_sdnn_lf_ready = true;
     return w.w8_sdnn_lf->data();

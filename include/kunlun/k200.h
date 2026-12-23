@@ -593,6 +593,7 @@ public:
     struct Impl;
     Impl * impl_;
 };
+bool m1_1pd_ffn_ready(const CommonQ4Weight & g, const CommonQ4Weight & u, const CommonQ4Weight & d);
 bool m1_v7_weight_ready(const CommonQ4Weight & w, bool * super96 = nullptr);
 void * m1_peer_recv_buffer(M1DecodeWorkspace & ws, int id);
 void * m1_gate_buf(M1DecodeWorkspace & ws, int id, int which);

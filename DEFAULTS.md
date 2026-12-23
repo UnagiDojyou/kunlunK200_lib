@@ -25,12 +25,13 @@ The table lists the values used when these environment variables are unset.
 | KUNLUN_PP_FA | 1 |
 | KUNLUN_PP_CDNN_DQ | 1 |
 | KUNLUN_PP_CDNN_KC | 1 |
-| KUNLUN_PP_CDNN_WV | 11 |
+| KUNLUN_PP_CDNN_WV | automatic (0..35) |
 | KUNLUN_PP_M512 | 1 |
 | KUNLUN_PP_STEP_PROFILE | 0 |
 | KUNLUN_PP_FAST (llama.cpp backend) | 1 |
 | KUNLUN_PP_DEBUG (llama.cpp backend) | 0 |
 | KUNLUN_QKV1 | 1 |
+| KUNLUN_M1_FA_1024 | 0 (opt-in) |
 | KUNLUN_WO_PT | 1 |
 | KUNLUN_W60_CHAIN | 1 |
 | KUNLUN_L3_RES | 1 |
@@ -84,9 +85,41 @@ single-PD prefill fast path will actually be used.
 
 For V7 prefill, `KUNLUN_PP_CDNN_DQ` enables the CDNN dequantizer on the
 dedicated prefetch stream, `KUNLUN_PP_CDNN_KC` converts K cache from K_hsd, and
-`KUNLUN_PP_CDNN_WV` sets the WV head-wave split (default 11). These are internal
-performance knobs; the stream is still created when the CDNN kernels are
-disabled.
+`KUNLUN_PP_CDNN_WV` overrides the number of V waves prefetched (0..35).
+With flash attention, chunks of up to 256 tokens prefetch 30 K waves.
+After W4 Gate/Up the prefetch covers 12 K waves, or zero if Down is W4 too.
+Without flash attention it covers all 35 K waves.
+
+For full V7 stacks with CDNN prefetch enabled, chunks of 128 or more
+tokens prefetch the next Q during QKV GEMM. At 256 or more they also
+prefetch the next WO after RoPE. The additional slots are allocated on
+first use and retained for workspace reuse (16 MiB each, at most 32 MiB).
+The paired lookup table adds 9 KiB and requires a matching CDNN binary.
+For 128, 192, 256, 320, 384, 448 and 512 tokens the default V counts
+are 30, 32, 10, 12, 16, 20 and 24, respectively. A 512-token fallback
+chunk without flash attention uses all 35. Shorter chunks and mixed
+stacks use the prior schedule (no V prefetch when K is split, otherwise
+7 or 17 for initial or subsequent 512-token chunks and 11 elsewhere).
+SDNN handles the remaining waves. Both streams synchronize before QKV.
+
+On Linux with the KL1 driver the empty prefetch stream can be recreated
+up to twice if its queue overlaps an existing session. This check handles
+two or three ordered sessions in this process, including a retiring
+context. Unreadable or ambiguous lists leave stream selection unchanged.
+The stream is created even when CDNN prefetch is disabled.
+
+The optional W4 modes `gu_2_28` and `gud_2_28` use W4 for both Gate and Up
+in blocks 2 through 28, with Down included only in the second mode.
+Keep W8 disabled for the remaining V7 weights. With the matching single-PD
+llama.cpp adapter, both modes support fused decode on Llama 2 7B. W4 weights
+are stored in K-tile pairs per port for both prefill and decode. Rebuild the
+host library and kernels together. The Down kernel keeps all four activation
+scales. TP and attention weight validation still use the V7 layout.
+Set `KUNLUN_M1_FA_1024=1` to reuse K storage for V after the KQ product at
+positions 512 through 1023. Use `KUNLUN_QKV1=0` to consume the three V7
+matrices directly and avoid creating a separate packed QKV copy on first use.
+With the default QKV1 setting, both QKV and the W8 LM head are repacked
+on the device when first needed.
 
 ## Two-PD runtime additions in 0.7.13
 

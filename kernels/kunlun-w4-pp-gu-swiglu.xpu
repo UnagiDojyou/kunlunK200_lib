@@ -195,7 +195,7 @@ __global__ void kunlun_w4_pp_gu_swiglu(const W8PPGuDesc *desc_g, int M_override)
                 const int kt   = ns & 1;
                 const int tile = t0 + lt;
                 const long long sub_idx = (long long)tile * 2LL + kt;
-                const long long w_off = (sub_idx * 8LL + (long long)(cl * 2 + cid)) * (long long)w_half_tile_bytes;
+                const long long w_off = (((sub_idx >> 1) * 8LL + cl * 2 + cid) * 2 + (sub_idx & 1)) * (long long)w_half_tile_bytes;
                 auto wp = gptr_ci8(ph == 0 ? d.W_g : d.W_u, w_off);
                 dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(wp), 0.f);
                 dma_i((int8_t *)((ns & 3) * 32768), lowptr(wp), w_half_tile_bytes);
@@ -520,7 +520,7 @@ __global__ void kunlun_w4_pp_gu_swiglu(const W8PPGuDesc *desc_g, int M_override)
         auto enq = [&](int ns) {
             const int lt = ns >> 2, ph = (ns >> 1) & 1, kt = ns & 1;
             const long long sub_idx = (long long)lt * 2LL + kt;
-            const long long w_off = (sub_idx * 8LL + (long long)(cl * 2 + cid)) * (long long)w_half_tile_bytes;
+            const long long w_off = (((sub_idx >> 1) * 8LL + cl * 2 + cid) * 2 + (sub_idx & 1)) * (long long)w_half_tile_bytes;
             auto wp = gptr_ci8(ph == 0 ? d.W_g : d.W_u, w_off);
             dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(wp), 0.f);
             dma_i((int8_t *)(slot_l2 * 32768), lowptr(wp), w_half_tile_bytes);

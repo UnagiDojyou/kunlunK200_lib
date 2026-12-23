@@ -1,0 +1,104 @@
+#include "pp4-m1-stream.h"
+struct Wave60Cfg {
+    uint64_t y[3], w[3], ws[3];
+    uint64_t act_q, act_s4, i16_ident, tags;
+    // Optional inline RMSNorm (rms_enable==1) or FP16->INT8 quant (rms_enable==2)
+    uint64_t res_out, partial, residual, norm_w, rms_scratch;
+    float    eps;
+    int32_t  n_per_mat, k_val, nmat, act_s_groups, rms_enable;
+};
+
+// Each step contains two 1856-wide tiles. Split at each 2752-value
+// activation group boundary so the four independent scales are preserved.
+static __device__ __attribute__((noinline)) void down_mac() {
+    __local__ __attribute__((aligned(64))) int32_t fbuf[48], mac_v[16];
+    xfence_lock(MAC); mm_cfg_stride(1); mm_cfg_dequant_scale(1.f);
+    int seen = -1;
+    for (int t = 0; t < 32; ++t) {
+        v16f32 *out = &((v16f32 *)0)[2*t];
+        for (int j = 0; j < 3; ++j) {
+            int s = t*3 + j;
+            while (seen < s) {
+                sm2lm_off(64u, fbuf, 160);
+                seen = fbuf[0] < fbuf[32] ? fbuf[0] : fbuf[32];
+            }
+            v32i8 *w = &((v32i8 *)0)[(s & 15) * 2048];
+            v32i8 *x = &((v32i8 *)0)[3712*j];
+            if (j == 0) {
+                mm_cfg_basic_int8(1856, 1, 1); mm_int4(out, x, w, MAC_INT8_D8W4);
+                mm_cfg_basic_int8(896, 1, 1); mm_acc_int4(out, x+1856, w+928, MAC_INT8_D8W4);
+                mm_cfg_basic_int8(960, 1, 1); mm_int4(out+64, x+2752, w+1376, MAC_INT8_D8W4);
+            } else if (j == 1) {
+                mm_cfg_basic_int8(1792, 1, 1); mm_acc_int4(out+64, x, w, MAC_INT8_D8W4);
+                mm_cfg_basic_int8(64, 1, 1); mm_int4(out+128, x+1792, w+896, MAC_INT8_D8W4);
+                mm_cfg_basic_int8(1856, 1, 1); mm_acc_int4(out+128, x+1856, w+928, MAC_INT8_D8W4);
+            } else {
+                mm_cfg_basic_int8(832, 1, 1); mm_acc_int4(out+128, x, w, MAC_INT8_D8W4);
+                mm_cfg_basic_int8(1024, 1, 1); mm_int4(out+192, x+832, w+416, MAC_INT8_D8W4);
+                mm_cfg_basic_int8(1728, 1, 1); mm_acc_int4(out+192, x+1856, w+928, MAC_INT8_D8W4);
+                xfence(); mac_v[0] = s; lm2sm_off(mac_v, 256u, 32);
+            }
+        }
+    }
+    xfence_unlock(MAC);
+}
+
+__global__ void kunlun_down_q8_pp4(_global_ptr_ const Wave60Cfg *cfg_gm) {
+    const int cid = core_id(), cl = cluster_id();
+    __local__ __attribute__((aligned(64))) Wave60Cfg cfg;
+    GM2LM(cfg_gm, &cfg, sizeof(Wave60Cfg));
+    __local__ __attribute__((aligned(64))) float scales[64];
+    if (cid == 7) {
+        __local__ __attribute__((aligned(64))) int32_t initv[16];
+        initv[0] = -1;
+        lm2sm_off(initv, 0u, 32); lm2sm_off(initv, 128u, 32); lm2sm_off(initv, 256u, 32);
+        initv[0] = -2;
+        lm2sm_off(initv, 64u, 32); lm2sm_off(initv, 192u, 32);
+    } else if (cid == 5) {
+        GM2LM((_global_ptr_ const float *)cfg.act_s4, scales, 256);
+    } else if (cid < 2) {
+        auto x = gptr_i8((_global_ptr_ const int8_t *)cfg.act_q, cid * 5504LL);
+        const int dev = cid ? DMAIN_1 : DMAIN_0;
+        const int dst = cid ? DMA_L2_1 : DMA_L2_0;
+        xfence_lock(dev);
+        dma_cfg(dst | DMA_INT8, DMA_GM | DMA_INT8 | highptr(x), 0.f);
+        dma_i((int8_t *)98304, lowptr(x), 5504);
+        if (cid == 0) {
+            auto ws = gptr_cf32((_global_ptr_ const float *)cfg.ws[0], cl * 1024LL);
+            dma_cfg(dst | DMA_FP32, DMA_GM | DMA_FP32 | highptr(ws), 0.f);
+            dma_i((float *)(98304+5504), lowptr(ws), 4096);
+        }
+        xfence_unlock(dev);
+    }
+    sync();
+    if (cid < 2) {
+        auto w = (_global_ptr_ const int8_t *)cfg.w[0];
+        pp4_dma<true>(cid, cl, w, w, (_global_ptr_ const float *)cfg.tags);
+    } else if (cid == 3 || cid == 4) {
+        pp4_shuffle<true>(cid, 16, 344, 1);
+    } else if (cid == 2) {
+        down_mac();
+    } else if (cid == 5) {
+        pp4_wait_mac(95);
+        v16f32 *v = (v16f32 *)0;
+        xfence_lock(EW);
+        ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f);
+        ew_cfg_col_size(NBANKS); ew_cfg_stream_size(64);
+        ew_cfg_coeff_scalar(scales[0], scales[16], 0.f); ew_dsmadd(v, v, v+64, EW_L1E);
+        ew_cfg_coeff_scalar(scales[32], scales[48], 0.f); ew_dsmadd(v+128, v+128, v+192, EW_L1E);
+        xfence();
+        ew_cfg_coeff_scalar(1.f, 1.f, 0.f); ew_dsmadd(v, v, v+128, EW_L1E);
+        xfence();
+        ew_cfg_coeff_scalar(0.f, 0.f, 1.f); ew_dsmul(v, v, v+2496, EW_L2E);
+        xfence_unlock(EW);
+        xfence_lock(RS);
+        rs_row_cfg_stride(1, 1); rs_row_cfg_loop(64);
+        rs_row_batch((float *)0, (float *)0, NBANKS);
+        xfence_unlock(RS);
+        auto y = (_global_ptr_ float *)cfg.y[0] + cl * 1024;
+        xfence_lock(DMAOUT);
+        dma_cfg(DMA_GM | DMA_FP32 | highptr(y), DMA_L2R | DMA_FP32, 0.f);
+        dma_o(lowptr(y), (v16f32 *)0, 4096);
+        xfence_unlock(DMAOUT);
+    }
+}

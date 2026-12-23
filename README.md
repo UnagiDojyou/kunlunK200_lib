@@ -219,3 +219,17 @@ and TG-only 100-repetition stress complete without a timeout; PPL/logits and
 verify results are unchanged. The library version is 0.7.21. Other M1/FFN and
 PP kernels still lack the backoff; see the
 [TG timeout fix report](docs/pp1pd-1500-tg-timeout-fix-report.ja.md).
+
+### 0.7.22
+
+Adds V7 prefill speedups: paired CDNN dequantization with early next-Q and
+next-WO prefetch, optional PP4 W4 K-tile pairing for prefill and M=1 decode,
+device-side QKV1 and Q6 LF packing, lazy score/KV allocation, and KL1 stream
+queue-collision retry. Independent measurements on Llama 2 7B Q4_0: PP512
+1670 tok/s (from 1470), PP1024 1201 tok/s, PPL 4.4925 unchanged, and
+512+128 decode logits bitwise equal with `KUNLUN_M1_FA_1024=1`. The library
+version is 0.7.22. Known limitations: the default without
+`KUNLUN_M1_FA_1024=1` has slower PG and different long-context decode logits;
+PP4 W4 modes change quality (gud PPL 4.6246); 64-token prefill retains the old
+V7 first-run variability; see the
+[PP4/prefill review](docs/pp1pd-1500-pp-bit-review.ja.md).

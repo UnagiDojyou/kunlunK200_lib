@@ -1,5 +1,37 @@
 namespace {
 
+// KL1 xpu_sched_bind_sess maps unbound session IDs modulo eight. Other
+// clients (even device monitors) may open sessions between model load
+// and prefill. If both streams land on one queue, all overlap is lost.
+// The previous context may still own a retiring stream when llama-bench
+// starts the next shape. Compare the newly created session with both
+// existing ones in that case. Never change a stream after submission.
+static bool pp_same_queue(int device) {
+#if defined(__linux__)
+    std::ifstream sessions("/proc/xpu/dev" + std::to_string(device) + "/sessions");
+    std::string line;
+    while (std::getline(sessions, line)) {
+        int pid;
+        if (std::sscanf(line.c_str(), "pid= %d", &pid) != 1 || pid != ::getpid()) continue;
+        const auto pos = line.rfind(" sess_cnt= ");
+        unsigned count = 0;
+        if (pos == std::string::npos || std::sscanf(line.c_str() + pos, " sess_cnt= %u", &count) != 1 ||
+            count < 2 || count > 3) return false;
+        unsigned ids[3];
+        for (unsigned i = 0; i < count; ++i) {
+            if (!std::getline(sessions, line) || std::sscanf(line.c_str(), " sess%u", &ids[i]) != 1 ||
+                (i && ids[i] <= ids[i - 1])) return false;
+        }
+        for (unsigned i = 0; i + 1 < count; ++i)
+            if (ids[i] % 8 == ids[count - 1] % 8) return true;
+        return false;
+    }
+#else
+    (void)device;
+#endif
+    return false;
+}
+
 struct W8PPGemmDescHost {
     uint64_t Y[3];
     uint64_t X;
@@ -72,14 +104,14 @@ struct PPPrefillWorkspace::Impl {
     int id = -1;
     bool initialized = false;
     Kernel::Impl k_gemm{}, k_gu{}, k_gemm_w4{}, k_gu_w4{}, k_rms{}, k_rope{}, k_unpk{}, k_mask{}, k_aout{}, k_chunk_sm{}, k_fa{}, k_rope_f16{};
-    Kernel::Impl k_dq_ppw8{}, k_dq_ppw8_cdnn{}, k_deint_qk{}, k_neox2norm{};
+    Kernel::Impl k_dq_ppw8{}, k_dq_ppw8_cdnn{}, k_dq_pair{}, k_deint_qk{}, k_neox2norm{};
     XPUStream stream_cdnn = nullptr;
     int cos_cache_mc = -1, cos_cache_pos0 = -1;
     float cos_cache_base = 0.0f, cos_cache_scale = 0.0f;
     xdnn::Context * vendor = nullptr;
     std::shared_ptr<NativeL3> l3;
     std::unique_ptr<Buffer> q_hmd, attn_out_hmd, res_buf, ffn_q8_gm, m512_scratch;
-    std::unique_ptr<Buffer> w8_scr_0, w8_scr_1, w8_scr_cd_q, w8_scr_cd_k, w8_i32, w8_cdnn_lut;
+    std::unique_ptr<Buffer> w8_scr_0, w8_scr_1, w8_scr_cd_q, w8_scr_cd_k, w8_q_alt, w8_wo_alt, w8_i32, w8_cdnn_lut, w8_pair_lut;
     struct NeoxScaleEntry { const void * src; uint64_t generation; std::unique_ptr<Buffer> buf; };
     std::vector<NeoxScaleEntry> neox_scales_cache;
     std::unique_ptr<Buffer> cos_tab, sin_tab, tags, sig_ktbl, sig_btbl, exp_ktbl, exp_btbl, diag_mask, diag_mask_16, ones_i16, desc_ring;
@@ -103,7 +135,7 @@ struct PPPrefillWorkspace::Impl {
         if (id >= 0) {
             select(id); xpu_wait();
             if (stream_cdnn) { xpu_wait(stream_cdnn); xpu_stream_destroy(stream_cdnn); stream_cdnn = nullptr; }
-            for (auto * k : {&k_gemm, &k_gu, &k_gemm_w4, &k_gu_w4, &k_rms, &k_rope, &k_unpk, &k_mask, &k_aout, &k_chunk_sm, &k_fa, &k_rope_f16, &k_dq_ppw8, &k_dq_ppw8_cdnn, &k_deint_qk, &k_neox2norm}) {
+            for (auto * k : {&k_gemm, &k_gu, &k_gemm_w4, &k_gu_w4, &k_rms, &k_rope, &k_unpk, &k_mask, &k_aout, &k_chunk_sm, &k_fa, &k_rope_f16, &k_dq_ppw8, &k_dq_ppw8_cdnn, &k_dq_pair, &k_deint_qk, &k_neox2norm}) {
                 if (k->code) { xpu_free(k->code); k->code = nullptr; }
             }
             if (persist_k_raw) { xpu_free(persist_k_raw); persist_k_raw = nullptr; }
@@ -157,6 +189,11 @@ struct PPPrefillWorkspace::Impl {
         load_kernel(k_deint_qk, "kunlun-pp-deinterleave-qk",     device, false);
         load_kernel(k_neox2norm,"kunlun-pp-neox-to-norm-f16",    device, false);
         check(xpu_stream_create(&stream_cdnn));
+        for (int retry = 0; retry < 2 && pp_same_queue(device); ++retry) {
+            check(xpu_stream_destroy(stream_cdnn));
+            stream_cdnn = nullptr;
+            check(xpu_stream_create(&stream_cdnn));
+        }
         if (!vendor) {
             vendor = xdnn::create_context();
             require(vendor);
@@ -225,7 +262,6 @@ struct PPPrefillWorkspace::Impl {
         check(xpu_memcpy(ones_i16->data(), hones.data(), hones.size() * 2, XPU_HOST_TO_DEVICE));
         check(xpu_wait());
 
-        ensure_s(512);
         initialized = true;
     }
 
@@ -276,6 +312,32 @@ struct PPPrefillWorkspace::Impl {
         }
         check(xpu_memcpy(w8_cdnn_lut->data(), tbl32.data(), 4096, XPU_HOST_TO_DEVICE));
         check(xpu_wait());
+    }
+
+    void ensure_pair_dq() {
+        if (w8_pair_lut) return;
+        if (!k_dq_pair.code) load_kernel(k_dq_pair, "kunlun-v7-wave60-dequant-ppw8-pair", id, false);
+        std::unique_ptr<Buffer> lut(new Buffer(id, 9 * 256 * sizeof(uint32_t)));
+        // Signed Q4 pairs. Each entry contains the two slopes (upper
+        // halfword) and the rounded intercepts with a low-byte bias.
+        std::vector<uint32_t> table(9 * 256);
+        for (int row = 0; row < 9; ++row) {
+            const int r = row == 8 ? 12 : row;
+            auto rounded = [r](int q) {
+                const int a = std::abs(q * r);
+                const int v = (a + 3 + ((a >> 3) & 1)) >> 3;
+                return q < 0 ? -v : v;
+            };
+            for (int x = 0; x < 256; ++x) {
+                const int lo = ((x & 15) ^ 8) - 8, hi = ((x >> 4) ^ 8) - 8;
+                const uint32_t slope = uint32_t(lo + hi * 256);
+                const uint32_t bias = uint32_t(128 + rounded(lo) + 256 * rounded(hi));
+                table[row * 256 + x] = (slope << 16) | (bias & 65535u);
+            }
+        }
+        check(xpu_memcpy(lut->data(), table.data(), table.size() * sizeof(uint32_t), XPU_HOST_TO_DEVICE));
+        check(xpu_wait());
+        w8_pair_lut = std::move(lut);
     }
 
     const void * get_neox_scales(const CommonQ4Weight * w) {
@@ -402,13 +464,16 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
     check(xpu_wait());
     auto is_v7_weight = [](const CommonQ4Weight * w) { return w && !w->pp_w8_ready() && w->v7_wave60(); };
     bool any_v7 = false;
+    bool all_v7 = spec.n_layers > 1;
     for (int l = 0; l < spec.n_layers; ++l) {
         const auto & L = spec.layers[l];
-        if (is_v7_weight(L.wq) || is_v7_weight(L.wk) || is_v7_weight(L.wv) || is_v7_weight(L.wwo) ||
-            (!L.attn_only && (is_v7_weight(L.wg) || is_v7_weight(L.wu) || is_v7_weight(L.wd)))) {
-            any_v7 = true;
-            break;
-        }
+        const bool q = is_v7_weight(L.wq), k = is_v7_weight(L.wk);
+        const bool v = is_v7_weight(L.wv), o = is_v7_weight(L.wwo);
+        const bool g = !L.attn_only && is_v7_weight(L.wg);
+        const bool u = !L.attn_only && is_v7_weight(L.wu);
+        const bool d = !L.attn_only && is_v7_weight(L.wd);
+        any_v7 |= q || k || v || o || g || u || d;
+        all_v7 &= q && k && v && o && (L.attn_only ? l == spec.n_layers - 1 : g && u && d);
     }
     if (!any_v7) ws.try_init_persist(spec.n_layers);
     require(ws.l3->reserve(14ULL * 1024ULL * 1024ULL));
@@ -447,7 +512,6 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             }
         }
         const int S = pos0 + mc;
-        ws.ensure_s(S);
 
         const bool big_m   = (mc > 256);
         const bool small_m = (mc <= 128);
@@ -474,7 +538,6 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         const int gu_ldy  = big_m ? 11040 : 11008;
         void * q_hmd_ptr = ws.q_hmd->data();
         void * aout_hmd_ptr = ws.attn_out_hmd->data();
-        void * scores_ptr = ws.scores->data();
 
         // Check On-Chip SDNN Flash-Attention eligibility for this chunk!
         const char * fa_env = std::getenv("KUNLUN_PP_FA");
@@ -495,6 +558,15 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         const bool use_scratch_fa = !use_persist_fa && fa_enabled && (pos0 == 0) && (slot0 == 0) &&
                                     ((mc & 63) == 0) && (mc <= PPPrefillWorkspace::Impl::kPersistSCap);
         const bool use_fa = use_persist_fa || use_scratch_fa;
+        // Flash attention only needs the two half-precision KV tiles.
+        // Reserve full FP32 scores and mask lazily on the first fallback
+        // chunk. Standalone M=1 matrix workspaces need neither allocation.
+        if (use_scratch_fa) {
+            native_reserve(ws.k_hsd, spec.device, PPPrefillWorkspace::Impl::kFaLayerBytes);
+            native_reserve(ws.v_hsd, spec.device, PPPrefillWorkspace::Impl::kFaLayerBytes);
+        } else if (!use_fa) {
+            ws.ensure_s(S);
+        }
         const int non_persist_s_stride = S;
         // For mc <= 128, Q_hmd FP16 (1 MB) fits in L3 at l3c+6MB; for mc>=256, use ws.q_hmd GM!
         void * fa_q_hmd_ptr = small_m ? (void *)(l3c + 6ULL * 1024 * 1024) : q_hmd_ptr;
@@ -547,10 +619,44 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         void * scr_cd_k  = any_v7 ? ws.w8_scr_cd_k->data() : nullptr;
         const char * cd_dq_env = std::getenv("KUNLUN_PP_CDNN_DQ");
         const bool use_cdnn_dq = any_v7 && (ws.stream_cdnn != nullptr) && !(cd_dq_env && std::strcmp(cd_dq_env, "0") == 0);
+        // Q for layer l+1 overlaps the QKV GEMM for l. With WO prefetch,
+        // the three live matrices during this GEMM are Q[l], Q[l+1] and
+        // WO[l]. After RoPE fences the main stream, Q[l] can hold WO[l+1].
+        // The first layer uses scr0_base, so no previous prefetch is assumed.
+        const bool early_q = use_cdnn_dq && all_v7 && mc >= 128;
+        const bool early_wo = early_q && mc >= 256;
+        if (early_q) ws.ensure_pair_dq();
+        if (early_q && !ws.w8_q_alt) ws.w8_q_alt.reset(new Buffer(ws.id, 16ULL << 20));
+        if (early_wo && !ws.w8_wo_alt) ws.w8_wo_alt.reset(new Buffer(ws.id, 16ULL << 20));
+        auto q_slot = [&](int layer) -> void * {
+            if (!early_q) return scr_cd_q;
+            const int slot = layer % (early_wo ? 3 : 2);
+            if (slot == 0) return scr_cd_q;
+            return slot == 1 ? ws.w8_q_alt->data() : ws.w8_wo_alt->data();
+        };
+        auto wo_slot = [&](int layer) { return early_wo && layer > 0 ? q_slot(layer + 2) : scr0_base; };
         const char * cd_kc_env = std::getenv("KUNLUN_PP_CDNN_KC");
         const bool use_cdnn_kc = (ws.stream_cdnn != nullptr) && !(cd_kc_env && std::strcmp(cd_kc_env, "0") == 0);
         const char * cd_wv_env = std::getenv("KUNLUN_PP_CDNN_WV");
-        const int cd_wv_waves = cd_wv_env ? std::atoi(cd_wv_env) : 11;
+        // K and V each have ceil(16 * 128 / 60) = 35 waves. W4 FFN
+        // skips two large dequantizations, shortening the prefetch window.
+        // Split K as well, using disjoint prefix/suffix ranges in scr_cd_k.
+        auto cd_k_count = [&](int prev) {
+            const auto & P = spec.layers[prev];
+            if (!use_fa) return 35;
+            if (!P.wg || !P.wg->pp_w4_ready()) return mc <= 256 ? 30 : 35;
+            return P.wd && P.wd->pp_w4_ready() ? 0 : 12;
+        };
+        auto cd_v_count = [&](int prev) {
+            if (cd_wv_env) return std::max(0, std::min(35, std::atoi(cd_wv_env)));
+            if (early_q) {
+                if (!use_fa && mc >= 512) return 35;
+                if (!early_wo) return mc <= 128 ? 30 : 32;
+                return mc == 256 ? 10 : std::min(24, (mc - 128) / 16);
+            }
+            if (cd_k_count(prev) < 35) return 0;
+            return mc == 512 ? (pos0 == 0 ? 7 : 17) : 11;
+        };
         auto is_v7_dq = [](const CommonQ4Weight * w) { return w && !w->pp_w8_ready() && w->v7_wave60(); };
         auto dq_launch = [&](void * dst_ppw8, const CommonQ4Weight * w, bool neox_perm = false, int w_start = 0, int w_end = 0) {
             const auto info = w->info();
@@ -582,8 +688,8 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             const int pack_kt = (neox_perm ? (int)(1u << 31) : 0) | (k_tile_blks << 16) | n_k;
             const int pack_wr = (w_start << 16) | w_end;
             const void * w_v7 = w->data();
-            const void * lut  = ws.w8_cdnn_lut->data();
-            native_launch_stream(ws.k_dq_ppw8_cdnn, {
+            const void * lut = early_q ? ws.w8_pair_lut->data() : ws.w8_cdnn_lut->data();
+            native_launch_stream(early_q ? ws.k_dq_pair : ws.k_dq_ppw8_cdnn, {
                 native_arg(dst_ppw8), native_arg(w_v7), native_arg(lut),
                 native_arg(pack_nk), native_arg(pack_kt), native_arg(pack_wr)
             }, 16, ws.stream_cdnn);
@@ -633,7 +739,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 init_qkv(qkv_w8);
                 init_qkv(qkv_w4);
                 const bool layer_cd_qk = use_cdnn_dq && (l > 0);
-                void * qkv_scr[3] = {layer_cd_qk ? scr_cd_q : scr0_base, layer_cd_qk ? scr_cd_k : scr0_hi, scr1_base};
+                void * qkv_scr[3] = {layer_cd_qk ? q_slot(l) : scr0_base, layer_cd_qk ? scr_cd_k : scr0_hi, scr1_base};
                 bool qkv_w8_all_dq = true;
                 for (int qi = 0; qi < 3; ++qi) {
                     W8PPGemmDescHost & dst = qkv_w[qi]->pp_w4_ready() ? qkv_w4 : qkv_w8;
@@ -700,7 +806,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             W8PPGemmDescHost wo{};
             wo.Y[0] = (uint64_t)(uintptr_t)wo_dst;
             wo.X = (uint64_t)(uintptr_t)l3_xq8;
-            wo.W[0] = (uint64_t)(uintptr_t)(is_v7_dq(L.wwo) ? scr0_base : L.wwo->pp_weight_data());
+            wo.W[0] = (uint64_t)(uintptr_t)(is_v7_dq(L.wwo) ? wo_slot(l) : L.wwo->pp_weight_data());
             wo.act_s = (uint64_t)(uintptr_t)l3_as;
             wo.ws[0] = (uint64_t)(uintptr_t)L.wwo->w8_scales_data();
             wo.tags = (uint64_t)(uintptr_t)ws.tags->data();
@@ -821,14 +927,20 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 mark(t_rms);
             }
 
+            const bool launch_next_cd_qk = use_cdnn_dq && !L.attn_only && (l + 1 < spec.n_layers) &&
+                (is_v7_dq(spec.layers[l + 1].wq) || is_v7_dq(spec.layers[l + 1].wk));
+
             // 2. Fused QKV GEMM (on-the-fly v7_wave60 -> pp_w8 dequant when needed; permute Wq/Wk to NeoX on-the-fly!)
             const bool norm_rope = !L.wq->pp_w8_neox();
             const bool cur_cd_qk = use_cdnn_dq && (l > 0);
-            const bool cur_cd_wv = cur_cd_qk && (cd_wv_waves > 0) && is_v7_dq(L.wv);
+            const int cd_wv_waves = cur_cd_qk && (is_v7_dq(L.wq) || is_v7_dq(L.wk)) ? cd_v_count(l - 1) : 0;
+            const bool cur_cd_wv = cd_wv_waves > 0 && is_v7_dq(L.wv);
             if (is_v7_dq(L.wq) || is_v7_dq(L.wk) || is_v7_dq(L.wv)) {
                 if (!cur_cd_qk) {
                     if (is_v7_dq(L.wq)) dq_launch(scr0_base, L.wq, norm_rope);
                     if (is_v7_dq(L.wk)) dq_launch(scr0_hi,   L.wk, norm_rope);
+                } else if (is_v7_dq(L.wk) && cd_k_count(l - 1) < 35) {
+                    dq_launch(scr_cd_k, L.wk, norm_rope, cd_k_count(l - 1), 0);
                 }
                 if (is_v7_dq(L.wv)) {
                     if (cur_cd_wv) {
@@ -841,6 +953,10 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                     check(xpu_wait(ws.stream_cdnn));
                 }
                 mark(t_dq);
+            }
+            if (early_q && launch_next_cd_qk) {
+                const auto & next = spec.layers[l + 1];
+                dq_launch_cdnn(q_slot(l + 1), next.wq, !next.wq->pp_w8_neox());
             }
             if (L.wq->pp_w4_ready() == L.wk->pp_w4_ready() && L.wq->pp_w4_ready() == L.wv->pp_w4_ready()) {
                 native_launch(L.wq->pp_w4_ready() ? ws.k_gemm_w4 : ws.k_gemm, {native_arg(d_qkv), native_arg(mc)}, 8);
@@ -855,11 +971,18 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 mark(t_norm);
             }
 
-            const bool launch_next_cd_qk = use_cdnn_dq && !L.attn_only && (l + 1 < spec.n_layers) &&
-                (is_v7_dq(spec.layers[l + 1].wq) || is_v7_dq(spec.layers[l + 1].wk));
+            auto prefetch_after_rope = [&]() {
+                if (!launch_next_cd_qk) return;
+                const auto & next = spec.layers[l + 1];
+                const bool permute = !next.wq->pp_w8_neox();
+                if (!early_q && is_v7_dq(next.wq)) dq_launch_cdnn(scr_cd_q, next.wq, permute);
+                if (is_v7_dq(next.wk) && cd_k_count(l) > 0)
+                    dq_launch_cdnn(scr_cd_k, next.wk, permute, 0, cd_k_count(l));
+                if (early_wo) dq_launch_cdnn(wo_slot(l + 1), next.wwo);
+            };
 
             if (use_fa) {
-                if (l > 0 && ws.stream_cdnn && !cur_cd_qk) {
+                if (l > 0 && ws.stream_cdnn && (!cur_cd_qk || (!is_v7_dq(L.wq) && !is_v7_dq(L.wk)))) {
                     check(xpu_wait(ws.stream_cdnn));
                 }
                 // 3. 4-token-batched FP16 RoPE + KV Cache + V_htd
@@ -876,12 +999,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                             native_arg(slot0), native_arg(pos0), native_arg(mc), native_arg(do_perm)
                         }, 16, ws.stream_cdnn);
                     }
-                    if (launch_next_cd_qk) {
-                        const auto & Lnext = spec.layers[l + 1];
-                        const bool next_norm = !Lnext.wq->pp_w8_neox();
-                        if (is_v7_dq(Lnext.wq)) dq_launch_cdnn(scr_cd_q, Lnext.wq, next_norm);
-                        if (is_v7_dq(Lnext.wk)) dq_launch_cdnn(scr_cd_k, Lnext.wk, next_norm);
-                    }
+                    prefetch_after_rope();
                     mark(t_norm);
                 } else if (norm_rope) {
                     const int do_perm = 1;
@@ -927,12 +1045,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                             native_arg(slot0), native_arg(pos0), native_arg(mc), native_arg(do_perm)
                         }, 16, ws.stream_cdnn);
                     }
-                    if (launch_next_cd_qk) {
-                        const auto & Lnext = spec.layers[l + 1];
-                        const bool next_norm = !Lnext.wq->pp_w8_neox();
-                        if (is_v7_dq(Lnext.wq)) dq_launch_cdnn(scr_cd_q, Lnext.wq, next_norm);
-                        if (is_v7_dq(Lnext.wk)) dq_launch_cdnn(scr_cd_k, Lnext.wk, next_norm);
-                    }
+                    prefetch_after_rope();
                     mark(t_norm);
                 } else if (norm_rope) {
                     const int do_perm = 1;
@@ -956,6 +1069,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                     mark(t_unpk);
                 }
 
+                void * scores_ptr = ws.scores->data();
                 // 5. Fallback Attention
                 const int kvs = layer_kv_stride[l];
                 ws.vendor->_l3_mgr.set(l3c, 14ULL * 1024 * 1024);
@@ -988,7 +1102,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             }
 
             // 7. WO GEMM
-            if (is_v7_dq(L.wwo)) {
+            if (is_v7_dq(L.wwo) && !(early_wo && l > 0)) {
                 dq_launch(scr0_base, L.wwo);
                 mark(t_dq);
             }
@@ -1020,9 +1134,9 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 }
             }
             native_launch(L.wg->pp_w4_ready() ? ws.k_gu_w4 : ws.k_gu, {native_arg(d_gu), native_arg(mc)}, 8);
-            if (launch_next_cd_qk && cd_wv_waves > 0 && is_v7_dq(spec.layers[l + 1].wv)) {
+            if (launch_next_cd_qk && cd_v_count(l) > 0 && is_v7_dq(spec.layers[l + 1].wv)) {
                 check(xpu_wait());
-                dq_launch_cdnn(scr1_base, spec.layers[l + 1].wv, false, 0, cd_wv_waves);
+                dq_launch_cdnn(scr1_base, spec.layers[l + 1].wv, false, 0, cd_v_count(l));
             }
             mark(t_gu);
 

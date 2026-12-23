@@ -1,3 +1,6 @@
+#ifdef KUNLUN_GU_PP4
+#include "pp4-m1-stream.h"
+#else
 #include "q4-q8-common.h"
 
 static inline __device__ void lm2sm_off(const void* srcptr, unsigned int sm_off, int size) {
@@ -10,6 +13,7 @@ static inline __device__ void sm2lm_off(unsigned int sm_off, void* dstptr, int s
     __asm__ volatile("l_sm2lm %0, %1, 0(%2) \t\n mfence" :: "r"(size), "r"(dstptr), "r"(sm_off) : "memory");
 }
 
+#endif
 struct GuWave60Cfg {
     uint64_t act_q_out, act_s_out;
     uint64_t w_gate, w_up, ws_gate, ws_up;
@@ -136,6 +140,55 @@ static __device__ __attribute__((noinline)) void run_gu_w60(
     _global_ptr_ const int8_t *w_gate, _global_ptr_ const int8_t *w_up,
     _global_ptr_ const float *tags, float in_scale, int has_ws, int my_tiles, int kb, int cl)
 {
+#ifdef KUNLUN_GU_PP4
+    if (role == 0) {
+        pp4_dma<false>(cid, cl, w_gate, w_up, tags);
+    } else if (role == 1) {
+        pp4_shuffle<false>(cid, my_tiles, kb, has_ws);
+    } else if (role == 2) {
+        __local__ __attribute__((aligned(64))) int32_t fbuf[48], mac_v[16];
+        xfence_lock(MAC); mm_cfg_stride(1);
+        mm_cfg_basic_int8(2048, 1, 1); mm_cfg_dequant_scale(1.f);
+        int seen = -1;
+        for (int s = 0; s < 172; ++s) {
+            while (seen < s) {
+                sm2lm_off(64u, fbuf, 160);
+                seen = fbuf[0] < fbuf[32] ? fbuf[0] : fbuf[32];
+            }
+            v16f32 *out = &((v16f32 *)0)[s * 2];
+            v32i8 *w = &((v32i8 *)0)[(s & 15) * 2048];
+            mm_int4(out, (v32i8 *)0, w, MAC_INT8_D8W4);
+            mm_acc_int4(out, &((v32i8 *)0)[2048], w + 1024, MAC_INT8_D8W4);
+            if ((s & 3) == 3) {
+                xfence(); mac_v[0] = s; lm2sm_off(mac_v, 256u, 32);
+            }
+        }
+        xfence_unlock(MAC);
+    } else if (role == 3) {
+        pp4_wait_mac(171);
+        __local__ __attribute__((aligned(64))) float cmax_buf[16];
+        xfence_lock(EW);
+        ew_cfg_k_table(&((v16f32 *)0)[3072]);
+        ew_cfg_b_table(&((v16f32 *)0)[3584]);
+        ew_cfg_ewtable_type(EW_TABLE_TANH_SIGMOID, EW_TABLE_ACCURACY_32, EW_TANH_TABLE);
+        ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+
+        float cl_max = 0.f;
+        v16f32 *scratch_all = &((v16f32 *)0)[2048];
+        v16f32 *g = (v16f32 *)0, *u = &((v16f32 *)0)[172];
+        ew_cfg_stream_size(172); ew_cfg_coeff_scalar(0.f, 0.f, in_scale);
+        ew_dsmul(g, g, &((v16f32 *)0)[2496], EW_L1E);
+        ew_dsmul(u, u, &((v16f32 *)0)[2496 + 172], EW_L1E);
+        xfence();
+        ew_cfg_coeff_scalar(1.f, 0.f, 0.f); ew_cfg_activation_type(EW_SIGMOID);
+        ew_dsmadd(scratch_all, g, g, EW_L1E);
+        xfence();
+        ew_cfg_activation_type(EW_NOACT); ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+        ew_dsmul(g, g, scratch_all, EW_L1E);
+        xfence();
+        ew_dsmul(scratch_all, g, u, EW_L1E);
+        xfence();
+#else
     const int total_blks = my_tiles * kb;
     const int wpm = (total_blks + 59) / 60;
     const int total_steps = wpm * 2;
@@ -394,6 +447,7 @@ static __device__ __attribute__((noinline)) void run_gu_w60(
             if (++w == wpm) { w = 0; ++phase; lt = 0; kb0 = 0; }
             else { kb0 += cnt; if (kb0 >= kb) { kb0 -= kb; ++lt; } }
         }
+#endif
         // Single batched L1E -> L2E + findmax at end of Phase 1 (1 xfence instead of 43!)
         ew_cfg_coeff_scalar(1.f, 0.f, 0.f); ew_cfg_stream_size(my_tiles * 4);
         ew_cfg_findmax(1, 0.f);
@@ -417,7 +471,11 @@ static __device__ __attribute__((noinline)) void run_gu_w60(
     }
 }
 
+#ifdef KUNLUN_GU_PP4
+__global__ void kunlun_gu_swiglu_q8_pp4(_global_ptr_ const GuWave60Cfg *cfg_gm)
+#else
 __global__ void kunlun_gu_swiglu_q8_wave60(_global_ptr_ const GuWave60Cfg *cfg_gm)
+#endif
 {
     __local__ __attribute__((aligned(64))) GuWave60Cfg cfg;
     GM2LM(cfg_gm, &cfg, sizeof(GuWave60Cfg));
@@ -508,8 +566,10 @@ __global__ void kunlun_gu_swiglu_q8_wave60(_global_ptr_ const GuWave60Cfg *cfg_g
         xfence_lock(DMAIN_1);
         dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(ap), 0.f);
         dma_i((int8_t *)l2_base, lowptr(ap), (kb - half_b) * 32);
+#ifndef KUNLUN_GU_PP4
         dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(i16_ident), 0.f);
         dma_i((int8_t *)aux_off, lowptr(i16_ident), 1024);
+#endif
         xfence_unlock(DMAIN_1);
     }
     sync();

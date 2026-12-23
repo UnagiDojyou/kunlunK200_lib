@@ -1,0 +1,25 @@
+#include "xpu/kernel/cluster_header.h"
+
+// Rearrange the existing row-major W8 LM head directly into the LF layout.
+// Each worker interleaves one pair of 512-byte row fragments in 16-byte units.
+__global__ void kunlun_q6_pack_lf(int *dst, const int *src, int n) {
+    __local__ __attribute__((aligned(64))) int a[128], b[128], out[256];
+    const int tid = cluster_id() * core_num() + core_id();
+    const int stride = cluster_num() * core_num();
+    for (int i = tid; i < n * 4; i += stride) {
+        const int bank = i & 15, sub = (i >> 4) & 1;
+        const int port = (i >> 5) & 1, cl = (i >> 6) & 3;
+        const int ch = (i >> 8) & 3, tile = (i >> 10) * 4 + cl;
+        const int row = tile * 64 + port * 32 + bank;
+        auto p = src + row * 1024 + ch * 256 + sub * 128;
+        GM2LM(p, a, 512);
+        GM2LM(p + 16 * 1024, b, 512);
+        for (int j = 0; j < 32; ++j) {
+            for (int r = 0; r < 4; ++r) {
+                out[j * 8 + r] = a[j * 4 + r];
+                out[j * 8 + r + 4] = b[j * 4 + r];
+            }
+        }
+        LM2GM(out, dst + i * 256, 1024);
+    }
+}

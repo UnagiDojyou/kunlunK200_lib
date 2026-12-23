@@ -596,7 +596,9 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
                 const int pr = tr & 15;
                 for (int kt = 0; kt < n_k; ++kt) {
                     const size_t sub_idx = (size_t)tile * (size_t)n_k + (size_t)kt;
-                    const size_t base_off = (sub_idx * 8ULL + (size_t)(cl * 2 + port)) * (size_t)(16 * w_k_bytes) + (size_t)pr * (size_t)w_k_bytes;
+                    // Adjacent K tiles share a single DMA per port in M=1.
+                    const size_t paired = (sub_idx / 2 * 8 + cl * 2 + port) * 2 + (sub_idx & 1);
+                    const size_t base_off = paired * (size_t)(16 * w_k_bytes) + (size_t)pr * (size_t)w_k_bytes;
                     const int k0 = kt * k_tile;
                     const int kend = std::min(k0 + k_tile, K);
                     for (int kk = k0; kk < kend; kk += 2) {

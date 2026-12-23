@@ -1,0 +1,2 @@
+#define KUNLUN_GU_PP4
+#include "kunlun-gu-swiglu-q8-wave60.xpu"

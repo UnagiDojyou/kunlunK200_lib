@@ -7,18 +7,16 @@ static inline __device__ _global_ptr_ int8_t *gptr_i8(_global_ptr_ int8_t *p, lo
     return (_global_ptr_ int8_t *)((unsigned long long)p + (unsigned long long)off);
 }
 
-struct MiniBatchSP16 {
-    int b0, nb, port, tgt_cl, rem_gtile, half_h, kt, k_in_kt, cbuf;
-};
+static inline __device__ void barrier() {
+    xfence();
+    sync();
+}
 
-// Single-port nb=16 v7_wave60 -> pp_w8 dequantizer:
-// Processes 1 port (32 rows) x up to 16 blocks (512 B/row) per pipeline step!
-// Exact fit in L1E (3072/4096), L2E (2048/2048), L2R (2048/2048) double-buffered!
-// Halves DMAOUT 2D transactions & doubles 2D row width (256B -> 512B).
-__global__ void dequant_v7_wave60_ppw8(
-    int8_t *dst_ppw8, const int8_t *W_v7, const int8_t *I32,
-    int pack_nk, int pack_kt, int pack_wr)
-{
+// Specialize the same traversal for each engine. All engines must visit
+// identical (wave, block range, port) triples, including the last short wave.
+template <int Role>
+static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_ptr_ const int8_t *W_v7, int w_start,
+                                       int w_end, int pack_nk, int pack_kt) {
     const int cid = core_id(), cl = cluster_id();
     const int nt_total = (pack_nk >> 16) & 0xFFFF;
     const int kb = (pack_nk >> 1) & 0x7FFF;
@@ -29,9 +27,223 @@ __global__ void dequant_v7_wave60_ppw8(
     const int k_tile = k_tile_blks << 5;
     const int my_tiles_total = nt_total >> 2;
     const int total_blks_cl = my_tiles_total * kb;
+    int lt = 0, kb_idx = w_start * 60;
+    while (kb_idx >= kb) {
+        kb_idx -= kb;
+        ++lt;
+    }
+    int kt = 0, k_in_kt = kb_idx;
+    while (k_in_kt >= k_tile_blks) {
+        k_in_kt -= k_tile_blks;
+        ++kt;
+    }
+    int cur_tgt_cl = contig_cl ? cl : 0;
+    int cur_rem_gtile = contig_cl ? 0 : cl;
+    int cur_half_h = contig_cl ? ((cl * my_tiles_total) & 1) : (cl & 1);
+    for (int t = 0; t < lt; ++t) {
+        if (contig_cl) {
+            ++cur_rem_gtile;
+            cur_half_h ^= 1;
+        } else {
+            cur_rem_gtile += 4;
+            if (cur_rem_gtile >= my_tiles_total) {
+                cur_rem_gtile -= my_tiles_total;
+                ++cur_tgt_cl;
+            }
+            cur_half_h = (cur_tgt_cl * my_tiles_total + cur_rem_gtile) & 1;
+        }
+    }
+    const int half_tile_bytes = 16 * k_tile;
+
+    for (int wi = w_start; wi < w_end; ++wi) {
+        const int cbuf = (wi - w_start) & 1, nbuf = 1 - cbuf;
+        const int has_next = (wi + 1 < w_end) ? 1 : 0;
+        const int gblk = wi * 60;
+        int cnt = total_blks_cl - gblk;
+        if (cnt > 60) cnt = 60;
+        const int nxt_w = wi + 1;
+        int nxt_cnt = total_blks_cl - nxt_w * 60;
+        if (nxt_cnt > 60) nxt_cnt = 60;
+        const int nxt_nsg = (nxt_cnt + 31) >> 5;
+        const int nxt_dma = nxt_cnt * 512 + nxt_nsg * 1024;
+
+        int pos = 0, st = 0;
+        while (pos < cnt) {
+            int rem_tile = kb - kb_idx;
+            int rem_kt = k_tile_blks - k_in_kt;
+            int nb = cnt - pos;
+            if (nb > 16) nb = 16;
+            if (nb > rem_tile) nb = rem_tile;
+            if (nb > rem_kt) nb = rem_kt;
+
+            for (int port = 0; port < 2; ++port) {
+                barrier();
+                if (Role == 0) {
+                    // A non-final wave has 60 blocks, so both prefetch slots
+                    // finish before the next wave switches its L1W bank.
+                    if (has_next && st == 0) {
+                        if (cid == 0) {
+                            auto slot = gptr_ci8(W_v7, ((long long)nxt_w * 8LL + (long long)(cl * 2)) * 32768LL);
+                            dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
+                            dma_i((int8_t *)(nbuf * 32768), lowptr(slot), nxt_dma);
+                        } else if (cid == 1) {
+                            auto slot = gptr_ci8(W_v7, ((long long)nxt_w * 8LL + (long long)(cl * 2 + 1)) * 32768LL);
+                            dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
+                            dma_i((int8_t *)(nbuf * 32768), lowptr(slot), nxt_dma);
+                        }
+                    }
+                    if (has_next && st == 1) {
+                        if (cid == 3) {
+                            ds_shuffle_cfg_datatype(DS_INT16);
+                            ds_cfg_output_bank(NBANKS);
+                            ds_shuffle_cfg_blkx(nxt_cnt * 16);
+                            ds_shuffle_batch(&((v32i8 *)0)[nbuf * 2048][0], (int8_t *)(nbuf * 32768), nxt_cnt * 16,
+                                             DS_L1W);
+                            ds_shuffle_cfg_blkx(nxt_nsg * 32);
+                            ds_shuffle_batch(&((v32i8 *)0)[4096 + nbuf * 256][0],
+                                             (int8_t *)(nbuf * 32768 + nxt_cnt * 512), nxt_nsg * 32, DS_L1W);
+                        } else if (cid == 4) {
+                            ds_shuffle_cfg_datatype(DS_INT16);
+                            ds_cfg_output_bank(NBANKS);
+                            ds_shuffle_cfg_blkx(nxt_cnt * 16);
+                            ds_shuffle_batch(&((v32i8 *)0)[nbuf * 2048 + 960][0], (int8_t *)(nbuf * 32768),
+                                             nxt_cnt * 16, DS_L1W);
+                            ds_shuffle_cfg_blkx(nxt_nsg * 32);
+                            ds_shuffle_batch(&((v32i8 *)0)[4096 + nbuf * 256 + 128][0],
+                                             (int8_t *)(nbuf * 32768 + nxt_cnt * 512), nxt_nsg * 32, DS_L1W);
+                        }
+                    }
+
+                } else if (Role == 2) {
+                    const int mbuf = port;
+                    v16f32 *e_lo = &((v16f32 *)0)[mbuf * 1024 + 0];
+                    v16f32 *e_hi = &((v16f32 *)0)[mbuf * 1024 + 512];
+                    v16f32 *sp = &((v16f32 *)0)[2048 + mbuf * 512];
+                    v32i8 *w = &((v32i8 *)0)[cbuf * 2048 + port * 960];
+                    v32i8 *sw = &((v32i8 *)0)[4096 + cbuf * 256 + port * 128];
+                    const int b0 = pos;
+                    mm_cfg_stride(1);
+                    mm_cfg_basic_int8(32, 16, 16);
+                    mm_cfg_dequant_scale(1.0f);
+                    for (int b = 0; b < nb; ++b) {
+                        mm_int4(&e_lo[b << 5], &((v32i8 *)0)[0], &w[(b0 + b) * 16], MAC_INT8_D8W4);
+                        mm_int4(&e_hi[b << 5], &((v32i8 *)0)[32], &w[(b0 + b) * 16], MAC_INT8_D8W4);
+                    }
+                    mm_cfg_dequant_scale(1.0f / 8.0f);
+                    for (int b = 0; b < nb; ++b) {
+                        int bi = b0 + b;
+                        int g = bi >> 5, bk = bi & 31;
+                        mm_int8(&sp[b << 5], &((v32i8 *)0)[64 + (bk << 5)], &sw[g << 5]);
+                    }
+                } else if (Role == 5) {
+                    const int mbuf = port;
+                    v16f32 *e_lo = &((v16f32 *)0)[mbuf * 1024 + 0];
+                    v16f32 *e_hi = &((v16f32 *)0)[mbuf * 1024 + 512];
+                    v16f32 *sp = &((v16f32 *)0)[2048 + mbuf * 512];
+                    ew_cfg_activation_type(EW_NOACT);
+                    ew_cfg_findmax(0, 0.f);
+                    ew_cfg_col_size(NBANKS);
+                    ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+                    ew_cfg_stream_size(nb << 5);
+                    ew_dsmul(e_lo, e_lo, sp, EW_L2E);
+                    ew_dsmul(e_hi, e_hi, sp, EW_L2E);
+                } else if (Role == 6) {
+                    const int mbuf = port;
+                    v16f32 *e_lo = &((v16f32 *)0)[mbuf * 1024 + 0];
+                    v16f32 *e_hi = &((v16f32 *)0)[mbuf * 1024 + 512];
+                    const int rstr = nb << 1, gstr = rstr << 4;
+                    rs_col_cfg_stride(1, rstr, 1);
+                    rs_col_cfg_loop(16);
+                    for (int b = 0; b < nb; ++b) {
+                        const int b32 = b << 5, b2 = b << 1;
+                        rs_col_batch(&e_lo[0 * gstr + b2 + 0][0], &e_lo[b32 + 0][0], NBANKS);
+                        rs_col_batch(&e_lo[0 * gstr + b2 + 1][0], &e_hi[b32 + 0][0], NBANKS);
+                        rs_col_batch(&e_lo[1 * gstr + b2 + 0][0], &e_lo[b32 + 16][0], NBANKS);
+                        rs_col_batch(&e_lo[1 * gstr + b2 + 1][0], &e_hi[b32 + 16][0], NBANKS);
+                    }
+                } else if (Role == 7) {
+                    const int mbuf = port;
+                    const int tgt_cl = cur_tgt_cl, rem_gtile = cur_rem_gtile;
+                    const int kt_s = kt, k_in_kt_s = k_in_kt;
+                    v16f32 *e = &((v16f32 *)0)[mbuf * 1024];
+                    const int rstr = nb << 1, gstr = rstr << 4, src_bytes = nb << 7;
+                    const int k_in_kt_off = k_in_kt_s << 5;
+                    const int g_base = port << 1;
+                    if (!neox_perm) {
+                        const int pp_tile = (rem_gtile << 1) + port;
+                        const int sub_idx = pp_tile * n_k + kt_s;
+                        // Largest PPW8 destination is 4096 * 11136 bytes.
+                        // Both 16-row groups are contiguous in the destination.
+                        const int byte_off0 = (sub_idx * 8 + tgt_cl * 2) * half_tile_bytes + k_in_kt_off;
+                        auto outp0 = gptr_i8(dst_ppw8, byte_off0);
+                        dma_cfg_2d(32, k_tile, src_bytes);
+                        dma_cfg(DMA_GM | DMA_INT8 | highptr(outp0), DMA_L2R | DMA_FP32, 127.0f);
+                        dma_o_2d(lowptr(outp0), &e[0], src_bytes);
+                    } else {
+                        const int half_h = cur_half_h;
+                        const int base_rem = rem_gtile & ~1;
+                        for (int gi = 0; gi < 2; ++gi) {
+                            const int g = g_base + gi;
+                            const int dst_g = (half_h << 1) + (g >> 1);
+                            const long long row_byte_off = (long long)((g & 1) << 3) * k_tile + k_in_kt_off;
+                            const int pp_port = dst_g & 1;
+                            const long long port_term = (long long)(tgt_cl * 2 + pp_port);
+                            for (int par = 0; par < 2; ++par) {
+                                const int d_rem = base_rem | par;
+                                const int pp_tile = (d_rem << 1) + (dst_g >> 1);
+                                const int sub_idx = pp_tile * n_k + kt_s;
+                                const long long byte_off = (sub_idx * 8LL + port_term) * half_tile_bytes + row_byte_off;
+                                auto outp = gptr_i8(dst_ppw8, byte_off);
+                                dma_cfg(DMA_GM | DMA_INT8 | highptr(outp), DMA_L2R | DMA_FP32, 127.0f);
+                                dma_cfg_2d(8, k_tile, src_bytes << 1);
+                                dma_o_2d(lowptr(outp), &e[gi * gstr + par * rstr], src_bytes);
+                            }
+                        }
+                    }
+                }
+                ++st;
+            }
+
+            pos += nb;
+            kb_idx += nb;
+            k_in_kt += nb;
+            if (k_in_kt == k_tile_blks) {
+                k_in_kt = 0;
+                ++kt;
+            }
+            if (kb_idx == kb) {
+                kb_idx = 0;
+                kt = 0;
+                k_in_kt = 0;
+                if (contig_cl) {
+                    ++cur_rem_gtile;
+                    cur_half_h ^= 1;
+                } else {
+                    cur_rem_gtile += 4;
+                    if (cur_rem_gtile >= my_tiles_total) {
+                        cur_rem_gtile -= my_tiles_total;
+                        ++cur_tgt_cl;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Single-port nb=16 v7_wave60 -> pp_w8 dequantizer:
+// Processes 1 port (32 rows) x up to 16 blocks (512 B/row) per pipeline step!
+// Exact fit in L1E (3072/4096), L2E (2048/2048), L2R (2048/2048) double-buffered!
+// Halves DMAOUT 2D transactions & doubles 2D row width (256B -> 512B).
+__global__ void dequant_v7_wave60_ppw8(int8_t *dst_ppw8, const int8_t *W_v7, const int8_t *I32, int pack_nk,
+                                       int pack_kt, int pack_wr) {
+    const int cid = core_id(), cl = cluster_id();
+    const int nt_total = (pack_nk >> 16) & 0xFFFF;
+    const int kb = (pack_nk >> 1) & 0x7FFF;
+    const int my_tiles_total = nt_total >> 2;
+    const int total_blks_cl = my_tiles_total * kb;
     const int my_waves = (total_blks_cl + 59) / 60;
     int w_start = (pack_wr >> 16) & 0xFFFF;
-    int w_end   = pack_wr & 0xFFFF;
+    int w_end = pack_wr & 0xFFFF;
     if (w_end == 0 || w_end > my_waves) w_end = my_waves;
     if (w_start >= w_end) return;
 
@@ -44,20 +256,27 @@ __global__ void dequant_v7_wave60_ppw8(
     sync();
     if (cid == 3) {
         xfence_lock(DS_0);
-        ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(32); ds_cfg_output_bank(NBANKS);
+        ds_shuffle_cfg_datatype(DS_INT8);
+        ds_shuffle_cfg_blkx(32);
+        ds_cfg_output_bank(NBANKS);
         for (int i = 0; i < 34; ++i)
             ds_shuffle_batch(&((v32i8 *)0)[i * 32][0], (int8_t *)(65536 + i * 512), 32, DS_L1D);
         { xfence_unlock(DS_0); }
     }
     sync();
 
-    const int my_eng = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==2)?MAC :
-                       (cid==3)?DS_0    : (cid==4)?DS_1    : (cid==5)?EW  :
-                       (cid==6)?RS      : DMAOUT;
+    const int my_eng =
+        (cid == 0)
+            ? DMAIN_0
+            : (cid == 1)
+                  ? DMAIN_1
+                  : (cid == 2) ? MAC
+                               : (cid == 3) ? DS_0 : (cid == 4) ? DS_1 : (cid == 5) ? EW : (cid == 6) ? RS : DMAOUT;
 
     // Preload wave w_start -> L2[0] -> L1W[0]
     {
-        int cnt0 = total_blks_cl - w_start * 60; if (cnt0 > 60) cnt0 = 60;
+        int cnt0 = total_blks_cl - w_start * 60;
+        if (cnt0 > 60) cnt0 = 60;
         int nsg0 = (cnt0 + 31) >> 5;
         int dma0 = cnt0 * 512 + nsg0 * 1024;
         if (cid == 0) {
@@ -75,14 +294,18 @@ __global__ void dequant_v7_wave60_ppw8(
         }
         sync();
         if (cid == 3) {
-            xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+            xfence_lock(DS_0);
+            ds_shuffle_cfg_datatype(DS_INT16);
+            ds_cfg_output_bank(NBANKS);
             ds_shuffle_cfg_blkx(cnt0 * 16);
             ds_shuffle_batch(&((v32i8 *)0)[0][0], (int8_t *)0, cnt0 * 16, DS_L1W);
             ds_shuffle_cfg_blkx(nsg0 * 32);
             ds_shuffle_batch(&((v32i8 *)0)[4096][0], (int8_t *)(cnt0 * 512), nsg0 * 32, DS_L1W);
             { xfence_unlock(DS_0); }
         } else if (cid == 4) {
-            xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+            xfence_lock(DS_1);
+            ds_shuffle_cfg_datatype(DS_INT16);
+            ds_cfg_output_bank(NBANKS);
             ds_shuffle_cfg_blkx(cnt0 * 16);
             ds_shuffle_batch(&((v32i8 *)0)[960][0], (int8_t *)0, cnt0 * 16, DS_L1W);
             ds_shuffle_cfg_blkx(nsg0 * 32);
@@ -92,240 +315,25 @@ __global__ void dequant_v7_wave60_ppw8(
         sync();
     }
 
-    int lt = 0, kb_idx = w_start * 60;
-    while (kb_idx >= kb) { kb_idx -= kb; ++lt; }
-    int kt = 0, k_in_kt = kb_idx;
-    while (k_in_kt >= k_tile_blks) { k_in_kt -= k_tile_blks; ++kt; }
-    int cur_tgt_cl = contig_cl ? cl : 0;
-    int cur_rem_gtile = contig_cl ? 0 : cl;
-    int cur_half_h = contig_cl ? ((cl * my_tiles_total) & 1) : (cl & 1);
-    for (int t = 0; t < lt; ++t) {
-        if (contig_cl) {
-            ++cur_rem_gtile;
-            cur_half_h ^= 1;
-        } else {
-            cur_rem_gtile += 4;
-            if (cur_rem_gtile >= my_tiles_total) {
-                cur_rem_gtile -= my_tiles_total;
-                ++cur_tgt_cl;
-            }
-            cur_half_h = (cur_tgt_cl * my_tiles_total + cur_rem_gtile) & 1;
-        }
-    }
-    const long long half_tile_bytes = (long long)(16 * k_tile);
+    xfence_lock(my_eng);
 
-    __local__ __attribute__((aligned(64))) MiniBatchSP16 ring[4];
-    for (int i = 0; i < 4; ++i) ring[i].nb = 0;
-
-    int gstep = 0;
-    int held = 0;
-
-    auto run_step = [&](int do_dmain, int do_ds, int nxt_w, int nxt_cnt, int nxt_nsg, int nxt_dma, int nbuf) {
-        if (held) { xfence_unlock(my_eng); held = 0; }
-        sync();
-
-        if (do_dmain) {
-            if (cid == 0) {
-                xfence_lock(DMAIN_0);
-                auto slot = gptr_ci8(W_v7, ((long long)nxt_w * 8LL + (long long)(cl * 2)) * 32768LL);
-                dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
-                dma_i((int8_t *)(nbuf * 32768), lowptr(slot), nxt_dma);
-                held = 1;
-            } else if (cid == 1) {
-                xfence_lock(DMAIN_1);
-                auto slot = gptr_ci8(W_v7, ((long long)nxt_w * 8LL + (long long)(cl * 2 + 1)) * 32768LL);
-                dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
-                dma_i((int8_t *)(nbuf * 32768), lowptr(slot), nxt_dma);
-                held = 1;
-            }
-        }
-        if (do_ds) {
-            if (cid == 3) {
-                xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
-                ds_shuffle_cfg_blkx(nxt_cnt * 16);
-                ds_shuffle_batch(&((v32i8 *)0)[nbuf * 2048][0], (int8_t *)(nbuf * 32768), nxt_cnt * 16, DS_L1W);
-                ds_shuffle_cfg_blkx(nxt_nsg * 32);
-                ds_shuffle_batch(&((v32i8 *)0)[4096 + nbuf * 256][0], (int8_t *)(nbuf * 32768 + nxt_cnt * 512), nxt_nsg * 32, DS_L1W);
-                held = 1;
-            } else if (cid == 4) {
-                xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
-                ds_shuffle_cfg_blkx(nxt_cnt * 16);
-                ds_shuffle_batch(&((v32i8 *)0)[nbuf * 2048 + 960][0], (int8_t *)(nbuf * 32768), nxt_cnt * 16, DS_L1W);
-                ds_shuffle_cfg_blkx(nxt_nsg * 32);
-                ds_shuffle_batch(&((v32i8 *)0)[4096 + nbuf * 256 + 128][0], (int8_t *)(nbuf * 32768 + nxt_cnt * 512), nxt_nsg * 32, DS_L1W);
-                held = 1;
-            }
-        }
-
-        // Stage 0: MAC (gstep) - single port, nb <= 16
-        if (cid == 2) {
-            const MiniBatchSP16 & mb = ring[gstep & 3];
-            if (mb.nb > 0) {
-                const int b0 = mb.b0, nb = mb.nb, mbuf = gstep & 1, cbuf = mb.cbuf, port = mb.port;
-                v16f32 *e_lo = &((v16f32 *)0)[mbuf * 1024 +   0];
-                v16f32 *e_hi = &((v16f32 *)0)[mbuf * 1024 + 512];
-                v16f32 *sp   = &((v16f32 *)0)[2048 + mbuf * 512];
-                v32i8 *w  = &((v32i8 *)0)[cbuf * 2048 + port * 960];
-                v32i8 *sw = &((v32i8 *)0)[4096 + cbuf * 256 + port * 128];
-                xfence_lock(MAC);
-                mm_cfg_stride(1); mm_cfg_basic_int8(32, 16, 16); mm_cfg_dequant_scale(1.0f);
-                for (int b = 0; b < nb; ++b) {
-                    mm_int4(&e_lo[b << 5], &((v32i8 *)0)[0],  &w[(b0 + b) * 16], MAC_INT8_D8W4);
-                    mm_int4(&e_hi[b << 5], &((v32i8 *)0)[32], &w[(b0 + b) * 16], MAC_INT8_D8W4);
-                }
-                mm_cfg_dequant_scale(1.0f / 8.0f);
-                for (int b = 0; b < nb; ++b) {
-                    int bi = b0 + b;
-                    int g = bi >> 5, bk = bi & 31;
-                    mm_int8(&sp[b << 5], &((v32i8 *)0)[64 + (bk << 5)], &sw[g << 5]);
-                }
-                held = 1;
-            }
-        }
-
-        // Stage 1: EW (gstep - 1) - 2 calls of nb*32 (up to 512!)
-        if (cid == 5 && gstep >= 1) {
-            const int s = gstep - 1;
-            const MiniBatchSP16 & mb = ring[s & 3];
-            if (mb.nb > 0) {
-                const int nb = mb.nb, mbuf = s & 1;
-                v16f32 *e_lo = &((v16f32 *)0)[mbuf * 1024 +   0];
-                v16f32 *e_hi = &((v16f32 *)0)[mbuf * 1024 + 512];
-                v16f32 *sp   = &((v16f32 *)0)[2048 + mbuf * 512];
-                xfence_lock(EW);
-                ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
-                ew_cfg_coeff_scalar(0.f, 0.f, 1.f); ew_cfg_stream_size(nb << 5);
-                ew_dsmul(e_lo, e_lo, sp, EW_L2E);
-                ew_dsmul(e_hi, e_hi, sp, EW_L2E);
-                held = 1;
-            }
-        }
-
-        // Stage 2: RS (gstep - 2) - 2 groups (hi16=0, hi16=1) x 16 rows x nb*2 v16f32
-        if (cid == 6 && gstep >= 2) {
-            const int s = gstep - 2;
-            const MiniBatchSP16 & mb = ring[s & 3];
-            if (mb.nb > 0) {
-                const int nb = mb.nb, mbuf = s & 1;
-                v16f32 *e_lo = &((v16f32 *)0)[mbuf * 1024 +   0];
-                v16f32 *e_hi = &((v16f32 *)0)[mbuf * 1024 + 512];
-                const int rstr = nb << 1, gstr = rstr << 4;
-                xfence_lock(RS);
-                rs_col_cfg_stride(1, rstr, 1); rs_col_cfg_loop(16);
-                for (int b = 0; b < nb; ++b) {
-                    const int b32 = b << 5, b2 = b << 1;
-                    rs_col_batch(&e_lo[0 * gstr + b2 + 0][0], &e_lo[b32 +  0][0], NBANKS);
-                    rs_col_batch(&e_lo[0 * gstr + b2 + 1][0], &e_hi[b32 +  0][0], NBANKS);
-                    rs_col_batch(&e_lo[1 * gstr + b2 + 0][0], &e_lo[b32 + 16][0], NBANKS);
-                    rs_col_batch(&e_lo[1 * gstr + b2 + 1][0], &e_hi[b32 + 16][0], NBANKS);
-                }
-                held = 1;
-            }
-        }
-
-        // Stage 3: DMAOUT (gstep - 3) - 2 calls of 16 rows x 512B (or 4 calls of 8 rows x 512B for neox!)
-        if (cid == 7 && gstep >= 3) {
-            const int s = gstep - 3;
-            const MiniBatchSP16 & mb = ring[s & 3];
-            if (mb.nb > 0) {
-                const int nb = mb.nb, mbuf = s & 1, port = mb.port;
-                const int tgt_cl = mb.tgt_cl, rem_gtile = mb.rem_gtile;
-                const int kt_s = mb.kt, k_in_kt_s = mb.k_in_kt;
-                v16f32 *e = &((v16f32 *)0)[mbuf * 1024];
-                const int rstr = nb << 1, gstr = rstr << 4, src_bytes = nb << 7;
-                const long long k_in_kt_off = (long long)(k_in_kt_s << 5);
-                const int g_base = port << 1;
-                xfence_lock(DMAOUT);
-                if (!neox_perm) {
-                    const int pp_tile = (rem_gtile << 1) + port;
-                    const long long sub_idx = (long long)pp_tile * n_k + kt_s;
-                    const long long byte_off0 = (sub_idx * 8LL + (long long)(tgt_cl * 2)) * half_tile_bytes + k_in_kt_off;
-                    auto outp0 = gptr_i8(dst_ppw8, byte_off0);
-                    auto outp1 = gptr_i8(dst_ppw8, byte_off0 + half_tile_bytes);
-                    dma_cfg_2d(16, k_tile, src_bytes);
-                    dma_cfg(DMA_GM | DMA_INT8 | highptr(outp0), DMA_L2R | DMA_FP32, 127.0f);
-                    dma_o_2d(lowptr(outp0), &e[0], src_bytes);
-                    if (highptr(outp1) != highptr(outp0)) {
-                        dma_cfg(DMA_GM | DMA_INT8 | highptr(outp1), DMA_L2R | DMA_FP32, 127.0f);
-                    }
-                    dma_o_2d(lowptr(outp1), &e[gstr], src_bytes);
-                } else {
-                    const int half_h = mb.half_h;
-                    const int base_rem = rem_gtile & ~1;
-                    for (int gi = 0; gi < 2; ++gi) {
-                        const int g = g_base + gi;
-                        const int dst_g = (half_h << 1) + (g >> 1);
-                        const long long row_byte_off = (long long)((g & 1) << 3) * k_tile + k_in_kt_off;
-                        const int pp_port = dst_g & 1;
-                        const long long port_term = (long long)(tgt_cl * 2 + pp_port);
-                        for (int par = 0; par < 2; ++par) {
-                            const int d_rem = base_rem | par;
-                            const int pp_tile = (d_rem << 1) + (dst_g >> 1);
-                            const long long sub_idx = (long long)pp_tile * n_k + kt_s;
-                            const long long byte_off = (sub_idx * 8LL + port_term) * half_tile_bytes + row_byte_off;
-                            auto outp = gptr_i8(dst_ppw8, byte_off);
-                            dma_cfg(DMA_GM | DMA_INT8 | highptr(outp), DMA_L2R | DMA_FP32, 127.0f);
-                            dma_cfg_2d(8, k_tile, src_bytes << 1);
-                            dma_o_2d(lowptr(outp), &e[gi * gstr + par * rstr], src_bytes);
-                        }
-                    }
-                }
-                held = 1;
-            }
-        }
-        ++gstep;
-    };
-
-    for (int wi = w_start; wi < w_end; ++wi) {
-        const int cbuf = (wi - w_start) & 1, nbuf = 1 - cbuf;
-        const int has_next = (wi + 1 < w_end) ? 1 : 0;
-        const int gblk = wi * 60;
-        int cnt = total_blks_cl - gblk; if (cnt > 60) cnt = 60;
-        const int nxt_w = wi + 1;
-        int nxt_cnt = total_blks_cl - nxt_w * 60; if (nxt_cnt > 60) nxt_cnt = 60;
-        const int nxt_nsg = (nxt_cnt + 31) >> 5;
-        const int nxt_dma = nxt_cnt * 512 + nxt_nsg * 1024;
-
-        int pos = 0, st = 0;
-        while (pos < cnt) {
-            int rem_tile = kb - kb_idx;
-            int rem_kt = k_tile_blks - k_in_kt;
-            int nb = cnt - pos;
-            if (nb > 16) nb = 16;
-            if (nb > rem_tile) nb = rem_tile;
-            if (nb > rem_kt) nb = rem_kt;
-
-            for (int port = 0; port < 2; ++port) {
-                ring[gstep & 3] = {pos, nb, port, cur_tgt_cl, cur_rem_gtile, cur_half_h, kt, k_in_kt, cbuf};
-                run_step(has_next && (st == 0), has_next && (st == 1), nxt_w, nxt_cnt, nxt_nsg, nxt_dma, nbuf);
-                ++st;
-            }
-
-            pos += nb;
-            kb_idx += nb;
-            k_in_kt += nb;
-            if (k_in_kt == k_tile_blks) { k_in_kt = 0; ++kt; }
-            if (kb_idx == kb) {
-                kb_idx = 0; kt = 0; k_in_kt = 0;
-                ++lt;
-                if (contig_cl) {
-                    ++cur_rem_gtile;
-                    cur_half_h ^= 1;
-                } else {
-                    cur_rem_gtile += 4;
-                    if (cur_rem_gtile >= my_tiles_total) {
-                        cur_rem_gtile -= my_tiles_total;
-                        ++cur_tgt_cl;
-                    }
-                }
-            }
-        }
-    }
-
-    for (int d = 0; d < 3; ++d) {
-        ring[gstep & 3].nb = 0;
-        run_step(0, 0, 0, 0, 0, 0, 0);
-    }
-    if (held) { xfence_unlock(my_eng); }
+    // A stage delayed by d slots starts with d empty barriers and drains
+    // with 3-d. MAC -> EW -> RS -> DMAOUT share two slots per boundary,
+    // indexed by port (the inner loop always visits 0,1 in that order).
+    // Hold each engine lock through the loop, fencing before every sync.
+    const int delay = cid == 5 ? 1 : cid == 6 ? 2 : cid == 7 ? 3 : 0;
+    for (int i = 0; i < delay; ++i) barrier();
+    if (cid == 2)
+        pipeline<2>(dst_ppw8, W_v7, w_start, w_end, pack_nk, pack_kt);
+    else if (cid == 5)
+        pipeline<5>(dst_ppw8, W_v7, w_start, w_end, pack_nk, pack_kt);
+    else if (cid == 6)
+        pipeline<6>(dst_ppw8, W_v7, w_start, w_end, pack_nk, pack_kt);
+    else if (cid == 7)
+        pipeline<7>(dst_ppw8, W_v7, w_start, w_end, pack_nk, pack_kt);
+    else
+        pipeline<0>(dst_ppw8, W_v7, w_start, w_end, pack_nk, pack_kt);
+    for (int i = delay; i < 3; ++i) barrier();
+    xfence_unlock(my_eng);
     sync();
 }

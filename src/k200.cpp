@@ -1,4 +1,7 @@
 #include <thread>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #include <kunlun/k200.h>
 #include <xpu/runtime.h>
 #include <xpu/xdnn.h>
@@ -855,5 +858,5 @@ void m1_note_sdnn_clobber(int id); }
 #include "pp-prefill.inc"
 
 Statistics statistics() { return {{matmuls[0].load(),matmuls[1].load()},peer_copies.load(),peer_bytes.load()}; }
-const char * version() { return "0.7.21"; }
+const char * version() { return "0.7.22"; }
 } // namespace kunlun

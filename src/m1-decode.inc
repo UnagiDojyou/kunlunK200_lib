@@ -113,10 +113,10 @@ struct M1DecodeWorkspace::Impl {
     Kernel::Impl k_gu_swiglu_wave102;
     Kernel::Impl k_rope_flash_attn_h32;
     Kernel::Impl k_gemv_wave60;
-    Kernel::Impl k_gu_swiglu_wave60;
+    Kernel::Impl k_gu_swiglu_wave60, k_gu_pp4, k_down_pp4;
     Kernel::Impl k_fused_rope_fa_h32;
     Kernel::Impl k_sdnn_rms_pt;
-    Kernel::Impl k_lmhead_w8_lf;
+    Kernel::Impl k_lmhead_w8_lf, k_pack_lf, k_pack_qkv1;
     xdnn::Context * vendor = nullptr;
     std::unique_ptr<M1L3Buf> act_q[2];
     std::unique_ptr<M1L3Buf> act_s[2];
@@ -154,7 +154,7 @@ struct M1DecodeWorkspace::Impl {
     ~Impl() {
         if (vendor) xdnn::destroy_context(vendor);
         for (auto * k : {&k_gemv_s96, &k_gemv_gen, &k_sum_rms, &k_sum_rms_4cl, &k_swiglu, &k_gu_swiglu, &k_quant,
-                         &k_rope_kv, &k_softmax, &k_flash_kq, &k_flash_pv, &k_flash_attn_fused, &k_gemv_down_u86, &k_gemv_wo_u64, &k_rope_kv_h32, &k_flash_attn_fused_h32, &k_gemv_down_k11008, &k_lmhead_w8, &k_gemv_wave102, &k_gu_swiglu_wave102, &k_rope_flash_attn_h32, &k_gemv_wave60, &k_gu_swiglu_wave60, &k_fused_rope_fa_h32, &k_sdnn_rms_pt, &k_lmhead_w8_lf}) {
+                         &k_rope_kv, &k_softmax, &k_flash_kq, &k_flash_pv, &k_flash_attn_fused, &k_gemv_down_u86, &k_gemv_wo_u64, &k_rope_kv_h32, &k_flash_attn_fused_h32, &k_gemv_down_k11008, &k_lmhead_w8, &k_gemv_wave102, &k_gu_swiglu_wave102, &k_rope_flash_attn_h32, &k_gemv_wave60, &k_gu_swiglu_wave60, &k_gu_pp4, &k_down_pp4, &k_fused_rope_fa_h32, &k_sdnn_rms_pt, &k_lmhead_w8_lf, &k_pack_lf, &k_pack_qkv1}) {
             if (k->code) xpu_free(k->code);
         }
     }
@@ -195,6 +195,8 @@ static void m1_ensure_init(M1DecodeWorkspace::Impl & s, int id) {
     load_kernel(s.k_gu_swiglu_wave102, "kunlun-gu-swiglu-q8-wave102", id, true);
     load_kernel(s.k_rope_flash_attn_h32, "kunlun-m1-rope-flash-attn-h32", id, true);
     load_kernel(s.k_gemv_wave60, "kunlun-q4-q8-gemv-wave60", id, true);
+    load_kernel(s.k_down_pp4, "kunlun-down-q8-pp4", id, true);
+    load_kernel(s.k_gu_pp4, "kunlun-gu-swiglu-q8-pp4", id, true);
     load_kernel(s.k_gu_swiglu_wave60, "kunlun-gu-swiglu-q8-wave60", id, true);
     load_kernel(s.k_fused_rope_fa_h32, "kunlun-m1-fused-rope-fa-h32", id, true);
     load_kernel(s.k_sdnn_rms_pt, "kunlun-sdnn-rms-pt", id, true);
@@ -290,6 +292,15 @@ bool m1_v7_weight_ready(const CommonQ4Weight & w, bool * super96) {
     if (!w.v7_ready()) return false;
     if (super96) *super96 = w.v7_super96();
     return true;
+}
+
+// Single-device FFN only. The TP and attention callers still require V7.
+bool m1_1pd_ffn_ready(const CommonQ4Weight & g, const CommonQ4Weight & u, const CommonQ4Weight & d) {
+    if (g.info().k != 4096 || g.info().n != 11008 || u.info().k != 4096 || u.info().n != 11008 ||
+        d.info().k != 11008 || d.info().n != 4096) return false;
+    if (g.v7_ready() && u.v7_ready() && d.v7_ready()) return true;
+    const bool gu = (g.pp_w4_ready() && u.pp_w4_ready()) || (g.v7_wave60() && u.v7_wave60());
+    return gu && (d.pp_w4_ready() || d.v7_wave60());
 }
 
 void * m1_peer_recv_buffer(M1DecodeWorkspace & ws, int id) {
@@ -984,7 +995,7 @@ static inline void m1_launch_sdnn_rms_pt(
 }
 
 static void m1_ensure_qkv1_wave60(
-    M1LayerState & ls, int id,
+    Kernel::Impl & kernel, M1LayerState & ls, int id,
     const CommonQ4Weight & wq, const CommonQ4Weight & wk, const CommonQ4Weight & wv)
 {
     const uint64_t g0 = wq.generation();
@@ -992,65 +1003,16 @@ static void m1_ensure_qkv1_wave60(
     const uint64_t g2 = wv.generation();
     if (ls.qkv1_w && ls.qkv1_ws_cl &&
         ls.qkv1_generation[0] == g0 && ls.qkv1_generation[1] == g1 && ls.qkv1_generation[2] == g2) return;
-    const int src_blks = 16 * 128;   // 2048 blocks/cluster per matrix
-    const int src_waves = (src_blks + 59) / 60; // 35
-    const size_t src_bytes = (size_t)src_waves * 8ULL * 32768ULL;
-    const int dst_blks = 48 * 128;   // 6144 blocks/cluster fused QKV1
-    const int dst_waves = (dst_blks + 59) / 60; // 103
-    const size_t dst_bytes = (size_t)dst_waves * 8ULL * 32768ULL;
-
-    check(xpu_wait());
-    std::vector<int8_t> h_src[3];
-    std::vector<float>  h_ws[3];
-    const CommonQ4Weight * ws_arr[3] = {&wq, &wk, &wv};
-    for (int m = 0; m < 3; ++m) {
-        h_src[m].resize(src_bytes);
-        h_ws[m].resize(4096);
-        check(xpu_memcpy(h_src[m].data(), ws_arr[m]->data(), src_bytes, XPU_DEVICE_TO_HOST));
-        check(xpu_memcpy(h_ws[m].data(), ws_arr[m]->v7_ws_cl_data(), 4096 * sizeof(float), XPU_DEVICE_TO_HOST));
-    }
-    check(xpu_wait());
-
-    std::vector<int8_t> h_dst(dst_bytes, 0);
-    std::vector<float>  h_dst_ws(12288, 0.0f);
-    for (int cl = 0; cl < 4; ++cl) {
-        for (int m = 0; m < 3; ++m) {
-            std::memcpy(&h_dst_ws[(cl * 48 + m * 16) * 64], &h_ws[m][cl * 16 * 64], 16 * 64 * sizeof(float));
-        }
-        for (int port = 0; port < 2; ++port) {
-            const int cp = cl * 2 + port;
-            for (int m = 0; m < 3; ++m) {
-                for (int bs = 0; bs < src_blks; ++bs) {
-                    const int wv_s = bs / 60, bi_s = bs % 60;
-                    const int cnt_s = std::min(60, src_blks - wv_s * 60);
-                    const int nsg_s = (cnt_s + 31) / 32;
-                    const int8_t * slot_s = h_src[m].data() + ((size_t)wv_s * 8ULL + (size_t)cp) * 32768ULL;
-                    const int gs = bi_s >> 5, bks = bi_s & 31, hs = bks >> 4, ks = bks & 15;
-
-                    const int bd = m * src_blks + bs;
-                    const int wv_d = bd / 60, bi_d = bd % 60;
-                    const int cnt_d = std::min(60, dst_blks - wv_d * 60);
-                    const int nsg_d = (cnt_d + 31) / 32;
-                    int8_t * slot_d = h_dst.data() + ((size_t)wv_d * 8ULL + (size_t)cp) * 32768ULL;
-                    const int gd = bi_d >> 5, bkd = bi_d & 31, hd = bkd >> 4, kd = bkd & 15;
-
-                    for (int bank = 0; bank < 16; ++bank) {
-                        std::memcpy(slot_d + (size_t)bank * (cnt_d * 32) + bi_d * 32,
-                                    slot_s + (size_t)bank * (cnt_s * 32) + bi_s * 32, 32);
-                        const int8_t * sb_s = slot_s + (size_t)cnt_s * 512 + (size_t)bank * (nsg_s * 64) + (size_t)gs * 64;
-                        int8_t * sb_d = slot_d + (size_t)cnt_d * 512 + (size_t)bank * (nsg_d * 64) + (size_t)gd * 64;
-                        sb_d[hd * 32 +  0 + kd] = sb_s[hs * 32 +  0 + ks];
-                        sb_d[hd * 32 + 16 + kd] = sb_s[hs * 32 + 16 + ks];
-                    }
-                }
-            }
-        }
-    }
+    // Keep the combined layout across tokens. Build it on the device to
+    // avoid the host round trip and the extra host buffers on first use.
     select(id);
-    ls.qkv1_w.reset(new Buffer(id, aligned(dst_bytes)));
-    ls.qkv1_ws_cl.reset(new Buffer(id, aligned(12288 * sizeof(float))));
-    check(xpu_memcpy(ls.qkv1_w->data(), h_dst.data(), dst_bytes, XPU_HOST_TO_DEVICE));
-    check(xpu_memcpy(ls.qkv1_ws_cl->data(), h_dst_ws.data(), 12288 * sizeof(float), XPU_HOST_TO_DEVICE));
+    load_kernel(kernel, "kunlun-m1-pack-qkv1", id);
+    ls.qkv1_w.reset(new Buffer(id, 103ULL * 8 * 32768));
+    ls.qkv1_ws_cl.reset(new Buffer(id, 12288 * sizeof(float)));
+    native_launch(kernel, {native_arg(ls.qkv1_w->data()), native_arg(ls.qkv1_ws_cl->data()),
+                           native_arg(wq.data()), native_arg(wk.data()), native_arg(wv.data()),
+                           native_arg(wq.v7_ws_cl_data()), native_arg(wk.v7_ws_cl_data()),
+                           native_arg(wv.v7_ws_cl_data())}, 16);
     check(xpu_wait());
     ls.qkv1_generation[0] = g0; ls.qkv1_generation[1] = g1; ls.qkv1_generation[2] = g2;
     ls.qkv_valid = false;
@@ -1142,7 +1104,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
                 if (!ls.qkv1_w || !ls.qkv1_ws_cl ||
                     ls.qkv1_generation[0] != wq->generation() || ls.qkv1_generation[1] != wk->generation() || ls.qkv1_generation[2] != wv->generation()) {
                     m1_flush_pending_w60(s);
-                    m1_ensure_qkv1_wave60(ls, id, *wq, *wk, *wv);
+                    m1_ensure_qkv1_wave60(s.k_pack_qkv1, ls, id, *wq, *wk, *wv);
                 }
             }
             M1Wave60CfgDev cfg{};
@@ -1221,7 +1183,9 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
         const bool wo_pt = m1_wo_pt_enabled() || (s_aligned > 512);
         const void * mrow = (const char *)s.attn_mask_tab->data() + (size_t)rem * 128;
 
-        if (s_aligned <= 512) {
+        const char * long_fa = std::getenv("KUNLUN_M1_FA_1024");
+        const bool fused_fa = s_aligned <= 512 || (s_aligned <= 1024 && long_fa && *long_fa == '1');
+        if (fused_fa) {
             const uint64_t se = m1_sig_epoch[id].load(std::memory_order_relaxed);
             const int load_sig = (!s.sig_loaded || s.sig_loaded_epoch != se) ? 1 : 0;
             if (load_sig) { s.sig_loaded = true; s.sig_loaded_epoch = se; }
@@ -1322,7 +1286,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             wcfg.k_val = wwo->info().k;
             wcfg.nmat = 1;
             wcfg.act_s_groups = wo_pt ? 1 : 4;
-            wcfg.rms_enable = (s_aligned > 512) ? 2 : 0;
+            wcfg.rms_enable = fused_fa ? 0 : 2;
             void * cfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 2) * 256ULL;
             if (!ls.wo_valid || std::memcmp(&ls.last_wo_cfg, &wcfg, sizeof(wcfg)) != 0) {
                 check(xpu_memcpy(cfg_dev, &wcfg, sizeof(wcfg), XPU_HOST_TO_DEVICE));
@@ -1477,9 +1441,8 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
     auto & s = *ws.impl_;
     require(id == 0 || id == 1);
     require(layer_idx >= 0 && layer_idx < 64);
-    m1_require_q4_weight(wg, id, 4096, 11008);
-    m1_require_q4_weight(wu, id, 4096, 11008);
-    m1_require_q4_weight(wd, id, 11008, 4096);
+    require(wg && wu && wd && wg->info().device == id && wu->info().device == id && wd->info().device == id);
+    require(m1_1pd_ffn_ready(*wg, *wu, *wd));
     m1_require_f32_ptr(res_out);
     m1_require_f32_ptr(partial);
     m1_require_f32_ptr(residual);
@@ -1495,7 +1458,9 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
     double _tp = g_m1_prof1pd.enabled ? (xpu_wait(), m1_now_ms()) : 0.0;
     const CommonQ4Weight * w_gate_c = swap_glu ? wu : wg;
     const CommonQ4Weight * w_up_c   = swap_glu ? wg : wu;
-    if (w_gate_c && w_up_c && wd && w_gate_c->v7_wave60() && w_up_c->v7_wave60() && wd->v7_wave60()) {
+    const bool gu4 = w_gate_c->pp_w4_ready() && w_up_c->pp_w4_ready();
+    const bool down4 = wd->pp_w4_ready();
+    if ((gu4 || (w_gate_c->v7_wave60() && w_up_c->v7_wave60())) && (down4 || wd->v7_wave60())) {
         auto & ls = s.layers[layer_idx];
         m1_flush_pending_w60(s);
         const bool use_l3_res = m1_l3_res_enabled() && (w_gate_c->info().k <= 4096) && (wd->info().n <= 4096);
@@ -1522,8 +1487,8 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
             gcfg.act_s_out = (uint64_t)(uintptr_t)s.act_s[1]->data();
             gcfg.w_gate = (uint64_t)(uintptr_t)w_gate_c->data();
             gcfg.w_up   = (uint64_t)(uintptr_t)w_up_c->data();
-            gcfg.ws_gate = (uint64_t)(uintptr_t)w_gate_c->v7_ws_cl_data();
-            gcfg.ws_up   = (uint64_t)(uintptr_t)w_up_c->v7_ws_cl_data();
+            gcfg.ws_gate = (uint64_t)(uintptr_t)(gu4 ? w_gate_c->w8_scales_data() : w_gate_c->v7_ws_cl_data());
+            gcfg.ws_up   = (uint64_t)(uintptr_t)(gu4 ? w_up_c->w8_scales_data() : w_up_c->v7_ws_cl_data());
             gcfg.act_q_in = (uint64_t)(uintptr_t)s.act_q[0]->data();
             gcfg.act_s_in = (uint64_t)(uintptr_t)s.act_s[0]->data();
             gcfg.sig_ktbl = (uint64_t)(uintptr_t)kt_ptr;
@@ -1546,7 +1511,7 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
             }
             check(xpu_launch_argument_set(&cfg_dev, 8, 0));
             check(xpu_launch_config(4, 8));
-            check(xpu_launch_async(s.k_gu_swiglu_wave60.fn));
+            check(xpu_launch_async(gu4 ? s.k_gu_pp4.fn : s.k_gu_swiglu_wave60.fn));
         }
         if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_gu += _t - _tp; _tp = _t; }
 
@@ -1554,7 +1519,7 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
             M1Wave60CfgDev dcfg{};
             dcfg.y[0] = (uint64_t)(uintptr_t)down_out_eff;
             dcfg.w[0] = (uint64_t)(uintptr_t)wd->data();
-            dcfg.ws[0] = (uint64_t)(uintptr_t)wd->v7_ws_cl_data();
+            dcfg.ws[0] = (uint64_t)(uintptr_t)(down4 ? wd->w8_scales_data() : wd->v7_ws_cl_data());
             dcfg.act_q = (uint64_t)(uintptr_t)s.act_q[1]->data();
             dcfg.act_s4 = (uint64_t)(uintptr_t)s.act_s[1]->data();
             dcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
@@ -1570,7 +1535,11 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
                 ls.last_down_cfg = dcfg; ls.down_valid = true;
             }
             if (use_l3_res && s.partial_buf && down_out == s.partial_buf->data()) s.l3_partial_live = true;
-            if (m1_w60_chain_enabled() && !g_m1_prof1pd.enabled) {
+            if (down4) {
+                check(xpu_launch_argument_set(&cfg_dev, 8, 0));
+                check(xpu_launch_config(4, 8));
+                check(xpu_launch_async(s.k_down_pp4.fn));
+            } else if (m1_w60_chain_enabled() && !g_m1_prof1pd.enabled) {
                 s.pending_w60_cfg = cfg_dev;
             } else {
                 m1_launch_w60_pair(s, cfg_dev, nullptr);
@@ -1674,7 +1643,7 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
     const int n_vocab = w_out.info().n;
     const bool use_q4_lm = m1_lmhead_q4_enabled() && (w_out.info().k == 4096) && ((n_vocab % 256) == 0);
     const bool use_lf_w8 = !use_q4_lm && (w_out.info().k == 4096) && ((n_vocab % 256) == 0);
-    const void * wp_lf = use_lf_w8 ? q6_ensure_w8_sdnn_lf(*w_out.impl_) : nullptr;
+    const void * wp_lf = use_lf_w8 ? q6_ensure_w8_sdnn_lf(*w_out.impl_, s.k_pack_lf) : nullptr;
     const bool ok_q4_lm = use_q4_lm && q6_ensure_q4_wave60(*w_out.impl_);
     check(xpu_set_device(id));
 
