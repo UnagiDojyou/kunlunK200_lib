@@ -435,9 +435,11 @@ static void m1_tp_wave(M1DecodeWorkspace::Impl &s, void *y0,void *y1,void *y2,
         c.act_s4=(uintptr_t)s.peer_recv->data(); c.rms_enable=3;
     }
     void *cfg=s.tp_desc(c), *nil=nullptr, *bar=s.w60_bar->data();
+    uint32_t zero_seq=0;
     check(xpu_launch_argument_set(&cfg,8,0));
     check(xpu_launch_argument_set(&nil,8,8));
     check(xpu_launch_argument_set(&bar,8,16));
+    check(xpu_launch_argument_set(&zero_seq,4,24));
     check(xpu_launch_config(4,8));
     check(xpu_launch_async((grouped||rms)?s.k_gemv_wave60.fn:s.k_tp_gemv.fn));
 }
@@ -533,9 +535,11 @@ void m1_sum_res_rms_mul_q8_submit(M1DecodeWorkspace & ws, int id,
         s.pending_w60_cfg = nullptr;
         void * cfg2 = nullptr;
         void * bar = s.w60_bar->data();
+        uint32_t zero_seq = 0;
         check(xpu_launch_argument_set(&cfg1, 8, 0));
         check(xpu_launch_argument_set(&cfg2, 8, 8));
         check(xpu_launch_argument_set(&bar,  8, 16));
+        check(xpu_launch_argument_set(&zero_seq, 4, 24));
         check(xpu_launch_config(4, 8));
         check(xpu_launch_async(s.k_gemv_wave60.fn));
     }
@@ -966,9 +970,11 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
             }
             void * nil = nullptr;
             void * bar = s.w60_bar->data();
+            uint32_t zero_seq = 0;
             check(xpu_launch_argument_set(&qcfg_dev, 8, 0));
             check(xpu_launch_argument_set(&nil, 8, 8));
             check(xpu_launch_argument_set(&bar, 8, 16));
+            check(xpu_launch_argument_set(&zero_seq, 4, 24));
             check(xpu_launch_config(4, 8));
             check(xpu_launch_async(s.k_gemv_wave60.fn));
         }
@@ -1106,6 +1112,7 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
         check(xpu_launch_argument_set(&wcfg_dev, 8, 0));
         check(xpu_launch_argument_set(&nil, 8, 8));
         check(xpu_launch_argument_set(&bar, 8, 16));
+        check(xpu_launch_argument_set(&out_seq, 4, 24));
         check(xpu_launch_config(4, 8));
         check(xpu_launch_async(s.k_gemv_wave60.fn));
         pk_mark(3, pk_t0); // 3=WO
@@ -1236,11 +1243,12 @@ bool m1_submit_attn_qkv_fast(M1DecodeWorkspace & ws, int id, int layer_idx,
     const uint64_t u_pe = (uint64_t)(uintptr_t)peer_eff;
     const uint64_t u_rs = (uint64_t)(uintptr_t)residual;
     const uint64_t u_nw = (uint64_t)(uintptr_t)norm_w;
+    const int need_pad0 = (pos_host < 128) ? 1 : 0;
     if (!(ls.qkv1_cfg_valid &&
           ls.last_qkv1_cfg.res_out == u_ro && ls.last_qkv1_cfg.partial == u_pt &&
           ls.last_qkv1_cfg.peer == u_pe && ls.last_qkv1_cfg.residual == u_rs &&
           ls.last_qkv1_cfg.norm_w == u_nw && ls.last_qkv1_cfg.w_qkv == (uint64_t)(uintptr_t)ls.qkv1_w->data() &&
-          ls.last_qkv1_cfg.pad0 == 1)) {
+          ls.last_qkv1_cfg.pad0 == need_pad0)) {
         M1Qkv1RmsCfgDev qcfg{};
         qcfg.y_qkv = (uint64_t)(uintptr_t)q_tmp;
         qcfg.w_qkv = (uint64_t)(uintptr_t)ls.qkv1_w->data();
@@ -1256,7 +1264,7 @@ bool m1_submit_attn_qkv_fast(M1DecodeWorkspace & ws, int id, int layer_idx,
         qcfg.eps = eps;
         qcfg.n_val = 6144;
         qcfg.k_val = 4096;
-        qcfg.pad0 = 1;
+        qcfg.pad0 = need_pad0;
         check(xpu_memcpy(qcfg_dev, &qcfg, sizeof(qcfg), XPU_HOST_TO_DEVICE));
         ls.last_qkv1_cfg = qcfg; ls.qkv1_cfg_valid = true; ls.qkv_valid = false;
     }
@@ -1317,42 +1325,104 @@ void m1_submit_attn_rfw_fast(M1DecodeWorkspace & ws, int id, int layer_idx,
     const uint64_t u_vc = (uint64_t)(uintptr_t)v_cache;
     const uint64_t u_wo = (uint64_t)(uintptr_t)wo_out;
     const uint64_t u_ww = (uint64_t)(uintptr_t)wwo->data();
-    if (!(ls.rfw_cfg_valid &&
-          ls.last_rfw_cfg.k_cache == u_kc && ls.last_rfw_cfg.v_cache == u_vc &&
-          ls.last_rfw_cfg.wo_out == u_wo && ls.last_rfw_cfg.w_wo == u_ww &&
-          ls.last_rfw_cfg.kv_stride_elems == kv_stride_elems)) {
-        M1RopeFaWoCfgDev fcfg{};
-        fcfg.act_q = (uint64_t)(uintptr_t)s.act_q[0]->data();
-        fcfg.q_f32 = (uint64_t)(uintptr_t)s.q_f16->data();
-        fcfg.q_in = (uint64_t)(uintptr_t)(qkv_tmp + 0);
-        fcfg.k_in = (uint64_t)(uintptr_t)(qkv_tmp + 8192);
-        fcfg.v_in = (uint64_t)(uintptr_t)(qkv_tmp + 16384);
-        fcfg.k_cache = u_kc;
-        fcfg.v_cache = u_vc;
-        fcfg.peaks = (uint64_t)(uintptr_t)peaks_ptr;
-        fcfg.cos_sin_tab = (uint64_t)(uintptr_t)s.cos_sin_split->data();
-        fcfg.mask_row = (uint64_t)(uintptr_t)s.attn_mask_tab->data();
-        fcfg.scratch = (uint64_t)(uintptr_t)s.attn_scores->data();
-        fcfg.sig_ktbl = (uint64_t)(uintptr_t)s.sig_ktbl->data();
-        fcfg.sig_btbl = (uint64_t)(uintptr_t)s.sig_btbl->data();
-        fcfg.pos_ptr = 0;
-        fcfg.wo_out = u_wo;
-        fcfg.w_wo = u_ww;
-        fcfg.ws_wo = (uint64_t)(uintptr_t)wwo->v7_ws_cl_data();
-        fcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
-        fcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
-        fcfg.kv_stride_elems = kv_stride_elems;
-        fcfg.scale = scale;
-        check(xpu_memcpy(rcfg_dev, &fcfg, sizeof(fcfg), XPU_HOST_TO_DEVICE));
-        ls.last_rfw_cfg = fcfg; ls.rfw_cfg_valid = true; ls.rfa_valid = false;
+    if (s_aligned_fast <= 128) {
+        if (!(ls.rfw_cfg_valid &&
+              ls.last_rfw_cfg.k_cache == u_kc && ls.last_rfw_cfg.v_cache == u_vc &&
+              ls.last_rfw_cfg.wo_out == u_wo && ls.last_rfw_cfg.w_wo == u_ww &&
+              ls.last_rfw_cfg.kv_stride_elems == kv_stride_elems)) {
+            M1RopeFaWoCfgDev fcfg{};
+            fcfg.act_q = (uint64_t)(uintptr_t)s.act_q[0]->data();
+            fcfg.q_f32 = (uint64_t)(uintptr_t)s.q_f16->data();
+            fcfg.q_in = (uint64_t)(uintptr_t)(qkv_tmp + 0);
+            fcfg.k_in = (uint64_t)(uintptr_t)(qkv_tmp + 8192);
+            fcfg.v_in = (uint64_t)(uintptr_t)(qkv_tmp + 16384);
+            fcfg.k_cache = u_kc;
+            fcfg.v_cache = u_vc;
+            fcfg.peaks = (uint64_t)(uintptr_t)peaks_ptr;
+            fcfg.cos_sin_tab = (uint64_t)(uintptr_t)s.cos_sin_split->data();
+            fcfg.mask_row = (uint64_t)(uintptr_t)s.attn_mask_tab->data();
+            fcfg.scratch = (uint64_t)(uintptr_t)s.attn_scores->data();
+            fcfg.sig_ktbl = (uint64_t)(uintptr_t)s.sig_ktbl->data();
+            fcfg.sig_btbl = (uint64_t)(uintptr_t)s.sig_btbl->data();
+            fcfg.pos_ptr = 0;
+            fcfg.wo_out = u_wo;
+            fcfg.w_wo = u_ww;
+            fcfg.ws_wo = (uint64_t)(uintptr_t)wwo->v7_ws_cl_data();
+            fcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+            fcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+            fcfg.kv_stride_elems = kv_stride_elems;
+            fcfg.scale = scale;
+            check(xpu_memcpy(rcfg_dev, &fcfg, sizeof(fcfg), XPU_HOST_TO_DEVICE));
+            ls.last_rfw_cfg = fcfg; ls.rfw_cfg_valid = true; ls.rfa_valid = false;
+        }
+        check(xpu_launch_argument_set(&rcfg_dev, 8, 0));
+        check(xpu_launch_argument_set(&rbar, 8, 8));
+        check(xpu_launch_argument_set(&pack_pos_sa_rfw, 4, 16));
+        check(xpu_launch_argument_set(&pack_flags, 4, 20));
+        check(xpu_launch_argument_set(&out_seq, 4, 24));
+        check(xpu_launch_config(4, 8));
+        check(xpu_launch_async(s.k_rope_fa_wo_h16.fn));
+        return;
+    }
+
+    // s_aligned_fast > 128 (up to 2048): full-speed k_fused_rope_fa_h16 + k_gemv_wave60 with out_seq
+    if (!(ls.rfa_valid &&
+          ls.last_rfa_cfg.k_cache == u_kc && ls.last_rfa_cfg.v_cache == u_vc &&
+          ls.last_rfa_cfg.kv_stride_elems == kv_stride_elems && ls.last_rfa_cfg.pos_ptr == 0)) {
+        M1FusedRopeFaCfgDev rcfg{};
+        rcfg.act_q = (uint64_t)(uintptr_t)s.act_q[0]->data();
+        rcfg.act_s = (uint64_t)(uintptr_t)s.act_s[0]->data();
+        rcfg.q_f32 = (uint64_t)(uintptr_t)s.q_f16->data();
+        rcfg.q_in = (uint64_t)(uintptr_t)(qkv_tmp + 0);
+        rcfg.k_in = (uint64_t)(uintptr_t)(qkv_tmp + 8192);
+        rcfg.v_in = (uint64_t)(uintptr_t)(qkv_tmp + 16384);
+        rcfg.k_cache = u_kc;
+        rcfg.v_cache = u_vc;
+        rcfg.peaks = (uint64_t)(uintptr_t)peaks_ptr;
+        rcfg.cos_sin_tab = (uint64_t)(uintptr_t)s.cos_sin_tab->data();
+        rcfg.mask_row = (uint64_t)(uintptr_t)s.attn_mask_tab->data();
+        rcfg.scratch = (uint64_t)(uintptr_t)s.attn_scores->data();
+        rcfg.sig_ktbl = (uint64_t)(uintptr_t)s.sig_ktbl->data();
+        rcfg.sig_btbl = (uint64_t)(uintptr_t)s.sig_btbl->data();
+        rcfg.pos_ptr = 0;
+        rcfg.kv_stride_elems = kv_stride_elems;
+        rcfg.scale = scale;
+        check(xpu_memcpy(rcfg_dev, &rcfg, sizeof(rcfg), XPU_HOST_TO_DEVICE));
+        ls.last_rfa_cfg = rcfg; ls.rfa_valid = true; ls.rfw_cfg_valid = false;
     }
     check(xpu_launch_argument_set(&rcfg_dev, 8, 0));
     check(xpu_launch_argument_set(&rbar, 8, 8));
     check(xpu_launch_argument_set(&pack_pos_sa_rfw, 4, 16));
     check(xpu_launch_argument_set(&pack_flags, 4, 20));
+    check(xpu_launch_config(4, 8));
+    check(xpu_launch_async(s.k_fused_rope_fa_h16.fn));
+
+    void * wcfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 2) * 256ULL;
+    if (!(ls.wo_valid && ls.last_wo_cfg.y[0] == u_wo && ls.last_wo_cfg.w[0] == u_ww)) {
+        M1Wave60CfgDev wcfg{};
+        wcfg.y[0] = u_wo;
+        wcfg.w[0] = u_ww;
+        wcfg.ws[0] = (uint64_t)(uintptr_t)wwo->v7_ws_cl_data();
+        wcfg.act_q = (uint64_t)(uintptr_t)s.act_q[0]->data();
+        wcfg.act_s4 = (uint64_t)(uintptr_t)s.act_s[0]->data();
+        wcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+        wcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+        wcfg.n_per_mat = wwo->info().n;
+        wcfg.k_val = wwo->info().k;
+        wcfg.nmat = 1;
+        wcfg.act_s_groups = 1;
+        wcfg.rms_enable = 0;
+        check(xpu_memcpy(wcfg_dev, &wcfg, sizeof(wcfg), XPU_HOST_TO_DEVICE));
+        ls.last_wo_cfg = wcfg; ls.wo_valid = true;
+    }
+    void * nil = nullptr;
+    void * bar = s.w60_bar->data();
+    check(xpu_launch_argument_set(&wcfg_dev, 8, 0));
+    check(xpu_launch_argument_set(&nil, 8, 8));
+    check(xpu_launch_argument_set(&bar, 8, 16));
     check(xpu_launch_argument_set(&out_seq, 4, 24));
     check(xpu_launch_config(4, 8));
-    check(xpu_launch_async(s.k_rope_fa_wo_h16.fn));
+    check(xpu_launch_async(s.k_gemv_wave60.fn));
 }
 
 void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
@@ -1607,9 +1677,11 @@ static inline bool m1_l3_res_enabled() {
 }
 static inline void m1_launch_w60_pair(M1DecodeWorkspace::Impl & s, void * cfg1, void * cfg2) {
     void * bar = s.w60_bar->data();
+    uint32_t zero_seq = 0;
     check(xpu_launch_argument_set(&cfg1, 8, 0));
     check(xpu_launch_argument_set(&cfg2, 8, 8));
     check(xpu_launch_argument_set(&bar,  8, 16));
+    check(xpu_launch_argument_set(&zero_seq, 4, 24));
     check(xpu_launch_config(4, 8));
     check(xpu_launch_async(s.k_gemv_wave60.fn));
 }
