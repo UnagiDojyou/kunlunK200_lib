@@ -219,3 +219,29 @@ and TG-only 100-repetition stress complete without a timeout; PPL/logits and
 verify results are unchanged. The library version is 0.7.21. Other M1/FFN and
 PP kernels still lack the backoff; see the
 [TG timeout fix report](docs/pp1pd-1500-tg-timeout-fix-report.ja.md).
+
+### 0.7.22
+
+Adds V7 prefill speedups: paired CDNN dequantization with early next-Q and
+next-WO prefetch, optional PP4 W4 K-tile pairing for prefill and M=1 decode,
+device-side QKV1 and Q6 LF packing, lazy score/KV allocation, and KL1 stream
+queue-collision retry. Independent measurements on Llama 2 7B Q4_0: PP512
+1670 tok/s (from 1470), PP1024 1201 tok/s, PPL 4.4925 unchanged, and
+512+128 decode logits bitwise equal with `KUNLUN_M1_FA_1024=1`. The library
+version is 0.7.22. Known limitations: the default without
+`KUNLUN_M1_FA_1024=1` has slower PG and different long-context decode logits;
+PP4 W4 modes change quality (gud PPL 4.6246); 64-token prefill retains the old
+V7 first-run variability; see the
+[PP4/prefill review](docs/pp1pd-1500-pp-bit-review.ja.md).
+
+### 0.7.23
+
+Adds two-PD (Tensor Split) V7 optimization: TP prefill/decode fast paths, V7
+attention and wave60 kernels, duplex/lookahead scheduling, peer P2P buffers,
+and TP M1 decode. With the 2PD tensor split and the TP fast environment
+(`KUNLUN_TP_DUPLEX`, `LOOKAHEAD`, `FA`, `RMS`, `W60`, `PP`, `HYBRID` all 1),
+independent Llama 2 7B Q4_0 measurements improve PP512 from 804.7 to 3031
+tok/s, TG128 from 52.0 to 79.6 tok/s, and PG512+128 from 192.3 to 308.2 tok/s.
+The library version is 0.7.23. Critical caveat: without those TP flags the
+2PD tensor-split M=1 generation path hung in validation (PD0/PD1 kernel
+timeouts); see the [TP V7 review](docs/pp1pd-1500-tp-v7-review.ja.md).

@@ -19,7 +19,7 @@
   "pp_w8_payload_bytes": "N * (K==11008 ? 11136 : K) for K=4096/N=4096, K=4096/N=11008, K=11008/N=4096 when KUNLUN_PP_W8=1 (default 0)",
   "pp_w8_storage": "pp_w8_ready()/pp_w8_neox() report the rowwise INT8 layout. PP W8 has no diagnostic activation view (quantization() components=0); pair and row-gather paths reject it.",
   "pp_w4_payload_bytes": "N * (K==11008 ? 11136 : K) / 2 for the same shapes when KUNLUN_PP_W4=1 (default 0); selection also depends on the tensor name and KUNLUN_PP_W4_* settings",
-  "pp_w4_storage": "pp_w4_ready() reports the rowwise 4-bit layout; PP W4 implies pp_w8_ready(). A per-matrix NMSE failure allocates an additional W8 buffer. No diagnostic activation view; pair and row-gather paths reject it.",
+  "pp_w4_storage": "pp_w4_ready() reports the rowwise 4-bit layout with adjacent K tiles paired per port for PP4 prefill and M=1 decode; PP W4 implies pp_w8_ready(). A per-matrix NMSE failure allocates an additional W8 buffer. No diagnostic activation view; pair and row-gather paths reject it. Host library and kernels must be rebuilt together.",
   "persistent_header_bytes": 0,
   "metadata_location": "host handle",
   "signed_q": "GGUF nibble minus 8; packed two-complement adjacent K",
