@@ -77,7 +77,7 @@ private:
     Impl * impl_;
     friend bool get_rows_f32(Kernel &,int,void *,size_t,const void *,size_t,const int32_t *,size_t,int,int,int);
     friend bool common_q4_get_rows(Kernel &,int,void *,size_t,const CommonQ4Weight &,const int32_t *,size_t,int);
-    friend bool common_q4_get_rows_async(Kernel &,int,void *,size_t,const CommonQ4Weight &,const int32_t *,size_t,int);
+    friend bool common_q4_get_rows_async(Kernel &,int,void *,size_t,const CommonQ4Weight &,const int32_t *,size_t,int,void *);
     friend FlashStatistics flash_statistics(const Kernel &);
     friend FlashInspection flash_inspection(const Kernel &);
     friend bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,size_t qb,const void *k,size_t kb,const void *v,size_t vb,const void *mask,size_t mb,const Flash4Layout &p,bool,int);
@@ -200,6 +200,8 @@ private:
  friend int q6_k_matmul_pair(Q6KWorkspace &,Q6KWorkspace &,void *,const Q6KWeight &,const Q6KWeight &,
                              const void *,const void *,Q6KPairTiming *);
  Impl*impl_;friend void q6_k_matmul(class Q6KWorkspace&,int,void*,const Q6KWeight&,const void*,int,InputType);
+ friend void m1_prepare_tp_lmhead(class M1DecodeWorkspace &, int, const Q6KWeight &);
+ friend void m1_submit_tp_final_lmhead(class M1DecodeWorkspace &, int, void *, const void *, const void *, const void *, float, const Q6KWeight &, int, int, const void *, uint32_t);
  friend void m1_submit_1pd_final_lmhead(class M1DecodeWorkspace&,int,void*,void*,const void*,const void*,const void*,float,void*,const Q6KWeight&);
 };
 class Q6KWorkspace {
@@ -339,7 +341,7 @@ private:
     Impl * impl_;
     friend bool common_q4_matmul_pair(CommonQ4Workspace &, int, void *, void *, const CommonQ4Weight &, const CommonQ4Weight &, const CommonQ4ActivationLease &, uint64_t);
     friend bool common_q4_get_rows(Kernel &,int,void *,size_t,const CommonQ4Weight &,const int32_t *,size_t,int);
-    friend bool common_q4_get_rows_async(Kernel &,int,void *,size_t,const CommonQ4Weight &,const int32_t *,size_t,int);
+    friend bool common_q4_get_rows_async(Kernel &,int,void *,size_t,const CommonQ4Weight &,const int32_t *,size_t,int,void *);
     friend void common_q4_matmul(class CommonQ4Workspace &, int, void *, const CommonQ4Weight &, const void *, int, InputType);
     friend bool common_q4_matmul_shared(class CommonQ4Workspace &, int, void *, const CommonQ4Weight &, const CommonQ4ActivationLease &, uint64_t);
 
@@ -439,7 +441,7 @@ bool common_q4_get_rows(Kernel &,int device,void *output,size_t output_bytes,con
 // Asynchronous variant. Descriptors, overlap and IDs are validated before
 // launch; the gather itself completes asynchronously. Caller must synchronize
 // the device before reading output or reusing the indices/weight.
-bool common_q4_get_rows_async(Kernel &,int device,void *output,size_t output_bytes,const CommonQ4Weight &,const int32_t *indices,size_t index_bytes,int rows);
+bool common_q4_get_rows_async(Kernel &,int device,void *output,size_t output_bytes,const CommonQ4Weight &,const int32_t *indices,size_t index_bytes,int rows, void * stream = nullptr);
 
 struct Statistics {
     size_t matmuls[2];
@@ -600,16 +602,37 @@ void * m1_gate_buf(M1DecodeWorkspace & ws, int id, int which);
 void * m1_partial_buf(M1DecodeWorkspace & ws, int id);
 void m1_peer_copy_direct(int dst, void * dp, int src, const void * sp, size_t bytes);
 void m1_wait_device(int id);
+void m1_prepare_qkv1_tp(M1DecodeWorkspace & ws, int id, int layer_idx,
+                        const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv);
 void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
                           void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
                           const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv,
                           void * k_cache, void * v_cache, const void * pos_ptr, int pos_host, int kv_stride_elems,
                           float scale, float freq_base, float freq_scale,
-                          void * wo_out, const CommonQ4Weight * wwo);
+                          void * wo_out, const CommonQ4Weight * wwo,
+                          const void * peer_override = nullptr, uint32_t expect_seq = 0, uint32_t out_seq = 0);
+bool m1_submit_attn_qkv_fast(M1DecodeWorkspace & ws, int id, int layer_idx,
+                             void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
+                             const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv,
+                             int pos_host, float freq_base, float freq_scale,
+                             const void * peer_override, uint32_t expect_seq);
+void m1_submit_attn_rfw_fast(M1DecodeWorkspace & ws, int id, int layer_idx,
+                             void * k_cache, void * v_cache, int pos_host, int kv_stride_elems,
+                             float scale, void * wo_out, const CommonQ4Weight * wwo, uint32_t out_seq);
 void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
                          void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
                          const CommonQ4Weight * wg, const CommonQ4Weight * wu, bool swap_glu,
-                         void * down_out, const CommonQ4Weight * wd);
+                         void * down_out, const CommonQ4Weight * wd, int layer_idx = -1,
+                         const void * peer_override = nullptr, uint32_t expect_seq = 0, uint32_t out_seq = 0);
+void * m1_lm_peer_buf(M1DecodeWorkspace & ws, int id);
+void * m1_l3_res_buf(M1DecodeWorkspace & ws, int id, int slot);
+const void * m1_cache_norm_w(M1DecodeWorkspace & ws, int id, int slot, const void * hbm_norm_w);
+void m1_prepare_tp_lmhead(M1DecodeWorkspace & ws, int id, const Q6KWeight & w_out);
+void m1_submit_tp_final_lmhead(M1DecodeWorkspace & ws, int id,
+                               void * logits_out, const void * partial, const void * residual,
+                               const void * norm_w, float eps, const Q6KWeight & w_out,
+                               int tile_start, int my_tiles,
+                               const void * peer_override = nullptr, uint32_t expect_seq = 0);
 void m1_quant_q8_submit(M1DecodeWorkspace & ws, int id, const void * x, int n, int slot = 0);
 void m1_gemv_submit(M1DecodeWorkspace & ws, int id, void * y0, void * y1, void * y2,
                     const CommonQ4Weight * w0, const CommonQ4Weight * w1, const CommonQ4Weight * w2,
@@ -691,9 +714,34 @@ struct PPPrefillRunSpec {
     void * last_res_out = nullptr;
 };
 
+struct TPPPrefillRunSpec {
+    int M = 0;
+    int pos0 = 0;
+    int slot0 = 0;
+    float rope_freq_base = 10000.0f;
+    float rope_freq_scale = 1.0f;
+    float attn_scale = 0.0883883476f;
+    const void * embd_f32[2] = {};
+    Kernel * embd_kern[2] = {};
+    const CommonQ4Weight * embd_w[2] = {};
+    const int32_t * embd_ids[2] = {};
+    size_t embd_bytes = 0;
+    size_t embd_ids_bytes = 0;
+    const PPPrefillLayerSpec * layers[2] = {};
+    int n_layers = 0;
+    const void * final_norm_w[2] = {};
+    float final_eps = 1e-5f;
+    void * final_norm_out[2] = {};
+    void * last_res_out[2] = {};
+    void * tail_wo_local[2] = {};
+    void * tail_wo_peer[2] = {};
+    void * tail_res[2] = {};
+};
+
 class TPV7Prefill {
     struct Impl;
     Impl *impl_;
+    friend void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSpec & spec);
 public:
     TPV7Prefill();
     ~TPV7Prefill();
@@ -705,6 +753,8 @@ public:
     void *receive(int device);
     void run(int device,void *y,const void *x,int rows,const CommonQ4Weight &weight,const CommonQ4Weight *up=nullptr);
 };
+
+void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSpec & spec);
 
 class PPPrefillWorkspace {
 public:

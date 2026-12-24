@@ -51,11 +51,13 @@ struct Q6KWeight::Impl {
     mutable std::unique_ptr<Buffer> w8_sdnn_full;
     mutable std::unique_ptr<Buffer> w8_sdnn_lf;
     mutable std::unique_ptr<Buffer> q4_w60_data, q4_w60_ws_cl;
+    mutable std::unique_ptr<Buffer> q4_w60_tp_data, q4_w60_tp_ws_cl;
     bool w8_ready=false;
     bool w8_sdnn_ready=false;
     mutable bool w8_sdnn_full_ready=false;
     mutable bool w8_sdnn_lf_ready=false;
     mutable bool q4_w60_ready=false;
+    mutable int  q4_w60_tp_t0=-1, q4_w60_tp_nt=0;
 };
 
 static const void * q6_ensure_w8_sdnn_full(const Q6KWeight::Impl & w) {
@@ -196,6 +198,83 @@ static bool q6_ensure_q4_wave60(const Q6KWeight::Impl & w) {
     w.q4_w60_ready = true;
     return true;
 }
+
+static bool q6_ensure_q4_wave60_tp(const Q6KWeight::Impl & w, int tile_start, int my_tiles) {
+    if (w.q4_w60_tp_data && w.q4_w60_tp_ws_cl && w.q4_w60_tp_t0 == tile_start && w.q4_w60_tp_nt == my_tiles) return true;
+    if (!w.w8_ready || !w.w8_data || !w.w8_scales || w.info.k != 4096 || tile_start < 0 || my_tiles <= 0 ||
+        (tile_start + my_tiles) * 256 > w.info.n) return false;
+    const int id = w.info.device, k = w.info.k, row0 = tile_start * 256, n_sub = my_tiles * 256;
+    const int kb = k / 32, total_blks = my_tiles * kb, n_waves = (total_blks + 59) / 60;
+    std::vector<int8_t> w8((size_t)n_sub * k);
+    std::vector<float> w8s(n_sub);
+    select(id);
+    check(xpu_memcpy(w8.data(), (const char *)w.w8_data->data() + (size_t)row0 * k, w8.size(), XPU_DEVICE_TO_HOST));
+    check(xpu_memcpy(w8s.data(), (const float *)w.w8_scales->data() + row0, (size_t)n_sub * 4, XPU_DEVICE_TO_HOST));
+    check(xpu_wait());
+    std::vector<float> ws_cl(n_sub, 0.0f), d_blk((size_t)n_sub * kb, 0.0f), d_rmax(n_sub, 0.0f);
+    for (int r = 0; r < n_sub; ++r) {
+        float dm = 0.0f;
+        const int8_t * row = w8.data() + (size_t)r * k;
+        const float rs = w8s[r];
+        for (int b = 0; b < kb; ++b) {
+            int amax = 0;
+            for (int j = 0; j < 32; ++j) { int av = std::abs((int)row[b * 32 + j]); if (av > amax) amax = av; }
+            float d = ((float)amax * rs) / 7.5f;
+            d_blk[(size_t)r * kb + b] = d;
+            if (d > dm) dm = d;
+        }
+        d_rmax[r] = dm;
+    }
+    for (int cl = 0; cl < 4; ++cl)
+        for (int lt = 0; lt < my_tiles; ++lt) {
+            int gtile = lt * 4 + cl;
+            for (int c = 0; c < 64; ++c)
+                ws_cl[(cl * my_tiles + lt) * 64 + c] = d_rmax[gtile * 64 + c] * (8.0f / 127.0f);
+        }
+    std::vector<int8_t> pack((size_t)n_waves * 8ULL * 32768ULL, 0);
+    int8_t qv[32];
+    for (int cl = 0; cl < 4; ++cl) {
+        for (int wv = 0; wv < n_waves; ++wv) {
+            int blk0 = wv * 60, cnt = std::min(60, total_blks - blk0), n_sgrp = (cnt + 31) / 32;
+            for (int port = 0; port < 2; ++port) {
+                int8_t * slot = pack.data() + ((size_t)wv * 8ULL + (size_t)(cl * 2 + port)) * 32768ULL;
+                int8_t * wdst = slot, * sdst = slot + (size_t)cnt * 512;
+                for (int b = 0; b < cnt; ++b) {
+                    int lt = (blk0 + b) / kb, bi = (blk0 + b) % kb, gtile = lt * 4 + cl;
+                    int g = b >> 5, bk = b & 31, half = bk >> 4, k16 = bk & 15;
+                    for (int c = 0; c < 32; ++c) {
+                        int col = gtile * 64 + port * 32 + c, bank = c & 15, hi16 = c >> 4;
+                        float df = d_blk[(size_t)col * kb + bi];
+                        int si = (d_rmax[col] > 0.0f) ? (int)std::lround(df / d_rmax[col] * 127.0f) : 0;
+                        if (si > 127) si = 127;
+                        if (si < -127) si = -127;
+                        float dq_s = (si != 0) ? ((float)si * d_rmax[col] / 127.0f) : 0.0f;
+                        float inv_d = (dq_s > 1e-12f) ? (w8s[col] / dq_s) : 0.0f;
+                        sdst[(size_t)bank * ((size_t)n_sgrp * 64) + (size_t)g * 64 + half * 32 + hi16 * 16 + k16] = (int8_t)si;
+                        const int8_t * src = w8.data() + (size_t)col * k + bi * 32;
+                        for (int j = 0; j < 32; ++j) {
+                            int q = (int)std::lround((float)src[j] * inv_d);
+                            if (q > 7) q = 7;
+                            if (q < -8) q = -8;
+                            qv[j] = (int8_t)q;
+                        }
+                        int8_t * row_dst = wdst + (size_t)bank * (cnt * 32) + b * 32;
+                        for (int p = 0; p < 16; ++p)
+                            row_dst[(hi16 * 8 + (p >> 1)) * 2 + (p & 1)] = (int8_t)((qv[p * 2] & 15) | ((qv[p * 2 + 1] & 15) << 4));
+                    }
+                }
+            }
+        }
+    }
+    w.q4_w60_tp_data.reset(new Buffer(id, aligned(pack.size())));
+    w.q4_w60_tp_ws_cl.reset(new Buffer(id, aligned(ws_cl.size() * 4)));
+    check(xpu_memcpy(w.q4_w60_tp_data->data(), pack.data(), pack.size(), XPU_HOST_TO_DEVICE));
+    check(xpu_memcpy(w.q4_w60_tp_ws_cl->data(), ws_cl.data(), ws_cl.size() * 4, XPU_HOST_TO_DEVICE));
+    check(xpu_wait());
+    w.q4_w60_tp_t0 = tile_start;
+    w.q4_w60_tp_nt = my_tiles;
+    return true;
+}
 Q6KWeight::Q6KWeight(int id, int k, int n, void *storage, size_t bytes): impl_(new Impl{}) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     require(id>=0 && id<2 && q6_k_supported(k,n));
@@ -225,6 +304,7 @@ void Q6KWeight::upload(const void *raw, size_t bytes) {
     s.w8_sdnn_full.reset(); s.w8_sdnn_full_ready=false;
     s.w8_sdnn_lf.reset(); s.w8_sdnn_lf_ready=false;
     s.q4_w60_data.reset(); s.q4_w60_ws_cl.reset(); s.q4_w60_ready=false;
+    s.q4_w60_tp_data.reset(); s.q4_w60_tp_ws_cl.reset(); s.q4_w60_tp_t0=-1; s.q4_w60_tp_nt=0;
     auto begin=std::chrono::steady_clock::now();
     auto pack=q6_pack(raw,bytes,s.info);
     s.stats.pack_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();

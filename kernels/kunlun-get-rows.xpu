@@ -3,9 +3,11 @@
 
 __global__ void common_q4_get_rows(float *output,const unsigned char *weights,const unsigned short *scales,const int *indices,int *status,int k,int kp,int np,int n,int m,int chunk) {
     __local__ __attribute__((aligned(64))) int ids[512],flag[16];
-    __local__ __attribute__((aligned(64))) unsigned char packed[64];
+    __local__ __attribute__((aligned(64))) unsigned char wbuf[2048];
     __local__ __attribute__((aligned(64))) unsigned short half[32];
     __local__ __attribute__((aligned(64))) float values[256];
+    __local__ __attribute__((aligned(64))) float q4_f[16];
+    for(int i=0;i<8;++i){ q4_f[i]=(float)i; q4_f[i+8]=(float)(i-8); }
     int tid=cluster_id()*core_num()+core_id(),step=cluster_num()*core_num();
     GM2LM(indices,ids,m*4);
     int invalid=0;
@@ -13,22 +15,37 @@ __global__ void common_q4_get_rows(float *output,const unsigned char *weights,co
     flag[0]=invalid;LM2GM(flag,status+tid,4);
     if(invalid)return;
     int chunks=k/chunk;
+    int kp_blks=kp>>5;
+    int nblk=chunk>>5;
     for(int task=tid;task<m*chunks;task+=step) {
-        int row=ids[task/chunks],start=task%chunks*chunk;
-        for(int offset=0;offset<chunk;offset+=32) {
-            int block=(start+offset)/32;
-            long long tile=(long long)(row/32)*(kp/32)+block;
-            // Two adjacent banks fit one aligned 64-byte read.
-            GM2LM(weights+tile*512+(row%16/2)*64,packed,64);
-            GM2LM(scales+(long long)block*np+(row/32)*32,half,64);
-            float scale=kunlun_from_half(half[row%32]);
-            int base=(row%2)*32+(row%32/16)*16;
-            for(int j=0;j<32;++j) {
-                int q=(packed[base+j/2]>>(j%2*4))&15;
-                if(q>=8)q-=16;
-                values[offset+j]=(float)q*scale;
+        int out_row=task/chunks;
+        int row=ids[out_row],start=(task-out_row*chunks)*chunk;
+        int row_t=row>>5, row_r=row&31;
+        int bank_off=((row&15)>>1)<<6;
+        int base=((row&1)<<5)+((row_r>>4)<<4);
+        long long tile_base=(long long)row_t*kp_blks+(start>>5);
+        int blk0=start>>5;
+        for(int b0=0;b0<nblk;b0+=4) {
+            int nb=nblk-b0; if(nb>4)nb=4;
+            GM2LM(weights+(tile_base+b0)*512LL,wbuf,nb*512);
+            for(int bi=0;bi<nb;++bi) {
+                int block=blk0+b0+bi;
+                GM2LM(scales+(long long)block*np+(long long)row_t*32LL,half,64);
+                float scale=kunlun_from_half(half[row_r]);
+                const unsigned char * __restrict__ pb=wbuf+(bi<<9)+bank_off+base;
+                float * __restrict__ dst=values+((b0+bi)<<5);
+                #pragma unroll 4
+                for(int j=0;j<16;++j) {
+                    unsigned int v=pb[j];
+                    dst[j*2+0]=q4_f[v&15u];
+                    dst[j*2+1]=q4_f[v>>4];
+                }
+                _x256_svmul_ls(scale,dst+0,dst+0);
+                _x256_svmul_ls(scale,dst+8,dst+8);
+                _x256_svmul_ls(scale,dst+16,dst+16);
+                _x256_svmul_ls(scale,dst+24,dst+24);
             }
         }
-        LM2GM(values,output+(long long)(task/chunks)*k+start,chunk*4);
+        LM2GM(values,output+(long long)out_row*k+start,chunk*4);
     }
 }

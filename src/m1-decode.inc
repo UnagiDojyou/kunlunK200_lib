@@ -59,6 +59,33 @@ struct M1GuWave60CfgDev {
     float    eps;
     int32_t  n_per_mat, k_val, rms_enable, pad;
 };
+struct M1GuDownWave60CfgDev {
+    uint64_t down_out;
+    uint64_t act_q_tmp, act_s_tmp;
+    uint64_t w_gate, w_up, ws_gate, ws_up;
+    uint64_t w_down, ws_down;
+    uint64_t sig_ktbl, sig_btbl;
+    uint64_t i16_ident, tags;
+    uint64_t res_out, partial, peer, residual, norm_w, rms_scratch;
+    float    eps;
+    int32_t  n_gu, k_gu, n_down, k_down, global_scale, n_gu_real;
+};
+struct M1Qkv1RmsCfgDev {
+    uint64_t y_qkv;
+    uint64_t w_qkv, ws_qkv;
+    uint64_t i16_ident, tags;
+    uint64_t res_out, partial, peer, residual, norm_w, rms_scratch;
+    float    eps;
+    int32_t  n_val, k_val, pad0, pad1;
+};
+struct M1RopeFaWoCfgDev {
+    uint64_t act_q, q_f32, q_in, k_in, v_in;
+    uint64_t k_cache, v_cache, peaks, cos_sin_tab, mask_row, scratch;
+    uint64_t sig_ktbl, sig_btbl, pos_ptr;
+    uint64_t wo_out, w_wo, ws_wo, i16_ident, tags;
+    int32_t  kv_stride_elems;
+    float    scale;
+};
 struct M1FusedRopeFaCfgDev {
     uint64_t act_q, act_s, q_f32, q_in, k_in, v_in;
     uint64_t k_cache, v_cache, peaks, cos_sin_tab, mask_row, scratch;
@@ -70,6 +97,9 @@ struct M1FusedRopeFaCfgDev {
 struct M1LmHeadW8LfCfgDev {
     uint64_t y, w, ws, act_q, act_s, tags;
     int32_t  my_tiles, pad;
+    uint64_t partial, peer, residual, norm_w, rms_scratch;
+    float    eps;
+    int32_t  pad2;
 };
 struct M1LayerState {
     void * k_cache = nullptr;
@@ -82,6 +112,9 @@ struct M1LayerState {
     M1FusedRopeFaCfgDev last_rfa_cfg{}; bool rfa_valid = false;
     M1GuWave60CfgDev last_gu_cfg{};   bool gu_valid = false;
     M1Wave60CfgDev last_down_cfg{};   bool down_valid = false;
+    M1Qkv1RmsCfgDev last_qkv1_cfg{};  bool qkv1_cfg_valid = false;
+    M1RopeFaWoCfgDev last_rfw_cfg{};  bool rfw_cfg_valid = false;
+    M1GuDownWave60CfgDev last_gd_cfg{}; bool gd_cfg_valid = false;
     std::unique_ptr<Buffer> qkv1_w;
     std::unique_ptr<Buffer> qkv1_ws_cl;
     uint64_t qkv1_generation[3] = {0, 0, 0};
@@ -128,8 +161,11 @@ struct M1DecodeWorkspace::Impl {
         }
         return (char*)tp_cfgs->data()+i*256;
     }
-    Kernel::Impl k_gu_swiglu_wave60, k_gu_pp4, k_down_pp4;
+    Kernel::Impl k_gu_swiglu_wave60, k_gu_down_wave60, k_gu_pp4, k_down_pp4;
+    Kernel::Impl k_qkv1_rms_wave60, k_rope_fa_wo_h16;
     Kernel::Impl k_fused_rope_fa_h32;
+    Kernel::Impl k_fused_rope_fa_h16;
+    Kernel::Impl k_pack_qkv1_tp;
     Kernel::Impl k_sdnn_rms_pt;
     Kernel::Impl k_lmhead_w8_lf, k_pack_lf, k_pack_qkv1;
     xdnn::Context * vendor = nullptr;
@@ -137,6 +173,7 @@ struct M1DecodeWorkspace::Impl {
     std::unique_ptr<M1L3Buf> act_s[2];
     std::unique_ptr<Buffer> peer_recv;
     std::unique_ptr<Buffer> partial_buf;
+    std::unique_ptr<Buffer> lm_peer_buf;
     std::unique_ptr<M1L3Buf> sig_ktbl, sig_btbl, i16_ident;
     std::unique_ptr<M1L3Buf> attn_mask_tab;
     uint64_t sig_loaded_epoch = 0;
@@ -148,19 +185,24 @@ struct M1DecodeWorkspace::Impl {
     std::unique_ptr<M1L3Buf> rope_cfgs;   // 64 * 128 B
     std::unique_ptr<M1L3Buf> kv_peaks;    // 64 * 512 B
     std::unique_ptr<M1L3Buf> cos_sin_tab; // 4096 * 128 * 4 B = 2 MiB
+    std::unique_ptr<M1L3Buf> cos_sin_split; // 128 * 128 * 4 B = 64 KiB ([cos64, sin64] for vec RoPE)
     std::unique_ptr<Buffer>  w60_tags;    // HBM (proven -2ms vs L3!)
     std::unique_ptr<M1L3Buf> rms_scratch; // 256 + 4 * 4096 B
     std::unique_ptr<M1L3Buf> w60_cfgs;    // 328 * 256 B
     std::unique_ptr<M1L3Buf> w60_bar;     // 256 B (4 clusters x 64 B)
-    std::unique_ptr<M1L3Buf> rfa_bar;     // 512 B (256 B bar + 256 B max)
+    std::unique_ptr<M1L3Buf> rfa_bar;
+    std::unique_ptr<M1L3Buf> gu_bar;     // 512 B (256 B bar + 256 B max)
     std::unique_ptr<M1L3Buf> l3_partial;  // 16384 B (4096 fp32)
     std::unique_ptr<M1L3Buf> l3_res[2];   // 2 x 16384 B residual ping-pong
+    std::unique_ptr<M1L3Buf> l3_norm_w;   // 65 x 16384 B norm_w cache in L3!
+    const void * l3_norm_w_src[65] = {};
     const void * l3_res_hbm[2] = {nullptr, nullptr};
     int l3_res_next = 0;
     bool l3_partial_live = false;
     void * pending_w60_cfg = nullptr;
     M1LmHeadW8LfCfgDev last_lmw8_cfg{}; bool lmw8_valid = false;
     M1Wave60CfgDev last_lmq4_cfg{};     bool lmq4_valid = false;
+    M1Qkv1RmsCfgDev last_lmq4_tp_cfg{}; bool lmq4_tp_valid = false;
     float cos_sin_freq_base = 0.0f;
     float cos_sin_freq_scale = 0.0f;
     int cos_sin_max_s = 0;
@@ -169,7 +211,7 @@ struct M1DecodeWorkspace::Impl {
     ~Impl() {
         if (vendor) xdnn::destroy_context(vendor);
         for (auto * k : {&k_gemv_s96, &k_gemv_gen, &k_sum_rms, &k_sum_rms_4cl, &k_swiglu, &k_gu_swiglu, &k_quant,
-                         &k_rope_kv, &k_softmax, &k_flash_kq, &k_flash_pv, &k_flash_attn_fused, &k_gemv_down_u86, &k_gemv_wo_u64, &k_rope_kv_h32, &k_flash_attn_fused_h32, &k_gemv_down_k11008, &k_lmhead_w8, &k_gemv_wave102, &k_gu_swiglu_wave102, &k_rope_flash_attn_h32, &k_gemv_wave60, &k_tp_gemv, &k_tp_gu, &k_gu_swiglu_wave60, &k_gu_pp4, &k_down_pp4, &k_fused_rope_fa_h32, &k_sdnn_rms_pt, &k_lmhead_w8_lf, &k_pack_lf, &k_pack_qkv1}) {
+                         &k_rope_kv, &k_softmax, &k_flash_kq, &k_flash_pv, &k_flash_attn_fused, &k_gemv_down_u86, &k_gemv_wo_u64, &k_rope_kv_h32, &k_flash_attn_fused_h32, &k_gemv_down_k11008, &k_lmhead_w8, &k_gemv_wave102, &k_gu_swiglu_wave102, &k_rope_flash_attn_h32, &k_gemv_wave60, &k_tp_gemv, &k_tp_gu, &k_gu_swiglu_wave60, &k_gu_down_wave60, &k_qkv1_rms_wave60, &k_rope_fa_wo_h16, &k_gu_pp4, &k_down_pp4, &k_fused_rope_fa_h32, &k_fused_rope_fa_h16, &k_sdnn_rms_pt, &k_lmhead_w8_lf, &k_pack_lf, &k_pack_qkv1, &k_pack_qkv1_tp}) {
             if (k->code) xpu_free(k->code);
         }
     }
@@ -220,7 +262,12 @@ static void m1_ensure_init(M1DecodeWorkspace::Impl & s, int id) {
     load_kernel(s.k_down_pp4, "kunlun-down-q8-pp4", id, true);
     load_kernel(s.k_gu_pp4, "kunlun-gu-swiglu-q8-pp4", id, true);
     load_kernel(s.k_gu_swiglu_wave60, "kunlun-gu-swiglu-q8-wave60", id, true);
+    load_kernel(s.k_gu_down_wave60, "kunlun-gu-down-wave60", id, true);
+    load_kernel(s.k_qkv1_rms_wave60, "kunlun-qkv1-rms-wave60", id, true);
+    load_kernel(s.k_rope_fa_wo_h16, "kunlun-rope-fa-wo-h16", id, true);
+    load_kernel(s.k_pack_qkv1_tp, "kunlun-m1-pack-qkv1-tp", id, false);
     load_kernel(s.k_fused_rope_fa_h32, "kunlun-m1-fused-rope-fa-h32", id, true);
+    load_kernel(s.k_fused_rope_fa_h16, "kunlun-m1-fused-rope-fa-h16", id, true);
     load_kernel(s.k_sdnn_rms_pt, "kunlun-sdnn-rms-pt", id, true);
     load_kernel(s.k_lmhead_w8_lf, "kunlun-lmhead-w8-lf", id, true);
     for (int i = 0; i < 2; ++i) {
@@ -230,6 +277,7 @@ static void m1_ensure_init(M1DecodeWorkspace::Impl & s, int id) {
     }
     s.peer_recv.reset(new Buffer(id, aligned(16384 * 4)));
     s.partial_buf.reset(new Buffer(id, aligned(16384 * 4)));
+    s.lm_peer_buf.reset(new Buffer(id, aligned(16384 * 4)));
     s.q_f16.reset(new M1L3Buf(id, aligned(32 * 128 * 4)));
     s.q_ranges.reset(new M1L3Buf(id, aligned(32 * 8 * 4)));
     s.attn_scores.reset(new M1L3Buf(id, aligned(32 * 1024 * 4)));
@@ -239,13 +287,16 @@ static void m1_ensure_init(M1DecodeWorkspace::Impl & s, int id) {
     s.w60_cfgs.reset(new M1L3Buf(id, aligned(328 * 256)));
     s.w60_bar.reset(new M1L3Buf(id, 256));
     s.rfa_bar.reset(new M1L3Buf(id, 512));
+    s.gu_bar.reset(new M1L3Buf(id, 512));
     s.l3_partial.reset(new M1L3Buf(id, aligned(4096 * 4)));
     s.l3_res[0].reset(new M1L3Buf(id, aligned(4096 * 4)));
     s.l3_res[1].reset(new M1L3Buf(id, aligned(4096 * 4)));
+    s.l3_norm_w.reset(new M1L3Buf(id, aligned(65 * 4096 * 4)));
     {
         uint32_t z128[128] = {};
         check(xpu_memcpy(s.w60_bar->data(), z128, 256, XPU_HOST_TO_DEVICE));
         check(xpu_memcpy(s.rfa_bar->data(), z128, 512, XPU_HOST_TO_DEVICE));
+        check(xpu_memcpy(s.gu_bar->data(), z128, 512, XPU_HOST_TO_DEVICE));
     }
     s.w60_tags.reset(new Buffer(id, aligned(2048 * 16 * 4)));
     {
@@ -301,9 +352,18 @@ static void m1_ensure_cos_sin(M1DecodeWorkspace::Impl & s, int id, int min_s, fl
             host[(size_t)t * 128 + j * 2 + 1] = (float)std::sin(theta);
         }
     }
+    std::vector<float> host_split(128 * 128);
+    for (int t = 0; t < 128 && t < need_s; ++t) {
+        for (int j = 0; j < 64; ++j) {
+            host_split[(size_t)t * 128 + j]      = host[(size_t)t * 128 + j * 2 + 0];
+            host_split[(size_t)t * 128 + 64 + j] = host[(size_t)t * 128 + j * 2 + 1];
+        }
+    }
     select(id);
     s.cos_sin_tab.reset(new M1L3Buf(id, aligned(host.size() * sizeof(float))));
     check(xpu_memcpy(s.cos_sin_tab->data(), host.data(), host.size() * sizeof(float), XPU_HOST_TO_DEVICE));
+    s.cos_sin_split.reset(new M1L3Buf(id, aligned(host_split.size() * sizeof(float))));
+    check(xpu_memcpy(s.cos_sin_split->data(), host_split.data(), host_split.size() * sizeof(float), XPU_HOST_TO_DEVICE));
     check(xpu_wait());
     s.cos_sin_max_s = need_s;
     s.cos_sin_freq_base = freq_base;
@@ -738,12 +798,49 @@ static inline void m1_gemv_launch_unlocked(
     check(xpu_launch_async(use_s96 ? s.k_gemv_s96.fn : s.k_gemv_gen.fn));
 }
 
+
+static void m1_ensure_qkv1_tp_wave60(
+    Kernel::Impl & kernel, M1LayerState & ls, int id,
+    const CommonQ4Weight & wq, const CommonQ4Weight & wk, const CommonQ4Weight & wv)
+{
+    const uint64_t g0 = wq.generation();
+    const uint64_t g1 = wk.generation();
+    const uint64_t g2 = wv.generation();
+    if (ls.qkv1_w && ls.qkv1_ws_cl &&
+        ls.qkv1_generation[0] == g0 && ls.qkv1_generation[1] == g1 && ls.qkv1_generation[2] == g2) return;
+    select(id);
+    load_kernel(kernel, "kunlun-m1-pack-qkv1-tp", id);
+    ls.qkv1_w.reset(new Buffer(id, 52ULL * 8 * 32768));
+    ls.qkv1_ws_cl.reset(new Buffer(id, 6144 * sizeof(float)));
+    native_launch(kernel, {native_arg(ls.qkv1_w->data()), native_arg(ls.qkv1_ws_cl->data()),
+                           native_arg(wq.data()), native_arg(wk.data()), native_arg(wv.data()),
+                           native_arg(wq.v7_ws_cl_data()), native_arg(wk.v7_ws_cl_data()),
+                           native_arg(wv.v7_ws_cl_data())}, 16);
+    check(xpu_wait());
+    ls.qkv1_generation[0] = g0; ls.qkv1_generation[1] = g1; ls.qkv1_generation[2] = g2;
+    ls.qkv_valid = false;
+}
+
+
+void m1_prepare_qkv1_tp(M1DecodeWorkspace & ws, int id, int layer_idx,
+                        const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv) {
+    if (!wq || !wk || !wv || !wq->v7_wave60() || !wk->v7_wave60() || !wv->v7_wave60()) return;
+    if (wq->info().n != 2048 || wq->info().k != 4096 || wk->info().n != 2048 || wv->info().n != 2048) return;
+    if (layer_idx < 0 || layer_idx >= 64) return;
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    auto & s = *ws.impl_;
+    m1_ensure_init(s, id);
+    m1_ensure_qkv1_tp_wave60(s.k_pack_qkv1_tp, s.layers[layer_idx], id, *wq, *wk, *wv);
+    m1_note_sdnn_clobber(id);
+}
+
 void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
                           void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
                           const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv,
                           void * k_cache, void * v_cache, const void * pos_ptr, int pos_host, int kv_stride_elems,
                           float scale, float freq_base, float freq_scale,
-                          void * wo_out, const CommonQ4Weight * wwo)
+                          void * wo_out, const CommonQ4Weight * wwo,
+                          const void * peer_override, uint32_t expect_seq, uint32_t out_seq)
 {
     auto & s = *ws.impl_;
     if (s.id != id || !s.cos_sin_tab || s.cos_sin_max_s < pos_host + 16 ||
@@ -755,12 +852,14 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
     check(xpu_set_device(id));
 
     // 1. SUM + RES + RMS + MUL + Q8_0 (norm_out = nullptr; skip unused F32 norm write!)
-    void * peer = s.peer_recv->data();
+    const void * peer = peer_override ? peer_override : s.peer_recv->data();
     void * aq = s.act_q[0]->data();
     void * as = s.act_s[0]->data();
     void * nullp = nullptr;
-    const bool fused = wq->v7_wave60() && s.tp_cfgs && std::getenv("KUNLUN_TP_RMS") &&
-        res_out != residual && res_out != partial && res_out != peer;
+    static const bool env_rms = []() { const char * e = std::getenv("KUNLUN_TP_RMS"); return !e || std::strcmp(e, "0") != 0; }();
+    const void * peer_eff = (partial != nullptr) ? peer : nullptr;
+    const bool safe_res = (res_out == nullptr) || (res_out != residual && res_out != partial && res_out != peer_eff);
+    const bool fused = wq->v7_wave60() && safe_res && env_rms;
     if (!fused) {
         size_t off = 0;
         for (const void * p : {(const void *)&res_out, (const void *)&nullp,
@@ -775,11 +874,245 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
         check(xpu_launch_async(safe_4cl ? s.k_sum_rms_4cl.fn : s.k_sum_rms.fn));
     }
 
-    // 2. QKV fused 3-matrix GEMV into disjoint 8KB slots of gate_buf[0]
+    static const bool env_pk = (std::getenv("TP_PROF_KERN") != nullptr);
+    const bool pk = (id == 0 && env_pk);
+    static double pk_t[10]{}; static int pk_n[10]{};
+    struct PkDump { ~PkDump(){ if(env_pk) for(int i=0;i<10;++i) if(pk_n[i]) std::fprintf(stderr,"[M1_KERN %d] cnt=%d avg=%.1fus tot=%.2fms\n",i,pk_n[i],pk_t[i]/pk_n[i],pk_t[i]/1000.0); } };
+    static PkDump pkd; (void)pkd;
+    auto pk_mark = [&](int slot, std::chrono::steady_clock::time_point &t0){
+        if(!pk) return; check(xpu_wait()); auto t1=std::chrono::steady_clock::now();
+        pk_t[slot] += std::chrono::duration<double,std::micro>(t1-t0).count(); pk_n[slot]++; t0=t1;
+    };
+    auto pk_t0 = pk ? (check(xpu_wait()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
+    // 2. QKV + RoPE+FA + WO fast path (QKV1 1x6144 + fused-rope-fa-h16 + WO grp=1)
     char * qkv_tmp = (char *)s.gate_buf[0]->data();
     void * q_tmp = qkv_tmp + 0;
     void * k_tmp = qkv_tmp + 8192;
     void * v_tmp = qkv_tmp + 16384;
+    auto & ls = s.layers[layer_idx];
+    const int s_aligned_fast = ((pos_host + 1 + 31) / 32) * 32;
+    static const bool env_f16 = []() { const char * e = std::getenv("KUNLUN_TP_FUSED_H16"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_qkv1 = []() { const char * e = std::getenv("KUNLUN_TP_QKV1"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_qkv1_ded = []() { const char * e = std::getenv("KUNLUN_TP_QKV1_DED"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_rfw = []() { const char * e = std::getenv("KUNLUN_TP_RFW"); return !e || std::strcmp(e, "0") != 0; }();
+    const bool use_fused_h16 = fused && wwo->v7_wave60() &&
+        wq->info().n == 2048 && wq->info().k == 4096 && wk->info().n == 2048 && wv->info().n == 2048 &&
+        s_aligned_fast <= 2048 && env_f16;
+
+    if (use_fused_h16) {
+        const bool use_qkv1 = env_qkv1 &&
+            ls.qkv1_w && ls.qkv1_ws_cl &&
+            ls.qkv1_generation[0] == wq->generation() && ls.qkv1_generation[1] == wk->generation() && ls.qkv1_generation[2] == wv->generation();
+        const bool use_qkv1_ded = use_qkv1 && env_qkv1_ded;
+        const bool use_rfw = use_qkv1_ded && s_aligned_fast <= 128 &&
+            wwo->info().n == 4096 && wwo->info().k == 2048 && env_rfw;
+        void * qcfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 0) * 256ULL;
+        if (use_qkv1_ded) {
+            M1Qkv1RmsCfgDev qcfg{};
+            qcfg.y_qkv = (uint64_t)(uintptr_t)q_tmp;
+            qcfg.w_qkv = (uint64_t)(uintptr_t)ls.qkv1_w->data();
+            qcfg.ws_qkv = (uint64_t)(uintptr_t)ls.qkv1_ws_cl->data();
+            qcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+            qcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+            qcfg.res_out = (uint64_t)(uintptr_t)res_out;
+            qcfg.partial = (uint64_t)(uintptr_t)partial;
+            qcfg.peer = (uint64_t)(uintptr_t)peer_eff;
+            qcfg.residual = (uint64_t)(uintptr_t)residual;
+            qcfg.norm_w = (uint64_t)(uintptr_t)norm_w;
+            qcfg.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
+            qcfg.eps = eps;
+            qcfg.n_val = 6144;
+            qcfg.k_val = 4096;
+            qcfg.pad0 = use_rfw ? 1 : 0;
+            if (!ls.qkv1_cfg_valid || std::memcmp(&ls.last_qkv1_cfg, &qcfg, sizeof(qcfg)) != 0) {
+                check(xpu_memcpy(qcfg_dev, &qcfg, sizeof(qcfg), XPU_HOST_TO_DEVICE));
+                ls.last_qkv1_cfg = qcfg; ls.qkv1_cfg_valid = true; ls.qkv_valid = false;
+            }
+            check(xpu_launch_argument_set(&qcfg_dev, 8, 0));
+            check(xpu_launch_argument_set(&expect_seq, 4, 8));
+            check(xpu_launch_config(4, 8));
+            check(xpu_launch_async(s.k_qkv1_rms_wave60.fn));
+        } else {
+            M1Wave60CfgDev qcfg{};
+            if (use_qkv1) {
+                qcfg.y[0] = (uint64_t)(uintptr_t)q_tmp;
+                qcfg.w[0] = (uint64_t)(uintptr_t)ls.qkv1_w->data();
+                qcfg.ws[0] = (uint64_t)(uintptr_t)ls.qkv1_ws_cl->data();
+                qcfg.n_per_mat = 6144;
+                qcfg.nmat = 1;
+            } else {
+                qcfg.y[0] = (uint64_t)(uintptr_t)q_tmp; qcfg.y[1] = (uint64_t)(uintptr_t)k_tmp; qcfg.y[2] = (uint64_t)(uintptr_t)v_tmp;
+                qcfg.w[0] = (uint64_t)(uintptr_t)wq->data(); qcfg.w[1] = (uint64_t)(uintptr_t)wk->data(); qcfg.w[2] = (uint64_t)(uintptr_t)wv->data();
+                qcfg.ws[0] = (uint64_t)(uintptr_t)wq->v7_ws_cl_data(); qcfg.ws[1] = (uint64_t)(uintptr_t)wk->v7_ws_cl_data(); qcfg.ws[2] = (uint64_t)(uintptr_t)wv->v7_ws_cl_data();
+                qcfg.n_per_mat = 2048;
+                qcfg.nmat = 3;
+            }
+            qcfg.act_q = (uint64_t)(uintptr_t)aq;
+            qcfg.act_s4 = (uint64_t)(uintptr_t)peer_eff;
+            qcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+            qcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+            qcfg.res_out = (uint64_t)(uintptr_t)res_out;
+            qcfg.partial = (uint64_t)(uintptr_t)partial;
+            qcfg.residual = (uint64_t)(uintptr_t)residual;
+            qcfg.norm_w = (uint64_t)(uintptr_t)norm_w;
+            qcfg.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
+            qcfg.eps = eps;
+            qcfg.k_val = 4096;
+            qcfg.act_s_groups = 1;
+            qcfg.rms_enable = (partial != nullptr) ? 3 : 1;
+            if (!ls.qkv_valid || std::memcmp(&ls.last_qkv_cfg, &qcfg, sizeof(qcfg)) != 0) {
+                check(xpu_memcpy(qcfg_dev, &qcfg, sizeof(qcfg), XPU_HOST_TO_DEVICE));
+                ls.last_qkv_cfg = qcfg; ls.qkv_valid = true; ls.qkv1_cfg_valid = false;
+            }
+            void * nil = nullptr;
+            void * bar = s.w60_bar->data();
+            check(xpu_launch_argument_set(&qcfg_dev, 8, 0));
+            check(xpu_launch_argument_set(&nil, 8, 8));
+            check(xpu_launch_argument_set(&bar, 8, 16));
+            check(xpu_launch_config(4, 8));
+            check(xpu_launch_async(s.k_gemv_wave60.fn));
+        }
+        pk_mark(0, pk_t0); // 0=QKV+RMS
+
+        // 3. Fused SDNN RoPE + KV write + FA (H=16, 4 heads/cl) -> Per-Tensor INT8 (global max via rfa_bar)
+        void * peaks_ptr = (char *)s.kv_peaks->data() + (size_t)layer_idx * 512;
+        void * v_peaks_ptr = (char *)peaks_ptr + 256;
+        const uint64_t cur_epoch = m1_kv_inval_epoch[id].load(std::memory_order_relaxed);
+        int reset_peaks = 0;
+        if (pos_host == 0) {
+            reset_peaks = 1;
+            ls.k_cache = k_cache; ls.v_cache = v_cache;
+            ls.seeded = true; ls.seeded_epoch = cur_epoch;
+        } else if (!ls.seeded || ls.k_cache != k_cache || ls.v_cache != v_cache || ls.seeded_epoch != cur_epoch) {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            check(xpu_set_device(id));
+            if (!s.vendor) { s.vendor = xdnn::create_context(); require(s.vendor); s.vendor->set_ncluster(4); }
+            const int prefix_elems = pos_host * kv_stride_elems;
+            float z128[128] = {};
+            check(xpu_memcpy(peaks_ptr, z128, 512, XPU_HOST_TO_DEVICE));
+            check(xdnn::findmax<float16>(s.vendor, (const float16 *)k_cache, (float *)peaks_ptr, prefix_elems));
+            check(xdnn::findmax<float16>(s.vendor, (const float16 *)v_cache, (float *)v_peaks_ptr, prefix_elems));
+            check(xpu_wait());
+            float km0 = 0.f, vm0 = 0.f;
+            check(xpu_memcpy(&km0, peaks_ptr, 4, XPU_DEVICE_TO_HOST));
+            check(xpu_memcpy(&vm0, v_peaks_ptr, 4, XPU_DEVICE_TO_HOST));
+            float km64[64] = {}, vm64[64] = {};
+            for (int c = 0; c < 4; ++c) { km64[c * 16] = km0; vm64[c * 16] = vm0; km64[c] = km0; vm64[c] = vm0; }
+            check(xpu_memcpy(peaks_ptr, km64, 256, XPU_HOST_TO_DEVICE));
+            check(xpu_memcpy(v_peaks_ptr, vm64, 256, XPU_HOST_TO_DEVICE));
+            m1_note_sdnn_clobber(id);
+            ls.k_cache = k_cache; ls.v_cache = v_cache;
+            ls.seeded = true; ls.seeded_epoch = cur_epoch;
+        }
+
+        const uint64_t se = m1_sig_epoch[id].load(std::memory_order_relaxed);
+        const int load_sig = (!s.sig_loaded || s.sig_loaded_epoch != se) ? 1 : 0;
+        if (load_sig) { s.sig_loaded = true; s.sig_loaded_epoch = se; }
+        const int rem = (pos_host + 1) & 31;
+        const int pos_arg_dyn = (pos_ptr != nullptr) ? 0 : pos_host;
+        int pack_pos_sa = (pos_arg_dyn << 16) | (s_aligned_fast & 0xFFFF);
+        int pack_flags  = ((rem & 31) << 8) | (reset_peaks << 2) | (1 << 1) | load_sig;
+        void * rcfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 1) * 256ULL;
+        void * rbar = s.rfa_bar->data();
+        if (use_rfw) {
+            M1RopeFaWoCfgDev fcfg{};
+            fcfg.act_q = (uint64_t)(uintptr_t)s.act_q[0]->data();
+            fcfg.q_f32 = (uint64_t)(uintptr_t)s.q_f16->data();
+            fcfg.q_in = (uint64_t)(uintptr_t)q_tmp;
+            fcfg.k_in = (uint64_t)(uintptr_t)k_tmp;
+            fcfg.v_in = (uint64_t)(uintptr_t)v_tmp;
+            fcfg.k_cache = (uint64_t)(uintptr_t)k_cache;
+            fcfg.v_cache = (uint64_t)(uintptr_t)v_cache;
+            fcfg.peaks = (uint64_t)(uintptr_t)peaks_ptr;
+            fcfg.cos_sin_tab = (uint64_t)(uintptr_t)s.cos_sin_split->data();
+            fcfg.mask_row = (uint64_t)(uintptr_t)s.attn_mask_tab->data();
+            fcfg.scratch = (uint64_t)(uintptr_t)s.attn_scores->data();
+            fcfg.sig_ktbl = (uint64_t)(uintptr_t)s.sig_ktbl->data();
+            fcfg.sig_btbl = (uint64_t)(uintptr_t)s.sig_btbl->data();
+            fcfg.pos_ptr = 0;
+            fcfg.wo_out = (uint64_t)(uintptr_t)wo_out;
+            fcfg.w_wo = (uint64_t)(uintptr_t)wwo->data();
+            fcfg.ws_wo = (uint64_t)(uintptr_t)wwo->v7_ws_cl_data();
+            fcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+            fcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+            fcfg.kv_stride_elems = kv_stride_elems;
+            fcfg.scale = scale;
+            if (!ls.rfw_cfg_valid || std::memcmp(&ls.last_rfw_cfg, &fcfg, sizeof(fcfg)) != 0) {
+                check(xpu_memcpy(rcfg_dev, &fcfg, sizeof(fcfg), XPU_HOST_TO_DEVICE));
+                ls.last_rfw_cfg = fcfg; ls.rfw_cfg_valid = true; ls.rfa_valid = false;
+            }
+            int pack_pos_sa_rfw = (pos_host << 16) | (s_aligned_fast & 0xFFFF);
+            check(xpu_launch_argument_set(&rcfg_dev, 8, 0));
+            check(xpu_launch_argument_set(&rbar, 8, 8));
+            check(xpu_launch_argument_set(&pack_pos_sa_rfw, 4, 16));
+            check(xpu_launch_argument_set(&pack_flags, 4, 20));
+            check(xpu_launch_argument_set(&out_seq, 4, 24));
+            check(xpu_launch_config(4, 8));
+            check(xpu_launch_async(s.k_rope_fa_wo_h16.fn));
+            pk_mark(2, pk_t0); // 2=FUSED_ROPE_FA_WO
+            return;
+        }
+        M1FusedRopeFaCfgDev rcfg{};
+        rcfg.act_q = (uint64_t)(uintptr_t)s.act_q[0]->data();
+        rcfg.act_s = (uint64_t)(uintptr_t)s.act_s[0]->data();
+        rcfg.q_f32 = (uint64_t)(uintptr_t)s.q_f16->data();
+        rcfg.q_in = (uint64_t)(uintptr_t)q_tmp;
+        rcfg.k_in = (uint64_t)(uintptr_t)k_tmp;
+        rcfg.v_in = (uint64_t)(uintptr_t)v_tmp;
+        rcfg.k_cache = (uint64_t)(uintptr_t)k_cache;
+        rcfg.v_cache = (uint64_t)(uintptr_t)v_cache;
+        rcfg.peaks = (uint64_t)(uintptr_t)peaks_ptr;
+        rcfg.cos_sin_tab = (uint64_t)(uintptr_t)s.cos_sin_tab->data();
+        rcfg.mask_row = (uint64_t)(uintptr_t)s.attn_mask_tab->data();
+        rcfg.scratch = (uint64_t)(uintptr_t)s.attn_scores->data();
+        rcfg.sig_ktbl = (uint64_t)(uintptr_t)s.sig_ktbl->data();
+        rcfg.sig_btbl = (uint64_t)(uintptr_t)s.sig_btbl->data();
+        rcfg.pos_ptr = (uint64_t)(uintptr_t)pos_ptr;
+        rcfg.kv_stride_elems = kv_stride_elems;
+        rcfg.scale = scale;
+        if (!ls.rfa_valid || std::memcmp(&ls.last_rfa_cfg, &rcfg, sizeof(rcfg)) != 0) {
+            check(xpu_memcpy(rcfg_dev, &rcfg, sizeof(rcfg), XPU_HOST_TO_DEVICE));
+            ls.last_rfa_cfg = rcfg; ls.rfa_valid = true; ls.rfw_cfg_valid = false;
+        }
+        check(xpu_launch_argument_set(&rcfg_dev, 8, 0));
+        check(xpu_launch_argument_set(&rbar, 8, 8));
+        check(xpu_launch_argument_set(&pack_pos_sa, 4, 16));
+        check(xpu_launch_argument_set(&pack_flags, 4, 20));
+        check(xpu_launch_config(4, 8));
+        check(xpu_launch_async(s.k_fused_rope_fa_h16.fn));
+        pk_mark(2, pk_t0); // 2=FUSED_ROPE_FA
+
+        // 4. WO GEMV (4096x2048) with Per-Tensor INT8 (act_s_groups=1 -> fast k_gemv_wave60!)
+        M1Wave60CfgDev wcfg{};
+        wcfg.y[0] = (uint64_t)(uintptr_t)wo_out;
+        wcfg.w[0] = (uint64_t)(uintptr_t)wwo->data();
+        wcfg.ws[0] = (uint64_t)(uintptr_t)wwo->v7_ws_cl_data();
+        wcfg.act_q = (uint64_t)(uintptr_t)s.act_q[0]->data();
+        wcfg.act_s4 = (uint64_t)(uintptr_t)s.act_s[0]->data();
+        wcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+        wcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+        wcfg.n_per_mat = wwo->info().n;
+        wcfg.k_val = wwo->info().k;
+        wcfg.nmat = 1;
+        wcfg.act_s_groups = 1;
+        wcfg.rms_enable = 0;
+        void * wcfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 2) * 256ULL;
+        if (!ls.wo_valid || std::memcmp(&ls.last_wo_cfg, &wcfg, sizeof(wcfg)) != 0) {
+            check(xpu_memcpy(wcfg_dev, &wcfg, sizeof(wcfg), XPU_HOST_TO_DEVICE));
+            ls.last_wo_cfg = wcfg; ls.wo_valid = true;
+        }
+        void * nil = nullptr;
+        void * bar = s.w60_bar->data();
+        check(xpu_launch_argument_set(&wcfg_dev, 8, 0));
+        check(xpu_launch_argument_set(&nil, 8, 8));
+        check(xpu_launch_argument_set(&bar, 8, 16));
+        check(xpu_launch_config(4, 8));
+        check(xpu_launch_async(s.k_gemv_wave60.fn));
+        pk_mark(3, pk_t0); // 3=WO
+        return;
+    }
+
+    // 2. Fallback QKV fused 3-matrix GEMV
     if (fused) {
         M1Wave60CfgDev c{};
         c.res_out=(uintptr_t)res_out; c.partial=(uintptr_t)partial; c.residual=(uintptr_t)residual;
@@ -787,8 +1120,8 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
         m1_tp_wave(s,q_tmp,k_tmp,v_tmp,wq,wk,wv,3,0,false,&c);
     } else m1_gemv_launch_unlocked(s, q_tmp, k_tmp, v_tmp, wq, wk, wv, 3, 0);
 
+    pk_mark(0, pk_t0); // 0=QKV+RMS
     // 3. RoPE + KV write + incremental peaks + KQ + Softmax + PV (fused Q8 output, skip F32 attn_out!)
-    auto & ls = s.layers[layer_idx];
     void * peaks_ptr = (char *)s.kv_peaks->data() + (size_t)layer_idx * 512;
     void * v_peaks_ptr = (char *)peaks_ptr + 256;
     const uint64_t cur_epoch = m1_kv_inval_epoch[id].load(std::memory_order_relaxed);
@@ -838,6 +1171,7 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
     check(xpu_launch_config(4, 16));
     check(xpu_launch_async(s.k_rope_kv.fn));
 
+    pk_mark(1, pk_t0); // 1=ROPE_KV
     // 3b. Fused 1-kernel SDNN Attention: KQ + Hardware EW Softmax + Overlapped V + PV + Q8_0!
     {
         const int s_aligned = ((pos_host + 1 + 31) / 32) * 32;
@@ -868,14 +1202,164 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
         check(xpu_launch_async(s.k_flash_attn_fused.fn));
     }
 
+    pk_mark(2, pk_t0); // 2=FA
     // 4. WO GEMV -> wo_out (typically partial_buf!)
     m1_gemv_launch_unlocked(s, wo_out, nullptr, nullptr, wwo, nullptr, nullptr, 1, 0);
+    pk_mark(3, pk_t0); // 3=WO
+}
+
+bool m1_submit_attn_qkv_fast(M1DecodeWorkspace & ws, int id, int layer_idx,
+                             void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
+                             const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv,
+                             int pos_host, float freq_base, float freq_scale,
+                             const void * peer_override, uint32_t expect_seq)
+{
+    auto & s = *ws.impl_;
+    if (s.id != id || !s.cos_sin_tab || s.cos_sin_max_s < pos_host + 16 ||
+        s.cos_sin_freq_base != freq_base || s.cos_sin_freq_scale != freq_scale) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        m1_ensure_init(s, id);
+        m1_ensure_cos_sin(s, id, pos_host + 16, freq_base, freq_scale);
+    }
+    auto & ls = s.layers[layer_idx];
+    if (!ls.qkv1_w || !ls.qkv1_ws_cl ||
+        ls.qkv1_generation[0] != wq->generation() || ls.qkv1_generation[1] != wk->generation() || ls.qkv1_generation[2] != wv->generation()) {
+        return false;
+    }
+    check(xpu_set_device(id));
+    const void * peer = peer_override ? peer_override : s.peer_recv->data();
+    const void * peer_eff = (partial != nullptr) ? peer : nullptr;
+    void * q_tmp = s.gate_buf[0]->data();
+    void * qcfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 0) * 256ULL;
+    const uint64_t u_ro = (uint64_t)(uintptr_t)res_out;
+    const uint64_t u_pt = (uint64_t)(uintptr_t)partial;
+    const uint64_t u_pe = (uint64_t)(uintptr_t)peer_eff;
+    const uint64_t u_rs = (uint64_t)(uintptr_t)residual;
+    const uint64_t u_nw = (uint64_t)(uintptr_t)norm_w;
+    if (!(ls.qkv1_cfg_valid &&
+          ls.last_qkv1_cfg.res_out == u_ro && ls.last_qkv1_cfg.partial == u_pt &&
+          ls.last_qkv1_cfg.peer == u_pe && ls.last_qkv1_cfg.residual == u_rs &&
+          ls.last_qkv1_cfg.norm_w == u_nw && ls.last_qkv1_cfg.w_qkv == (uint64_t)(uintptr_t)ls.qkv1_w->data() &&
+          ls.last_qkv1_cfg.pad0 == 1)) {
+        M1Qkv1RmsCfgDev qcfg{};
+        qcfg.y_qkv = (uint64_t)(uintptr_t)q_tmp;
+        qcfg.w_qkv = (uint64_t)(uintptr_t)ls.qkv1_w->data();
+        qcfg.ws_qkv = (uint64_t)(uintptr_t)ls.qkv1_ws_cl->data();
+        qcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+        qcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+        qcfg.res_out = u_ro;
+        qcfg.partial = u_pt;
+        qcfg.peer = u_pe;
+        qcfg.residual = u_rs;
+        qcfg.norm_w = u_nw;
+        qcfg.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
+        qcfg.eps = eps;
+        qcfg.n_val = 6144;
+        qcfg.k_val = 4096;
+        qcfg.pad0 = 1;
+        check(xpu_memcpy(qcfg_dev, &qcfg, sizeof(qcfg), XPU_HOST_TO_DEVICE));
+        ls.last_qkv1_cfg = qcfg; ls.qkv1_cfg_valid = true; ls.qkv_valid = false;
+    }
+    check(xpu_launch_argument_set(&qcfg_dev, 8, 0));
+    check(xpu_launch_argument_set(&expect_seq, 4, 8));
+    check(xpu_launch_config(4, 8));
+    check(xpu_launch_async(s.k_qkv1_rms_wave60.fn));
+    return true;
+}
+
+void m1_submit_attn_rfw_fast(M1DecodeWorkspace & ws, int id, int layer_idx,
+                             void * k_cache, void * v_cache, int pos_host, int kv_stride_elems,
+                             float scale, void * wo_out, const CommonQ4Weight * wwo, uint32_t out_seq)
+{
+    auto & s = *ws.impl_;
+    check(xpu_set_device(id));
+    auto & ls = s.layers[layer_idx];
+    char * qkv_tmp = (char *)s.gate_buf[0]->data();
+    void * peaks_ptr = (char *)s.kv_peaks->data() + (size_t)layer_idx * 512;
+    void * v_peaks_ptr = (char *)peaks_ptr + 256;
+    const uint64_t cur_epoch = m1_kv_inval_epoch[id].load(std::memory_order_relaxed);
+    int reset_peaks = 0;
+    if (pos_host == 0) {
+        reset_peaks = 1;
+        ls.k_cache = k_cache; ls.v_cache = v_cache;
+        ls.seeded = true; ls.seeded_epoch = cur_epoch;
+    } else if (!ls.seeded || ls.k_cache != k_cache || ls.v_cache != v_cache || ls.seeded_epoch != cur_epoch) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        check(xpu_set_device(id));
+        if (!s.vendor) { s.vendor = xdnn::create_context(); require(s.vendor); s.vendor->set_ncluster(4); }
+        const int prefix_elems = pos_host * kv_stride_elems;
+        float z128[128] = {};
+        check(xpu_memcpy(peaks_ptr, z128, 512, XPU_HOST_TO_DEVICE));
+        check(xdnn::findmax<float16>(s.vendor, (const float16 *)k_cache, (float *)peaks_ptr, prefix_elems));
+        check(xdnn::findmax<float16>(s.vendor, (const float16 *)v_cache, (float *)v_peaks_ptr, prefix_elems));
+        check(xpu_wait());
+        float km0 = 0.f, vm0 = 0.f;
+        check(xpu_memcpy(&km0, peaks_ptr, 4, XPU_DEVICE_TO_HOST));
+        check(xpu_memcpy(&vm0, v_peaks_ptr, 4, XPU_DEVICE_TO_HOST));
+        float km64[64] = {}, vm64[64] = {};
+        for (int c = 0; c < 4; ++c) { km64[c * 16] = km0; vm64[c * 16] = vm0; km64[c] = km0; vm64[c] = vm0; }
+        check(xpu_memcpy(peaks_ptr, km64, 256, XPU_HOST_TO_DEVICE));
+        check(xpu_memcpy(v_peaks_ptr, vm64, 256, XPU_HOST_TO_DEVICE));
+        m1_note_sdnn_clobber(id);
+        ls.k_cache = k_cache; ls.v_cache = v_cache;
+        ls.seeded = true; ls.seeded_epoch = cur_epoch;
+    }
+    const uint64_t se = m1_sig_epoch[id].load(std::memory_order_relaxed);
+    const int load_sig = (!s.sig_loaded || s.sig_loaded_epoch != se) ? 1 : 0;
+    if (load_sig) { s.sig_loaded = true; s.sig_loaded_epoch = se; }
+    const int s_aligned_fast = ((pos_host + 1 + 31) / 32) * 32;
+    const int rem = (pos_host + 1) & 31;
+    int pack_pos_sa_rfw = (pos_host << 16) | (s_aligned_fast & 0xFFFF);
+    int pack_flags      = ((rem & 31) << 8) | (reset_peaks << 2) | (1 << 1) | load_sig;
+    void * rcfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 1) * 256ULL;
+    void * rbar = s.rfa_bar->data();
+    const uint64_t u_kc = (uint64_t)(uintptr_t)k_cache;
+    const uint64_t u_vc = (uint64_t)(uintptr_t)v_cache;
+    const uint64_t u_wo = (uint64_t)(uintptr_t)wo_out;
+    const uint64_t u_ww = (uint64_t)(uintptr_t)wwo->data();
+    if (!(ls.rfw_cfg_valid &&
+          ls.last_rfw_cfg.k_cache == u_kc && ls.last_rfw_cfg.v_cache == u_vc &&
+          ls.last_rfw_cfg.wo_out == u_wo && ls.last_rfw_cfg.w_wo == u_ww &&
+          ls.last_rfw_cfg.kv_stride_elems == kv_stride_elems)) {
+        M1RopeFaWoCfgDev fcfg{};
+        fcfg.act_q = (uint64_t)(uintptr_t)s.act_q[0]->data();
+        fcfg.q_f32 = (uint64_t)(uintptr_t)s.q_f16->data();
+        fcfg.q_in = (uint64_t)(uintptr_t)(qkv_tmp + 0);
+        fcfg.k_in = (uint64_t)(uintptr_t)(qkv_tmp + 8192);
+        fcfg.v_in = (uint64_t)(uintptr_t)(qkv_tmp + 16384);
+        fcfg.k_cache = u_kc;
+        fcfg.v_cache = u_vc;
+        fcfg.peaks = (uint64_t)(uintptr_t)peaks_ptr;
+        fcfg.cos_sin_tab = (uint64_t)(uintptr_t)s.cos_sin_split->data();
+        fcfg.mask_row = (uint64_t)(uintptr_t)s.attn_mask_tab->data();
+        fcfg.scratch = (uint64_t)(uintptr_t)s.attn_scores->data();
+        fcfg.sig_ktbl = (uint64_t)(uintptr_t)s.sig_ktbl->data();
+        fcfg.sig_btbl = (uint64_t)(uintptr_t)s.sig_btbl->data();
+        fcfg.pos_ptr = 0;
+        fcfg.wo_out = u_wo;
+        fcfg.w_wo = u_ww;
+        fcfg.ws_wo = (uint64_t)(uintptr_t)wwo->v7_ws_cl_data();
+        fcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+        fcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+        fcfg.kv_stride_elems = kv_stride_elems;
+        fcfg.scale = scale;
+        check(xpu_memcpy(rcfg_dev, &fcfg, sizeof(fcfg), XPU_HOST_TO_DEVICE));
+        ls.last_rfw_cfg = fcfg; ls.rfw_cfg_valid = true; ls.rfa_valid = false;
+    }
+    check(xpu_launch_argument_set(&rcfg_dev, 8, 0));
+    check(xpu_launch_argument_set(&rbar, 8, 8));
+    check(xpu_launch_argument_set(&pack_pos_sa_rfw, 4, 16));
+    check(xpu_launch_argument_set(&pack_flags, 4, 20));
+    check(xpu_launch_argument_set(&out_seq, 4, 24));
+    check(xpu_launch_config(4, 8));
+    check(xpu_launch_async(s.k_rope_fa_wo_h16.fn));
 }
 
 void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
                          void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
                          const CommonQ4Weight * wg, const CommonQ4Weight * wu, bool swap_glu,
-                         void * down_out, const CommonQ4Weight * wd)
+                         void * down_out, const CommonQ4Weight * wd, int layer_idx,
+                         const void * peer_override, uint32_t expect_seq, uint32_t out_seq)
 {
     auto & s = *ws.impl_;
     if (s.id != id) {
@@ -885,12 +1369,13 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     check(xpu_set_device(id));
 
     // 1. SUM + RES + RMS + MUL + Q8_0 (norm_out = nullptr)
-    void * peer = s.peer_recv->data();
+    const void * peer = peer_override ? peer_override : s.peer_recv->data();
     void * aq = s.act_q[0]->data();
     void * as = s.act_s[0]->data();
     void * nullp = nullptr;
-    const bool fused = wg->v7_wave60() && s.tp_cfgs && std::getenv("KUNLUN_TP_RMS") &&
-        res_out != residual && res_out != partial && res_out != peer;
+    static const bool env_ffn_rms = []() { const char * e = std::getenv("KUNLUN_TP_RMS"); return !e || std::strcmp(e, "0") != 0; }();
+    const bool fused = wg->v7_wave60() && env_ffn_rms &&
+        (!res_out || (res_out != residual && res_out != partial && res_out != peer));
     if (!fused) {
         size_t off = 0;
         for (const void * p : {(const void *)&res_out, (const void *)&nullp,
@@ -919,8 +1404,100 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     const void * kt_ptr = (!s.sig_loaded || s.sig_loaded_epoch != se) ? s.sig_ktbl->data() : nullptr;
     const void * bt_ptr = kt_ptr ? s.sig_btbl->data() : nullptr;
     if (kt_ptr) { s.sig_loaded = true; s.sig_loaded_epoch = se; }
-    if (w_gate->v7_wave60() && s.tp_cfgs) {
+    static const bool env_pkf = (std::getenv("TP_PROF_KERN") != nullptr);
+    const bool pkf = (id == 0 && env_pkf);
+    static double pkf_t[2]{}; static int pkf_n[2]{};
+    struct PkfDump { ~PkfDump(){ if(env_pkf) for(int i=0;i<2;++i) if(pkf_n[i]) std::fprintf(stderr,"[M1_FFN %d] cnt=%d avg=%.1fus tot=%.2fms\n",i,pkf_n[i],pkf_t[i]/pkf_n[i],pkf_t[i]/1000.0); } };
+    static PkfDump pkfd; (void)pkfd;
+    auto pkf_t0 = pkf ? (check(xpu_wait()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
+    if (w_gate->v7_wave60()) {
         require(w_up->v7_wave60() && wd->v7_wave60());
+        static const bool env_ffn_chain = []() { const char * e = std::getenv("KUNLUN_TP_FFN_CHAIN"); return !e || std::strcmp(e, "0") != 0; }();
+        static const bool env_down_g1 = []() { const char * e = std::getenv("KUNLUN_TP_DOWN_G1"); return !e || std::strcmp(e, "0") != 0; }();
+        if (fused && env_ffn_chain && env_down_g1 &&
+            w_gate->info().n == 5504 && w_gate->info().k == 4096 && wd->info().n == 4096 && wd->info().k == 5504) {
+            void * cfg = nullptr;
+            const uint64_t u_do = (uint64_t)(uintptr_t)down_out;
+            const uint64_t u_ro = (uint64_t)(uintptr_t)res_out;
+            const uint64_t u_pt = (uint64_t)(uintptr_t)partial;
+            const uint64_t u_pe = (uint64_t)(uintptr_t)peer;
+            const uint64_t u_rs = (uint64_t)(uintptr_t)residual;
+            const uint64_t u_nw = (uint64_t)(uintptr_t)norm_w;
+            const uint64_t u_kt = (uint64_t)(uintptr_t)kt_ptr;
+            if (layer_idx >= 0 && layer_idx < 64) {
+                auto & ls = s.layers[layer_idx];
+                cfg = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 3) * 256ULL;
+                if (!(ls.gd_cfg_valid &&
+                      ls.last_gd_cfg.down_out == u_do && ls.last_gd_cfg.res_out == u_ro &&
+                      ls.last_gd_cfg.partial == u_pt && ls.last_gd_cfg.peer == u_pe &&
+                      ls.last_gd_cfg.residual == u_rs && ls.last_gd_cfg.norm_w == u_nw &&
+                      ls.last_gd_cfg.sig_ktbl == u_kt && ls.last_gd_cfg.w_gate == (uint64_t)(uintptr_t)Wg_ptr)) {
+                    M1GuDownWave60CfgDev gd{};
+                    gd.down_out = u_do;
+                    gd.act_q_tmp = (uint64_t)(uintptr_t)aq_out;
+                    gd.act_s_tmp = (uint64_t)(uintptr_t)as_out;
+                    gd.w_gate = (uint64_t)(uintptr_t)Wg_ptr;
+                    gd.w_up   = (uint64_t)(uintptr_t)Wu_ptr;
+                    gd.ws_gate = (uint64_t)(uintptr_t)w_gate->v7_ws_cl_data();
+                    gd.ws_up   = (uint64_t)(uintptr_t)w_up->v7_ws_cl_data();
+                    gd.w_down  = (uint64_t)(uintptr_t)wd->data();
+                    gd.ws_down = (uint64_t)(uintptr_t)wd->v7_ws_cl_data();
+                    gd.sig_ktbl = u_kt;
+                    gd.sig_btbl = (uint64_t)(uintptr_t)bt_ptr;
+                    gd.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+                    gd.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+                    gd.res_out = u_ro;
+                    gd.partial = u_pt;
+                    gd.peer    = u_pe;
+                    gd.residual = u_rs;
+                    gd.norm_w  = u_nw;
+                    gd.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
+                    gd.eps = eps;
+                    gd.n_gu = 5632; gd.k_gu = 4096;
+                    gd.n_down = 4096; gd.k_down = 5504;
+                    gd.global_scale = 1;
+                    gd.n_gu_real = 5504;
+                    check(xpu_memcpy(cfg, &gd, sizeof(gd), XPU_HOST_TO_DEVICE));
+                    ls.last_gd_cfg = gd; ls.gd_cfg_valid = true;
+                }
+            } else {
+                M1GuDownWave60CfgDev gd{};
+                gd.down_out = u_do;
+                gd.act_q_tmp = (uint64_t)(uintptr_t)aq_out;
+                gd.act_s_tmp = (uint64_t)(uintptr_t)as_out;
+                gd.w_gate = (uint64_t)(uintptr_t)Wg_ptr;
+                gd.w_up   = (uint64_t)(uintptr_t)Wu_ptr;
+                gd.ws_gate = (uint64_t)(uintptr_t)w_gate->v7_ws_cl_data();
+                gd.ws_up   = (uint64_t)(uintptr_t)w_up->v7_ws_cl_data();
+                gd.w_down  = (uint64_t)(uintptr_t)wd->data();
+                gd.ws_down = (uint64_t)(uintptr_t)wd->v7_ws_cl_data();
+                gd.sig_ktbl = u_kt;
+                gd.sig_btbl = (uint64_t)(uintptr_t)bt_ptr;
+                gd.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+                gd.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+                gd.res_out = u_ro;
+                gd.partial = u_pt;
+                gd.peer    = u_pe;
+                gd.residual = u_rs;
+                gd.norm_w  = u_nw;
+                gd.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
+                gd.eps = eps;
+                gd.n_gu = 5632; gd.k_gu = 4096;
+                gd.n_down = 4096; gd.k_down = 5504;
+                gd.global_scale = 1;
+                gd.n_gu_real = 5504;
+                cfg = s.tp_desc(gd);
+            }
+            void * bar = s.gu_bar->data();
+            check(xpu_launch_argument_set(&cfg, 8, 0));
+            check(xpu_launch_argument_set(&bar, 8, 8));
+            check(xpu_launch_argument_set(&expect_seq, 4, 16));
+            check(xpu_launch_argument_set(&out_seq, 4, 20));
+            check(xpu_launch_config(4, 8));
+            check(xpu_launch_async(s.k_gu_down_wave60.fn));
+            if(pkf){ check(xpu_wait()); auto t1=std::chrono::steady_clock::now(); pkf_t[0]+=std::chrono::duration<double,std::micro>(t1-pkf_t0).count(); pkf_n[0]++; }
+            return;
+        }
         M1GuWave60CfgDev c{};
         c.act_q_out=(uintptr_t)aq_out; c.act_s_out=(uintptr_t)as_out;
         c.w_gate=(uintptr_t)Wg_ptr; c.w_up=(uintptr_t)Wu_ptr;
@@ -938,7 +1515,9 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
         check(xpu_launch_argument_set(&cfg,8,0));
         check(xpu_launch_config(4,8));
         check(xpu_launch_async(fused?s.k_gu_swiglu_wave60.fn:s.k_tp_gu.fn));
+        if(pkf){ check(xpu_wait()); auto t1=std::chrono::steady_clock::now(); pkf_t[0]+=std::chrono::duration<double,std::micro>(t1-pkf_t0).count(); pkf_n[0]++; pkf_t0=t1; }
         m1_tp_wave(s,down_out,nullptr,nullptr,wd,nullptr,nullptr,1,1,true);
+        if(pkf){ check(xpu_wait()); auto t1=std::chrono::steady_clock::now(); pkf_t[1]+=std::chrono::duration<double,std::micro>(t1-pkf_t0).count(); pkf_n[1]++; }
         return;
     }
     int n5504 = 5504;
@@ -1073,12 +1652,13 @@ static inline void * m1_alloc_l3_res_out(M1DecodeWorkspace::Impl & s, void * hbm
 }
 static inline void m1_launch_sdnn_rms_pt(
     M1DecodeWorkspace::Impl & s, void * res_out, void * aq, void * as,
-    const void * partial, const void * residual, const void * norm_w, float eps)
+    const void * partial, const void * residual, const void * norm_w, float eps,
+    const void * peer = nullptr)
 {
     void * scr = s.rms_scratch->data();
     size_t off = 0;
     for (const void * p : {(const void *)&res_out, (const void *)&aq, (const void *)&as,
-                           (const void *)&partial, (const void *)&residual,
+                           (const void *)&partial, (const void *)&peer, (const void *)&residual,
                            (const void *)&norm_w, (const void *)&scr}) {
         check(xpu_launch_argument_set(p, 8, off)); off += 8;
     }
@@ -1792,7 +2372,9 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
             check(xpu_memcpy(cfg_dev, &lcfg, sizeof(lcfg), XPU_HOST_TO_DEVICE));
             s.last_lmw8_cfg = lcfg; s.lmw8_valid = true;
         }
+        uint32_t zero_seq = 0u;
         check(xpu_launch_argument_set(&cfg_dev, 8, 0));
+        check(xpu_launch_argument_set(&zero_seq, 4, 8));
         check(xpu_launch_config(4, 8));
         check(xpu_launch_async(s.k_lmhead_w8_lf.fn));
     } else {
@@ -1828,4 +2410,129 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
         }
     }
     if (g_m1_prof1pd.enabled) { xpu_wait(); g_m1_prof1pd.t_lmhead += m1_now_ms() - _tp; g_m1_prof1pd.tokens++; }
+}
+
+void * m1_lm_peer_buf(M1DecodeWorkspace & ws, int id) {
+    auto & s = *ws.impl_;
+    if (s.id != id) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        m1_ensure_init(s, id);
+    }
+    return s.lm_peer_buf->data();
+}
+
+void m1_prepare_tp_lmhead(M1DecodeWorkspace & ws, int id, const Q6KWeight & w_out) {
+    auto & s = *ws.impl_;
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    m1_ensure_init(s, id);
+    if (w_out.info().k == 4096 && (w_out.info().n % 256) == 0) {
+        static const bool use_q4_lm = []() { const char * e = std::getenv("KUNLUN_TP_LMHEAD_Q4"); return e && std::strcmp(e, "0") != 0; }();
+        if (use_q4_lm) {
+            const int t0 = (id == 0) ? 0 : 63;
+            const int nt = (id == 0) ? 63 : 62;
+            q6_ensure_q4_wave60_tp(*w_out.impl_, t0, nt);
+        } else {
+            q6_ensure_w8_sdnn_lf(*w_out.impl_, s.k_pack_lf);
+        }
+        m1_note_sdnn_clobber(id);
+    }
+}
+
+void m1_submit_tp_final_lmhead(M1DecodeWorkspace & ws, int id,
+                               void * logits_out, const void * partial, const void * residual,
+                               const void * norm_w, float eps, const Q6KWeight & w_out,
+                               int tile_start, int my_tiles,
+                               const void * peer_override, uint32_t expect_seq)
+{
+    auto & s = *ws.impl_;
+    if (s.id != id) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        m1_ensure_init(s, id);
+    }
+    check(xpu_set_device(id));
+    const void * peer = peer_override ? peer_override : s.peer_recv->data();
+    static const bool use_q4_lm = []() { const char * e = std::getenv("KUNLUN_TP_LMHEAD_Q4"); return e && std::strcmp(e, "0") != 0; }();
+    if (use_q4_lm && w_out.impl_->q4_w60_tp_data && w_out.impl_->q4_w60_tp_ws_cl &&
+        w_out.impl_->q4_w60_tp_t0 == tile_start && w_out.impl_->q4_w60_tp_nt == my_tiles) {
+        M1Qkv1RmsCfgDev qcfg{};
+        qcfg.y_qkv = (uint64_t)(uintptr_t)logits_out;
+        qcfg.w_qkv = (uint64_t)(uintptr_t)w_out.impl_->q4_w60_tp_data->data();
+        qcfg.ws_qkv = (uint64_t)(uintptr_t)w_out.impl_->q4_w60_tp_ws_cl->data();
+        qcfg.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
+        qcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+        qcfg.res_out = 0;
+        qcfg.partial = (uint64_t)(uintptr_t)partial;
+        qcfg.peer = (uint64_t)(uintptr_t)peer;
+        qcfg.residual = (uint64_t)(uintptr_t)residual;
+        qcfg.norm_w = (uint64_t)(uintptr_t)norm_w;
+        qcfg.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
+        qcfg.eps = eps;
+        qcfg.n_val = my_tiles * 256;
+        qcfg.k_val = 4096;
+        qcfg.pad0 = 0;
+        void * cfg_dev = (char *)s.w60_cfgs->data() + 322ULL * 256ULL;
+        if (!s.lmq4_tp_valid || std::memcmp(&s.last_lmq4_tp_cfg, &qcfg, sizeof(qcfg)) != 0) {
+            check(xpu_memcpy(cfg_dev, &qcfg, sizeof(qcfg), XPU_HOST_TO_DEVICE));
+            s.last_lmq4_tp_cfg = qcfg; s.lmq4_tp_valid = true;
+        }
+        check(xpu_launch_argument_set(&cfg_dev, 8, 0));
+        check(xpu_launch_argument_set(&expect_seq, 4, 8));
+        check(xpu_launch_config(4, 8));
+        check(xpu_launch_async(s.k_qkv1_rms_wave60.fn));
+        return;
+    }
+
+    const void * wp_lf = w_out.impl_->w8_sdnn_lf_ready ? w_out.impl_->w8_sdnn_lf->data() : nullptr;
+    require(wp_lf != nullptr);
+    M1LmHeadW8LfCfgDev lcfg{};
+    lcfg.y = (uint64_t)(uintptr_t)logits_out;
+    lcfg.w = (uint64_t)(uintptr_t)((const char *)wp_lf + (size_t)tile_start * 4ULL * 8ULL * 32768ULL);
+    lcfg.ws = (uint64_t)(uintptr_t)((const float *)w_out.impl_->w8_scales->data() + (size_t)tile_start * 256ULL);
+    lcfg.act_q = 0;
+    lcfg.act_s = 0;
+    lcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
+    lcfg.my_tiles = my_tiles;
+    lcfg.partial = (uint64_t)(uintptr_t)partial;
+    lcfg.peer = (uint64_t)(uintptr_t)peer;
+    lcfg.residual = (uint64_t)(uintptr_t)residual;
+    lcfg.norm_w = (uint64_t)(uintptr_t)norm_w;
+    lcfg.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
+    lcfg.eps = eps;
+    lcfg.pad2 = 0;
+    void * cfg_dev = (char *)s.w60_cfgs->data() + 321ULL * 256ULL;
+    if (!s.lmw8_valid || std::memcmp(&s.last_lmw8_cfg, &lcfg, sizeof(lcfg)) != 0) {
+        check(xpu_memcpy(cfg_dev, &lcfg, sizeof(lcfg), XPU_HOST_TO_DEVICE));
+        s.last_lmw8_cfg = lcfg; s.lmw8_valid = true;
+    }
+    check(xpu_launch_argument_set(&cfg_dev, 8, 0));
+    check(xpu_launch_argument_set(&expect_seq, 4, 8));
+    check(xpu_launch_config(4, 8));
+    check(xpu_launch_async(s.k_lmhead_w8_lf.fn));
+}
+
+void * m1_l3_res_buf(M1DecodeWorkspace & ws, int id, int slot) {
+    auto & s = *ws.impl_;
+    if (s.id != id) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        m1_ensure_init(s, id);
+    }
+    return s.l3_res[slot & 1]->data();
+}
+
+const void * m1_cache_norm_w(M1DecodeWorkspace & ws, int id, int slot, const void * hbm_norm_w) {
+    auto & s = *ws.impl_;
+    if (s.id != id) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        m1_ensure_init(s, id);
+    }
+    if (slot < 0 || slot >= 65 || !s.l3_norm_w) return hbm_norm_w;
+    void * dst = (char *)s.l3_norm_w->data() + (size_t)slot * 4096ULL * 4ULL;
+    if (s.l3_norm_w_src[slot] != hbm_norm_w) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        select(id);
+        check(xpu_memcpy(dst, hbm_norm_w, 4096 * 4, XPU_DEVICE_TO_DEVICE));
+        check(xpu_wait());
+        s.l3_norm_w_src[slot] = hbm_norm_w;
+    }
+    return dst;
 }

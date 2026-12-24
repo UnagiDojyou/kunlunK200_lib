@@ -41,17 +41,24 @@ bool common_q4_get_rows(Kernel &kernel,int id,void *output,size_t output_bytes,c
     return true;
 }
 
-bool common_q4_get_rows_async(Kernel &kernel,int id,void *output,size_t output_bytes,const CommonQ4Weight &weight,const int32_t *indices,size_t index_bytes,int rows) {
-    std::lock_guard<std::recursive_mutex> lock(mutex);
+bool common_q4_get_rows_async(Kernel &kernel,int id,void *output,size_t output_bytes,const CommonQ4Weight &weight,const int32_t *indices,size_t index_bytes,int rows,void *stream) {
     const void *weights=nullptr,*scales=nullptr;Kernel::Impl *p=nullptr;
-    if(!common_q4_get_rows_prepare(*kernel.impl_,weight,*weight.impl_,id,output,output_bytes,indices,index_bytes,rows,weights,scales,p))return false;
-    // Validate IDs before launch so an invalid index cannot write or be ignored.
-    std::vector<int32_t> host((size_t)rows);
-    check(copy(host.data(),indices,(size_t)rows*4,device_to_host));
-    check(xpu_wait());
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        if(!common_q4_get_rows_prepare(*kernel.impl_,weight,*weight.impl_,id,output,output_bytes,indices,index_bytes,rows,weights,scales,p))return false;
+    }
+    check(xpu_set_device(id));
     const auto a=weight.info();
-    for(int32_t index:host)if(index<0 || index>=a.n)return false;
+    if(!stream) {
+        std::vector<int32_t> host((size_t)rows);
+        check(copy(host.data(),indices,(size_t)rows*4,device_to_host));
+        check(xpu_wait());
+        for(int32_t index:host)if(index<0 || index>=a.n)return false;
+    }
     void *status=p->scratch;
-    native_launch(*p,{native_arg(output),native_arg(weights),native_arg(scales),native_arg(indices),native_arg(status),native_arg(a.k),native_arg(a.kp),native_arg(a.np),native_arg(a.n),native_arg(rows),native_arg(64)},16);
+    int chunk=rows>=128 && a.k%256==0?256:64;
+    if(stream) native_launch_stream(*p,{native_arg(output),native_arg(weights),native_arg(scales),native_arg(indices),native_arg(status),native_arg(a.k),native_arg(a.kp),native_arg(a.np),native_arg(a.n),native_arg(rows),native_arg(chunk)},16,(XPUStream)stream);
+    else native_launch(*p,{native_arg(output),native_arg(weights),native_arg(scales),native_arg(indices),native_arg(status),native_arg(a.k),native_arg(a.kp),native_arg(a.np),native_arg(a.n),native_arg(rows),native_arg(chunk)},16);
     return true;
 }
+

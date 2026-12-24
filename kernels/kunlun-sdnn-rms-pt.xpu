@@ -5,6 +5,7 @@ __global__ void kunlun_sdnn_rms_pt(
     _global_ptr_ int8_t *act_q,
     _global_ptr_ float *act_s,
     _global_ptr_ const float *partial,
+    _global_ptr_ const float *peer,
     _global_ptr_ const float *residual,
     _global_ptr_ const float *norm_w,
     _global_ptr_ float *scratch,
@@ -27,6 +28,10 @@ __global__ void kunlun_sdnn_rms_pt(
         xfence_lock(DMAIN_1);
         dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(norm_w), 0.f);
         dma_i((float *)0, lowptr(norm_w), 16384);
+        if (peer != nullptr) {
+            dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(peer), 0.f);
+            dma_i((float *)16384, lowptr(peer), 16384);
+        }
         xfence_unlock(DMAIN_1);
     }
     sync();
@@ -42,6 +47,8 @@ __global__ void kunlun_sdnn_rms_pt(
         xfence_lock(DS_1);
         ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
         ds_shuffle_coa(256, &((v16f32 *)0)[512][0], (float *)0, DS_L1E);
+        if (peer != nullptr)
+            ds_shuffle_coa(256, &((v16f32 *)0)[768][0], (float *)16384, DS_L1E);
         xfence_unlock(DS_1);
     }
     sync();
@@ -55,6 +62,7 @@ __global__ void kunlun_sdnn_rms_pt(
             xfence_lock(EW);
             ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
             ew_cfg_coeff_scalar(1.f, 1.f, 0.f); ew_cfg_stream_size(256);
+            if (peer != nullptr) { ew_dsmadd(vp, vp, vt, EW_L1E); xfence(); }
             ew_dsmadd(vr, vr, vp, EW_L1E);
             xfence();
             if (res_out != nullptr) {

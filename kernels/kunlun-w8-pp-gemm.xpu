@@ -11,6 +11,9 @@ static inline __device__ _global_ptr_ const int8_t *gptr_ci8(uint64_t base, long
 static inline __device__ _global_ptr_ float *gptr_f32(uint64_t base, long long elem_off) {
     return (_global_ptr_ float *)(base + ((unsigned long long)elem_off << 2));
 }
+static inline __device__ _global_ptr_ uint16_t *gptr_u16(uint64_t base, long long elem_off) {
+    return (_global_ptr_ uint16_t *)(base + ((unsigned long long)elem_off << 1));
+}
 static inline __device__ _global_ptr_ const float *gptr_cf32(uint64_t base, long long elem_off) {
     return (_global_ptr_ const float *)(base + ((unsigned long long)elem_off << 2));
 }
@@ -51,7 +54,8 @@ __global__ void kunlun_w8_pp_gemm(const W8PPGemmDesc *desc_g, int M_override)
     const int k_stride_x = d.k_stride_x;
     const int kt_start = d.kt_start;
     const int w_tile_stride_kt = d.w_tile_stride_kt;
-    const int ldy = d.ldy;
+    const bool out_fp16 = (d.ldy < 0);
+    const int ldy = out_fp16 ? -d.ldy : d.ldy;
     const int nmat = d.nmat;
 
     const int m_pad = (M + 31) & ~31;
@@ -348,12 +352,14 @@ __global__ void kunlun_w8_pp_gemm(const W8PPGemmDesc *desc_g, int M_override)
                 const int out_buf = g_tile & 1;
                 const int n_row0 = cl * N_cl + tile * 32;
                 v16f32 *l2r = (v16f32 *)(out_buf * 65536);
-                auto yp = gptr_f32(d.Y[mi_base + lm], (long long)n_row0);
-                dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
+                const int gm_dt = out_fp16 ? DMA_FP16 : DMA_FP32;
+                const int gm_sh = out_fp16 ? 1 : 2;
+                _global_ptr_ void *yp = (_global_ptr_ void *)(d.Y[mi_base + lm] + ((unsigned long long)n_row0 << gm_sh));
+                dma_cfg(DMA_GM | gm_dt | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
                 if (M == 1) {
                     dma_o(lowptr(yp), l2r, 32 * 4);
                 } else {
-                    dma_cfg_2d(M, ldy * 4, 32 * 4);
+                    dma_cfg_2d(M, ldy << gm_sh, 32 * 4);
                     dma_o_2d(lowptr(yp), l2r, 32 * 4);
                 }
                 xfence();
@@ -375,7 +381,8 @@ __global__ void kunlun_w8_pp_gemm(const W8PPGemmDesc *desc_g, int M_override)
     const int N = d.N, K_sub = d.K_sub, k_tile = d.k_tile;
     const int k_off = d.k_off, k_stride_x = d.k_stride_x;
     const int kt_start = d.kt_start, w_tile_stride_kt = d.w_tile_stride_kt;
-    const int ldy = d.ldy, nmat = d.nmat;
+    const bool out_fp16 = (d.ldy < 0);
+    const int ldy = out_fp16 ? -d.ldy : d.ldy, nmat = d.nmat;
 
     const int n_mh = (M > 256) ? 2 : 1;
     const int m_h0 = (M > 256) ? 256 : M;
@@ -680,10 +687,12 @@ __global__ void kunlun_w8_pp_gemm(const W8PPGemmDesc *desc_g, int M_override)
             const int m_cur  = (mh == 0) ? m_h0 : m_h1;
             const int n_row0 = cl * N_cl + tile * 32;
             v16f32 *l2r = (v16f32 *)(out_buf * 65536);
-            auto yp = gptr_f32(d.Y[lm], (long long)(mh * 256) * ldy + (long long)n_row0);
-            dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
+            const int gm_dt = out_fp16 ? DMA_FP16 : DMA_FP32;
+            const int gm_sh = out_fp16 ? 1 : 2;
+            _global_ptr_ void *yp = (_global_ptr_ void *)(d.Y[lm] + ((unsigned long long)((long long)(mh * 256) * ldy + (long long)n_row0) << gm_sh));
+            dma_cfg(DMA_GM | gm_dt | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
             if (m_cur == 1) { dma_o(lowptr(yp), l2r, 32 * 4); }
-            else { dma_cfg_2d(m_cur, ldy * 4, 32 * 4); dma_o_2d(lowptr(yp), l2r, 32 * 4); }
+            else { dma_cfg_2d(m_cur, ldy << gm_sh, 32 * 4); dma_o_2d(lowptr(yp), l2r, 32 * 4); }
             xfence();
             out_v[0] = oi;
             lm2sm_off(out_v, 448u, 32);

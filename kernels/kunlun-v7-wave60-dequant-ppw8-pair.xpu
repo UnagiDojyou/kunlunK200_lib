@@ -30,16 +30,6 @@ static inline __device__ uint32_t ppw8_row_off_nodiv(
          + (uint32_t)pr * (uint32_t)k_tile + (uint32_t)(k_in_kt << 5);
 }
 
-// The V7 packer clamps scales to [-127,127]. With s = 8*t + r,
-// roundEven(s*q/8) = t*q + roundEven(r*q/8) unless t*q is odd
-// at a half-integer. A tie with odd q requires r=4. In that case
-// choose r=12 and decrement odd t so the translation is even.
-//
-// Each word stores a pair of signed slopes above a pair of intercepts.
-// The low byte is biased by 128. Its final value is in [1,255], so it
-// cannot carry into the high byte. Only the low 16 bits are retained.
-// Keep both blocks directly in the loop. Extracting a helper costs
-// ~25% on the K200 with XTDK 2.0 due to different code generation.
 __global__ void dequant_v7_wave60_ppw8_cdnn(
     int8_t *dst_ppw8, const int8_t *W_v7, const int8_t *tbl_gm,
     int pack_nk, int pack_kt, int pack_wr)
@@ -64,16 +54,16 @@ __global__ void dequant_v7_wave60_ppw8_cdnn(
     if (w_end == 0 || w_end > my_waves) w_end = my_waves;
     if (w_start >= w_end) return;
 
-    // For s=8*t+r, add t*q to the rounded remainder. When r==4
-    // and t is odd the half-way case needs a separate row using r=12.
     __local__ __attribute__((aligned(64))) uint32_t table[9*256];
     GM2LM(tbl_gm, table, 4096);
     GM2LM(tbl_gm+4096, table+1024, 4096);
     GM2LM(tbl_gm+8192, table+2048, 1024);
     __local__ __attribute__((aligned(64))) uint32_t in_w[480];  // 60 blocks
-    __local__ __attribute__((aligned(64))) uint8_t  in_s[128];  // 128 B
+    __local__ __attribute__((aligned(64))) uint32_t in_s[32];   // 128 B
     __local__ __attribute__((aligned(64))) uint32_t out0[480];  // 1920 B
     __local__ __attribute__((aligned(64))) uint32_t out1[480];  // 1920 B
+    __local__ __attribute__((aligned(64))) int xor_m[8];
+    for (int i = 0; i < 8; ++i) xor_m[i] = 0x00800080;
 
     int w_lt = 0, w_kbi = w_start * 60;
     while (w_kbi >= kb) { w_kbi -= kb; ++w_lt; }
@@ -92,75 +82,86 @@ __global__ void dequant_v7_wave60_ppw8_cdnn(
             const uint32_t slot_off = ((uint32_t)wi * 8u + (uint32_t)(cl * 2 + port)) * 32768u;
             const uint32_t w_base = slot_off + (uint32_t)bank * (uint32_t)w_bank_bytes;
             GM2LM(gptr_ci8(W_v7, slot_off + (uint32_t)cnt * 512u + (uint32_t)bank * (uint32_t)s_bank_bytes), in_s, s_bank_bytes);
+            GM2LM(gptr_ci8(W_v7, w_base), in_w, w_bank_bytes);
 
-            int lt = w_lt, kb_i = w_kbi, kt = w_kt, k_in_kt = w_kikt;
-            for (int b0 = 0; b0 < cnt; b0 += 60) {
-                int c = cnt - b0;
-                if (c > 60) c = 60;
-                GM2LM(gptr_ci8(W_v7, w_base + (uint32_t)b0 * 32u), in_w, c * 32);
-
-                for (int bi = 0; bi < c; ++bi) {
-                    const int b = b0 + bi;
-                    const int g = b >> 5, bk = b & 31, h = bk >> 4, k = bk & 15;
-                    const uint32_t s0 = (uint32_t)in_s[g * 64 + h * 32 + k];
-                    const uint32_t s1 = (uint32_t)in_s[g * 64 + h * 32 + 16 + k];
+            for (int bg = 0; bg < cnt; bg += 4) {
+                const int widx = ((bg & ~15) >> 1) | ((bg & 15) >> 2);
+                uint32_t sw0 = in_s[widx];
+                uint32_t sw1 = in_s[widx + 4];
+                int bend = bg + 4;
+                if (bend > cnt) bend = cnt;
+                for (int bi = bg; bi < bend; ++bi) {
+                    const uint32_t s0 = sw0 & 255u;
+                    const uint32_t s1 = sw1 & 255u;
+                    sw0 >>= 8;
+                    sw1 >>= 8;
                     {
                         const int correction = (s0 & 15) == 12;
                         const int row = correction ? 8 : (s0 & 7);
                         const uint32_t * __restrict__ lut = table + (row << 8);
                         const unsigned t = ((int)(int8_t)s0 >> 3) - correction;
-                        const uint32_t * __restrict__ p = &in_w[bi * 8 + 0*4];
+                        const uint32_t * __restrict__ p = &in_w[bi * 8];
+                        uint32_t * __restrict__ dst = &out0[bi * 8];
                         #pragma unroll 4
-                        for (int j=0; j<4; ++j) {
-                            unsigned a=p[j];
-                            unsigned u = lut[a&255], v = lut[(a>>8)&255], w=lut[(a>>16)&255], z=lut[a>>24];
-                            unsigned lo=u+(u>>16)*t, hi=v+(v>>16)*t;
-                            unsigned lo2=w+(w>>16)*t, hi2=z+(z>>16)*t;
-                            out0[bi*8+j*2] = ((lo&65535u)|(hi<<16))^0x00800080u;
-                            out0[bi*8+j*2+1] = ((lo2&65535u)|(hi2<<16))^0x00800080u;
+                        for (int j = 0; j < 4; ++j) {
+                            unsigned a = p[j];
+                            unsigned u = lut[a & 255], v = lut[(a >> 8) & 255], w = lut[(a >> 16) & 255], z = lut[a >> 24];
+                            unsigned lo  = u + (u >> 16) * t;
+                            unsigned hi  = v + (v >> 16) * t;
+                            unsigned lo2 = w + (w >> 16) * t;
+                            unsigned hi2 = z + (z >> 16) * t;
+                            dst[j * 2]     = ((lo & 65535u) | (hi << 16));
+                            dst[j * 2 + 1] = ((lo2 & 65535u) | (hi2 << 16));
                         }
+                        
                     }
                     {
                         const int correction = (s1 & 15) == 12;
                         const int row = correction ? 8 : (s1 & 7);
                         const uint32_t * __restrict__ lut = table + (row << 8);
                         const unsigned t = ((int)(int8_t)s1 >> 3) - correction;
-                        const uint32_t * __restrict__ p = &in_w[bi * 8 + 1*4];
+                        const uint32_t * __restrict__ p = &in_w[bi * 8 + 4];
+                        uint32_t * __restrict__ dst = &out1[bi * 8];
                         #pragma unroll 4
-                        for (int j=0; j<4; ++j) {
-                            unsigned a=p[j];
-                            unsigned u = lut[a&255], v = lut[(a>>8)&255], w=lut[(a>>16)&255], z=lut[a>>24];
-                            unsigned lo=u+(u>>16)*t, hi=v+(v>>16)*t;
-                            unsigned lo2=w+(w>>16)*t, hi2=z+(z>>16)*t;
-                            out1[bi*8+j*2] = ((lo&65535u)|(hi<<16))^0x00800080u;
-                            out1[bi*8+j*2+1] = ((lo2&65535u)|(hi2<<16))^0x00800080u;
+                        for (int j = 0; j < 4; ++j) {
+                            unsigned a = p[j];
+                            unsigned u = lut[a & 255], v = lut[(a >> 8) & 255], w = lut[(a >> 16) & 255], z = lut[a >> 24];
+                            unsigned lo  = u + (u >> 16) * t;
+                            unsigned hi  = v + (v >> 16) * t;
+                            unsigned lo2 = w + (w >> 16) * t;
+                            unsigned hi2 = z + (z >> 16) * t;
+                            dst[j * 2]     = ((lo & 65535u) | (hi << 16));
+                            dst[j * 2 + 1] = ((lo2 & 65535u) | (hi2 << 16));
                         }
+                        
                     }
                 }
+            }
 
-                int pos = 0;
-                while (pos < c) {
-                    int rem_tile = kb - kb_i;
-                    int rem_kt = k_tile_blks - k_in_kt;
-                    int run = c - pos;
-                    if (run > rem_tile) run = rem_tile;
-                    if (run > rem_kt) run = rem_kt;
+            for (int xi = 0; xi < cnt * 8; xi += 8) { _x256_vvxor_ls((const int *)&out0[xi], xor_m, (int *)&out0[xi]); _x256_vvxor_ls((const int *)&out1[xi], xor_m, (int *)&out1[xi]); }
+            int lt = w_lt, kb_i = w_kbi, kt = w_kt, k_in_kt = w_kikt;
+            int pos = 0;
+            while (pos < cnt) {
+                int rem_tile = kb - kb_i;
+                int rem_kt = k_tile_blks - k_in_kt;
+                int run = cnt - pos;
+                if (run > rem_tile) run = rem_tile;
+                if (run > rem_kt) run = rem_kt;
 
-                    const int gtile = contig_cl ? (cl * my_tiles_total + lt) : (lt * 4 + cl);
-                    const int nr0 = (gtile << 6) + (port << 5) + bank;
-                    const int nr1 = nr0 + 16;
-                    const uint32_t off0 = ppw8_row_off_nodiv(nr0, neox_perm, N_cl, n_k, kt, k_tile, half_tile_bytes, k_in_kt);
-                    const uint32_t off1 = ppw8_row_off_nodiv(nr1, neox_perm, N_cl, n_k, kt, k_tile, half_tile_bytes, k_in_kt);
+                const int gtile = contig_cl ? (cl * my_tiles_total + lt) : (lt * 4 + cl);
+                const int nr0 = (gtile << 6) + (port << 5) + bank;
+                const int nr1 = nr0 + 16;
+                const uint32_t off0 = ppw8_row_off_nodiv(nr0, neox_perm, N_cl, n_k, kt, k_tile, half_tile_bytes, k_in_kt);
+                const uint32_t off1 = ppw8_row_off_nodiv(nr1, neox_perm, N_cl, n_k, kt, k_tile, half_tile_bytes, k_in_kt);
 
-                    LM2GM(&out0[pos * 8], gptr_i8(dst_ppw8, off0), run * 32);
-                    LM2GM(&out1[pos * 8], gptr_i8(dst_ppw8, off1), run * 32);
+                LM2GM(&out0[pos * 8], gptr_i8(dst_ppw8, off0), run * 32);
+                LM2GM(&out1[pos * 8], gptr_i8(dst_ppw8, off1), run * 32);
 
-                    pos += run;
-                    kb_i += run;
-                    k_in_kt += run;
-                    if (k_in_kt == k_tile_blks) { k_in_kt = 0; ++kt; }
-                    if (kb_i == kb) { kb_i = 0; kt = 0; k_in_kt = 0; ++lt; }
-                }
+                pos += run;
+                kb_i += run;
+                k_in_kt += run;
+                if (k_in_kt == k_tile_blks) { k_in_kt = 0; ++kt; }
+                if (kb_i == kb) { kb_i = 0; kt = 0; k_in_kt = 0; ++lt; }
             }
             if (port == 1) { w_lt = lt; w_kbi = kb_i; w_kt = kt; w_kikt = k_in_kt; }
         }
