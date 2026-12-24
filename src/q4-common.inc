@@ -11,7 +11,7 @@ static bool v7_wave60_eligible(int k, int n) {
     const char * vg = std::getenv("KUNLUN_V7_GEMV");
     if (vg && std::strcmp(vg, "0") == 0) return false;
     const char *tp = std::getenv("KUNLUN_TP_W60");
-    if (tp && std::strcmp(tp,"1")==0 && v7_wave60_enabled() &&
+    if ((!tp || std::strcmp(tp, "0") != 0) && v7_wave60_enabled() &&
         ((k == 4096 && (n == 5504 || n == 2048)) ||
          ((k == 5504 || k == 2048) && n == 4096))) return true;
     return v7_wave60_enabled() && (k == 4096 || k == 11008) && n >= 4096 && n <= 16384 && (n % 256) == 0;

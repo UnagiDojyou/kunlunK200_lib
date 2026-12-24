@@ -140,12 +140,12 @@ through `GGML_KUNLUN_TP_WO_PACK_ARGS=1` and `GGML_KUNLUN_TP_WO_SYNC_COPY=1`.
 All installed kernel entries may be compiled with XTDK or supplied through
 `KUNLUN_PREBUILT_KERNELS`. The latter must come from a matching library build.
 
-## Two-PD TP fast path (0.7.23)
+## Two-PD TP fast path (0.7.24)
 
-For the validated 2PD Tensor Split V7 fast path, set all of the following to 1:
+The 2PD Tensor Split V7 fast path is enabled by default. When unset,
 `KUNLUN_TP_DUPLEX`, `KUNLUN_TP_LOOKAHEAD`, `KUNLUN_TP_FA`, `KUNLUN_TP_RMS`,
-`KUNLUN_TP_W60`, `KUNLUN_TP_PP`, and `KUNLUN_TP_HYBRID` (the combination used by
-`results/tp-v7-opt/fast`). Additional TP tuning variables are read internally
-by the library and llama.cpp backend. With these flags unset, 2PD tensor-split
-M=1 generation hung in validation with kernel timeouts on both devices; do not
-assume the single-PD defaults are a safe 2PD fallback until that is fixed.
+`KUNLUN_TP_W60`, `KUNLUN_TP_PP`, and `KUNLUN_TP_HYBRID` are treated as 1; an
+explicit `0` disables each path. The same combination can still be requested
+explicitly (as in `results/tp-v7-opt/fast`). Additional TP tuning variables are
+read internally by the library and llama.cpp backend. The unset-flag 2PD M=1
+generation hang from 0.7.23 is fixed by these defaults.

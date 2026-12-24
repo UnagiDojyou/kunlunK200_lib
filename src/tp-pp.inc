@@ -1,4 +1,8 @@
 // One instance per PD in the two-device graph executor.
+static bool tp_pp_default_on(const char *name) {
+    const char *v = std::getenv(name);
+    return !v || std::strcmp(v, "0") != 0;
+}
 struct TPV7Prefill::Impl {
     int id=-1;
     Kernel::Impl gemm{}, gu{}, quant{}, dq{};
@@ -132,7 +136,7 @@ struct TPV7Prefill::Impl {
             std::unique_ptr<Buffer> p(new Buffer(d,bytes));
             check(xpu_memcpy(p->data(),v,bytes,XPU_HOST_TO_DEVICE));return p;
         };
-        if(std::getenv("KUNLUN_TP_LOOKAHEAD")){
+        if(tp_pp_default_on("KUNLUN_TP_LOOKAHEAD")){
             ensure_pair_dq();
             check(xpu_stream_create(&stream_cdnn));
             for(int j=0;j<2 && pp_same_queue(d);++j){
@@ -252,7 +256,7 @@ void TPV7Prefill::run(int d,void *y,const void *x,int m,const CommonQ4Weight &w,
     void *w0=base, *w1=base+(22<<20);
     void *aq=base+(44<<20), *as=base+(47<<20)-4096, *nil=nullptr;
     const float eps=0;
-    const int tail = (s.stream_cdnn && std::getenv("KUNLUN_TP_HYBRID")) ? (up?12:k==5504?6:0) : 0;
+    const int tail = (s.stream_cdnn && tp_pp_default_on("KUNLUN_TP_HYBRID")) ? (up?12:k==5504?6:0) : 0;
     auto unpack=[&](void *dst,const CommonQ4Weight &a,int end=0) {
         native_launch(s.dq,{native_arg(dst),native_arg(a.data()),native_arg(s.eye->data()),
             native_arg(nk),native_arg(tk),native_arg(end)},8);
@@ -310,7 +314,7 @@ void TPV7Prefill::attention(int d,void *out,const void *x,int m,const CommonQ4We
     native_launch(s.quant,{native_arg(aq),native_arg(as),native_arg(nil),native_arg(nil),native_arg(x),
             native_arg(nil),native_arg(nil),native_arg(nil),native_arg(nil),native_arg(nil),
             native_arg(m),native_arg(k),native_arg(k),native_arg(k),native_arg(k),native_arg(eps),native_arg(zero)},8);
-    const int part=(s.stream_cdnn && std::getenv("KUNLUN_TP_HYBRID")) ? 11 : 0;
+    const int part=(s.stream_cdnn && tp_pp_default_on("KUNLUN_TP_HYBRID")) ? 11 : 0;
     if(part) {
         const int start=part<<16,nk=(32<<16)|256,tk=(64<<16)|2;
         void *dst=(void*)addr(16);

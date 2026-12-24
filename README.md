@@ -245,3 +245,14 @@ tok/s, TG128 from 52.0 to 79.6 tok/s, and PG512+128 from 192.3 to 308.2 tok/s.
 The library version is 0.7.23. Critical caveat: without those TP flags the
 2PD tensor-split M=1 generation path hung in validation (PD0/PD1 kernel
 timeouts); see the [TP V7 review](docs/pp1pd-1500-tp-v7-review.ja.md).
+
+### 0.7.24
+
+Makes the 2PD Tensor Split V7 fast path the default. The seven TP switches
+(`KUNLUN_TP_DUPLEX`, `LOOKAHEAD`, `FA`, `RMS`, `W60`, `PP`, `HYBRID`) are
+enabled when unset and can be disabled with an explicit 0. 2PD without any TP
+environment now completes; independent 50-repetition results are PP512 3020,
+TG128 79.3 and PG512+128 305.8 tok/s, with single-PD performance unchanged.
+The library version is 0.7.24. Known issue: repeated TP runs can produce
+different logits (also with the flags explicitly set); see the
+[TP V7 review](docs/pp1pd-1500-tp-v7-review.ja.md).

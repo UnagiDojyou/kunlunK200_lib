@@ -242,7 +242,7 @@ static void m1_ensure_init(M1DecodeWorkspace::Impl & s, int id) {
     load_kernel(s.k_flash_kq, "kunlun-m1-flash-kq", id, true);
     load_kernel(s.k_flash_pv, "kunlun-m1-flash-pv", id, true);
     const char *tp = std::getenv("KUNLUN_TP_W60");
-    const bool tp_w60 = tp && !std::strcmp(tp,"1");
+    const bool tp_w60 = !tp || std::strcmp(tp, "0") != 0;
     load_kernel(s.k_flash_attn_fused, tp_w60 ? "kunlun-tp-wave60-fa" : "kunlun-m1-flash-attn-fused", id, true);
     load_kernel(s.k_gemv_down_u86, "kunlun-q4-q8-gemv-down-u86", id, true);
     load_kernel(s.k_gemv_wo_u64, "kunlun-q4-q8-gemv-wo-u64", id, true);
