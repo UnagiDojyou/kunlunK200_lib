@@ -22,16 +22,13 @@ struct GuDownWave60Cfg {
     int32_t  n_gu, k_gu, n_down, k_down, global_scale, n_gu_real;
 };
 
-static __device__ __attribute__((noinline)) void bar4_sync(_global_ptr_ int32_t *bar_gm, int cl) {
+static __device__ __attribute__((noinline)) void bar4_sync(_global_ptr_ int32_t *bar_gm, int cl, int32_t target) {
     __local__ __attribute__((aligned(64))) int32_t my_b[16], all_b[64];
-    GM2LM(bar_gm + cl * 16, my_b, 4);
-    int32_t target = my_b[0] + 1;
     my_b[0] = target;
     LM2GM(my_b, bar_gm + cl * 16, 4);
-    while (1) {
+    do {
         GM2LM(bar_gm, all_b, 256);
-        if (all_b[0] >= target && all_b[16] >= target && all_b[32] >= target && all_b[48] >= target) break;
-    }
+    } while (all_b[0] < target || all_b[16] < target || all_b[32] < target || all_b[48] < target);
 }
 
 static __device__ __attribute__((noinline)) float run_ffn_rms_overlap(
@@ -117,6 +114,18 @@ static __device__ __attribute__((noinline)) float run_ffn_rms_overlap(
         }
         xfence_unlock(dev);
         fl[0] = 1; lm2sm_off(fl, (cid == 0) ? 704u : 512u, 32);
+
+        // Wave 3 reuses the auxiliary slot. DS0 has consumed both scales,
+        // DS1 must also finish reading the peer sum before we overwrite it.
+        if (cid == 1 && peer != nullptr) {
+            fl[0] = 0;
+            while (!fl[0]) sm2lm_off(640u, fl, 32);
+        }
+        auto slot3 = gptr_i8(w_gate, (3LL * 8 + (long long)(cl * 2 + cid)) * 32768LL);
+        xfence_lock(dev);
+        dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(slot3), 0.f);
+        dma_i((int8_t *)98304, lowptr(slot3), 32768);
+        xfence_unlock(dev);
     } else if (cid == 3 || cid == 4) {
         const int my = cid - 3, dev = (my == 0) ? DS_0 : DS_1;
         __local__ __attribute__((aligned(64))) int32_t rdy[16];
@@ -155,7 +164,9 @@ static __device__ __attribute__((noinline)) float run_ffn_rms_overlap(
         __local__ __attribute__((aligned(64))) int32_t rdy[16];
         rdy[0] = 0; while (rdy[0] == 0) sm2lm_off(448u, rdy, 32);
         v16f32 *vr = (v16f32 *)0 + 0, *vp = (v16f32 *)0 + 256, *vw = (v16f32 *)0 + 512, *vt = (v16f32 *)0 + 768;
-        const int do_res = (cl == 0 && res_out != nullptr) ? 1 : 0;
+        // Cluster 3 owns 20 Gate/Up tiles instead of 22. Put the one
+        // residual write there. All clusters compute the same residual.
+        const int do_res = (cl == 3 && res_out != nullptr) ? 1 : 0;
         xfence_lock(EW);
         ew_cfg_k_table(&((v16f32 *)0)[3072]);
         ew_cfg_b_table(&((v16f32 *)0)[3584]);
@@ -231,7 +242,10 @@ static __device__ __attribute__((noinline)) void shared_dma(
     const unsigned int dm_off = (unsigned int)(cid * 128 + 0);
     const unsigned int ds_off = (unsigned int)(cid * 128 + 64);
     __local__ __attribute__((aligned(64))) int32_t dm_v[16], ds_v[16];
-    dm_v[0] = 2;
+    // Gate has a fourth wave in L2. Down still starts with three waves
+    // in L1W. Leave slot 2 alone until DS has consumed the activation.
+    const int first = nmat == 2 ? 4 : 3;
+    dm_v[0] = first - 1;
     lm2sm_off(dm_v, dm_off, 32);
 
     xfence_lock(dev);
@@ -247,7 +261,7 @@ static __device__ __attribute__((noinline)) void shared_dma(
         base_tag = 0;
     }
 
-    int em = 0, ew = 3;
+    int em = 0, ew = first;
     auto enq_slot = [&](int ns) __attribute__((noinline)) {
         int rem = total_blks - ew * 60;
         int cnt = (rem > 60) ? 60 : rem;
@@ -262,12 +276,12 @@ static __device__ __attribute__((noinline)) void shared_dma(
         if (++ew == wpm_eff) { ew = 0; ++em; }
     };
 
-    // Waves 0..2 are ALREADY in L1W; act_q is in L2[65536] (slot 2) -> slots 3, 0, 1 are FREE at t=0!
-    int next_enq = 3, ds_seen = -1;
+    // Fill the remaining free L2 slots up to wave 5 before polling tags.
+    int next_enq = first, ds_seen = -1;
     #pragma clang loop unroll(disable)
-    for (int k = 0; k < 3; ++k) if (next_enq < total_steps) enq_slot(next_enq++);
+    for (int k = first; k < 6; ++k) if (next_enq < total_steps) enq_slot(next_enq++);
 
-    for (int s = 3; s < total_steps; ++s) {
+    for (int s = first; s < total_steps; ++s) {
         if (s + 1 < total_steps) {
             float expect = (float)(base_tag + (s - 3) + 2);
             while (1) {
@@ -401,6 +415,9 @@ static __device__ __attribute__((noinline)) void shared_mac(int my_tiles, int kb
         v32i8 *w0p = &((v32i8 *)0)[l1w_base + 0], *w1p = &((v32i8 *)0)[l1w_base + 960];
 
         mm_cfg_basic_int8(32, 1, 128); mm_cfg_dequant_scale(1.0f);
+        // This fused kernel is dispatched only for TP K=4096 and K=5504.
+        // Both block counts (128, 172) and the 60-block wave are divisible
+        // by four, so cA and cB never require a scalar remainder.
         for (int b = 0; b + 4 <= cA; b += 4) {
             int k0 = kb0 + b;
             mm_int4(&e0[b+0], &((v32i8 *)0)[(k0+0)*32], &w0p[(b+0)*16], MAC_INT8_D8W4); mm_int4(&e1[b+0], &((v32i8 *)0)[(k0+0)*32], &w1p[(b+0)*16], MAC_INT8_D8W4);
@@ -408,18 +425,12 @@ static __device__ __attribute__((noinline)) void shared_mac(int my_tiles, int kb
             mm_int4(&e0[b+2], &((v32i8 *)0)[(k0+2)*32], &w0p[(b+2)*16], MAC_INT8_D8W4); mm_int4(&e1[b+2], &((v32i8 *)0)[(k0+2)*32], &w1p[(b+2)*16], MAC_INT8_D8W4);
             mm_int4(&e0[b+3], &((v32i8 *)0)[(k0+3)*32], &w0p[(b+3)*16], MAC_INT8_D8W4); mm_int4(&e1[b+3], &((v32i8 *)0)[(k0+3)*32], &w1p[(b+3)*16], MAC_INT8_D8W4);
         }
-        for (int b = (cA & ~3); b < cA; ++b) {
-            int k0 = kb0 + b; mm_int4(&e0[b], &((v32i8 *)0)[k0*32], &w0p[b*16], MAC_INT8_D8W4); mm_int4(&e1[b], &((v32i8 *)0)[k0*32], &w1p[b*16], MAC_INT8_D8W4);
-        }
         for (int b2 = 0; b2 + 4 <= cB; b2 += 4) {
             int o = cA + b2;
             mm_int4(&e0[o+0], &((v32i8 *)0)[(b2+0)*32], &w0p[(o+0)*16], MAC_INT8_D8W4); mm_int4(&e1[o+0], &((v32i8 *)0)[(b2+0)*32], &w1p[(o+0)*16], MAC_INT8_D8W4);
             mm_int4(&e0[o+1], &((v32i8 *)0)[(b2+1)*32], &w0p[(o+1)*16], MAC_INT8_D8W4); mm_int4(&e1[o+1], &((v32i8 *)0)[(b2+1)*32], &w1p[(o+1)*16], MAC_INT8_D8W4);
             mm_int4(&e0[o+2], &((v32i8 *)0)[(b2+2)*32], &w0p[(o+2)*16], MAC_INT8_D8W4); mm_int4(&e1[o+2], &((v32i8 *)0)[(b2+2)*32], &w1p[(o+2)*16], MAC_INT8_D8W4);
             mm_int4(&e0[o+3], &((v32i8 *)0)[(b2+3)*32], &w0p[(o+3)*16], MAC_INT8_D8W4); mm_int4(&e1[o+3], &((v32i8 *)0)[(b2+3)*32], &w1p[(o+3)*16], MAC_INT8_D8W4);
-        }
-        for (int b2 = (cB & ~3); b2 < cB; ++b2) {
-            int o = cA + b2; mm_int4(&e0[o], &((v32i8 *)0)[b2*32], &w0p[o*16], MAC_INT8_D8W4); mm_int4(&e1[o], &((v32i8 *)0)[b2*32], &w1p[o*16], MAC_INT8_D8W4);
         }
         v16f32 *s0 = &((v16f32 *)0)[l1e_base + 256], *s1 = &((v16f32 *)0)[l1e_base + 320];
         v32i8 *sw0 = &((v32i8 *)0)[l1w_base + 1920], *sw1 = &((v32i8 *)0)[l1w_base + 1984];
@@ -442,6 +453,9 @@ static __device__ __attribute__((noinline)) float run_gu_ew(
     _global_ptr_ int8_t *act_q_out, _global_ptr_ int32_t *bar_gm,
     float lm_as0, int my_tiles, int real_tiles, int kb, int wpm_eff, int cl)
 {
+    __local__ __attribute__((aligned(64))) int32_t before[16];
+    GM2LM(bar_gm + cl * 16, before, 4);
+    const int32_t gen = before[0];
     const int total_blks = my_tiles * kb;
     const int total_steps = wpm_eff * 2;
     __local__ __attribute__((aligned(64))) int32_t fbuf[16], ew_v[16];
@@ -530,7 +544,7 @@ static __device__ __attribute__((noinline)) float run_gu_ew(
     _global_ptr_ float *mbar = (_global_ptr_ float *)(bar_gm + 64);
     my_m[0] = cl_max;
     LM2GM(my_m, mbar + cl * 16, 4);
-    bar4_sync(bar_gm, cl);
+    bar4_sync(bar_gm, cl, gen + 1);
     GM2LM(mbar, all_m, 256);
     float gmax = all_m[0];
     if (all_m[16] > gmax) gmax = all_m[16];
@@ -542,7 +556,7 @@ static __device__ __attribute__((noinline)) float run_gu_ew(
     dma_cfg(DMA_GM | DMA_INT8 | highptr(qdst), DMA_L2R | DMA_FP32, hdr);
     dma_o(lowptr(qdst), (v16f32 *)0, real_tiles * 256);
     xfence_unlock(DMAOUT);
-    bar4_sync(bar_gm, cl);
+    bar4_sync(bar_gm, cl, gen + 2);
     return gmax * (1.0f / 127.0f);
 }
 
@@ -551,21 +565,18 @@ static __device__ __attribute__((noinline)) void run_down_ew(
 {
     const int total_blks = my_tiles * kb;
     const int total_steps = (total_blks + 59) / 60;
-    __local__ __attribute__((aligned(64))) int32_t fbuf[48], ew_v[16];
+    __local__ __attribute__((aligned(64))) int32_t fbuf[16], ew_v[16];
     xfence_lock(EW);
     ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
     v16f32 *acc = &((v16f32 *)0)[2656], *tmpv = &((v16f32 *)0)[2660];
-    int mac_seen = -1, out_seen = -1, lt = 0, kb0 = 0, tile_out_cnt = 0, l1e_slot = 0, ewf_cnt = 0;
+    // 4096 / (4 clusters * 64 outputs) = 16 tiles. No slot is reused.
+    int mac_seen = -1, lt = 0, kb0 = 0, tile_out_cnt = 0, l1e_slot = 0, ewf_cnt = 0;
     for (int s = 0; s < total_steps; ++s) {
         const int rem = total_blks - s * 60, cnt = (rem > 60) ? 60 : rem;
         const int cA = (kb - kb0 < cnt) ? (kb - kb0) : cnt, cB = cnt - cA;
         const int finishes = (kb0 + cnt >= kb) ? 1 : 0;
         const int l1e_base = l1e_slot * 512, out_slot = tile_out_cnt & 15;
-        while (mac_seen < s || (finishes && tile_out_cnt >= 16 && out_seen < tile_out_cnt - 16)) {
-            sm2lm_off(256u, fbuf, 160);
-            mac_seen = fbuf[0]; out_seen = fbuf[32];
-        }
-
+        while (mac_seen < s) { sm2lm_off(256u, fbuf, 32); mac_seen = fbuf[0]; }
         v16f32 *e0 = &((v16f32 *)0)[l1e_base + 0], *s0 = &((v16f32 *)0)[l1e_base + 256];
         ew_cfg_coeff_scalar(0.f, 0.f, lm_as0); ew_cfg_stream_size(192 + cnt);
         ew_dsmul(e0, e0, s0, EW_L1E);
@@ -603,28 +614,21 @@ static __device__ __attribute__((noinline)) void run_down_ew(
 static __device__ __attribute__((noinline)) void run_down_out(
     _global_ptr_ float *y_out, int my_tiles, int kb, int cl, uint32_t out_seq)
 {
-    const int total_blks = my_tiles * kb;
-    const int total_steps = (total_blks + 59) / 60;
-    __local__ __attribute__((aligned(64))) int32_t tmp[16], out_v[16];
-    int ew_seen = -1, lt = 0, kb0 = 0, tile_out_cnt = 0;
-    for (int s = 0; s < total_steps; ++s) {
-        const int rem = total_blks - s * 60, cnt = (rem > 60) ? 60 : rem;
-        const int finishes = (kb0 + cnt >= kb) ? 1 : 0;
-        if (finishes) {
-            while (ew_seen < s) { sm2lm_off(320u, tmp, 32); ew_seen = tmp[0]; }
-            const int out_slot = tile_out_cnt & 15, gtile = lt * 4 + cl;
-            xfence_lock(RS); rs_row_cfg_stride(1, 1); rs_row_cfg_loop(4);
-            rs_row_batch(&((v16f32 *)0)[out_slot * 4][0], &((v16f32 *)0)[out_slot * 4][0], NBANKS);
-            xfence_unlock(RS);
-            xfence_lock(DMAOUT);
-            auto yp = gptr_f32(y_out, (long long)gtile * 64LL);
-            dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
-            dma_o(lowptr(yp), (v16f32 *)(out_slot * 256), 256);
-            xfence_unlock(DMAOUT);
-            out_v[0] = tile_out_cnt; lm2sm_off(out_v, 384u, 32);
-            tile_out_cnt++;
-        }
-        kb0 += cnt; if (kb0 >= kb) { kb0 -= kb; ++lt; }
+    __local__ __attribute__((aligned(64))) int32_t tmp[16];
+    int ew_seen = -1;
+    for (int lt = 0; lt < my_tiles; ++lt) {
+        // Last wave contributing to this output tile.
+        const int s = ((lt + 1) * kb - 1) / 60;
+        while (ew_seen < s) { sm2lm_off(320u, tmp, 32); ew_seen = tmp[0]; }
+        const int out_slot = lt, gtile = lt * 4 + cl;
+        xfence_lock(RS); rs_row_cfg_stride(1, 1); rs_row_cfg_loop(4);
+        rs_row_batch(&((v16f32 *)0)[out_slot * 4][0], &((v16f32 *)0)[out_slot * 4][0], NBANKS);
+        xfence_unlock(RS);
+        xfence_lock(DMAOUT);
+        auto yp = gptr_f32(y_out, (long long)gtile * 64LL);
+        dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
+        dma_o(lowptr(yp), (v16f32 *)(out_slot * 256), 256);
+        xfence_unlock(DMAOUT);
     }
     if (cl == 0 && out_seq != 0u) {
         __local__ __attribute__((aligned(64))) uint32_t fl[16]; fl[0] = out_seq;
