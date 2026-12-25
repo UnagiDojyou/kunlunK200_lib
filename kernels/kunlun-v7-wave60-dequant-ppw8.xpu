@@ -55,6 +55,9 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
     }
     const int half_tile_bytes = 16 * k_tile;
 
+    // Carry the head of the next 60-block wave consumed by the previous step.
+    // Never cross a tile or the caller's wave range.
+    int pos = 0;
     for (int wi = w_start; wi < w_end; ++wi) {
         const int cbuf = (wi - w_start) & 1, nbuf = 1 - cbuf;
         const int has_next = (wi + 1 < w_end) ? 1 : 0;
@@ -67,20 +70,26 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
         const int nxt_nsg = (nxt_cnt + 31) >> 5;
         const int nxt_dma = nxt_cnt * 512 + nxt_nsg * 1024;
 
-        int pos = 0, st = 0;
+        int st = 0;
         while (pos < cnt) {
             int rem_tile = kb - kb_idx;
             int rem_kt = k_tile_blks - k_in_kt;
-            int nb = cnt - pos;
-            if (nb > 16) nb = 16;
+            int nb = cnt - pos + (has_next ? nxt_cnt : 0);
             if (nb > rem_tile) nb = rem_tile;
             if (nb > rem_kt) nb = rem_kt;
-
+            // Balance the last two or three steps. Even widths keep DMA rows aligned.
+            if (nb > 40) nb = 16;
+            else if (nb > 32) nb = 12;
+            else if (nb > 16) nb = ((nb + 3) >> 2) << 1;
             for (int port = 0; port < 2; ++port) {
-                barrier();
                 if (Role == 0) {
-                    // A non-final wave has 60 blocks, so both prefetch slots
-                    // finish before the next wave switches its L1W bank.
+                    // Fetch at step 0, shuffle at 2 and publish at 4. A step can
+                    // borrow at most 15 blocks, leaving at least 45 for the next
+                    // full wave. Two ports per step pair precede each bank switch.
+                    if (st == 2 || st == 4) xfence();
+                    sync();
+                } else barrier();
+                if (Role == 0) {
                     if (has_next && st == 0) {
                         if (cid == 0) {
                             auto slot = gptr_ci8(W_v7, ((long long)nxt_w * 8LL + (long long)(cl * 2)) * 32768LL);
@@ -92,7 +101,7 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
                             dma_i((int8_t *)(nbuf * 32768), lowptr(slot), nxt_dma);
                         }
                     }
-                    if (has_next && st == 1) {
+                    if (has_next && st == 2) {
                         if (cid == 3) {
                             ds_shuffle_cfg_datatype(DS_INT16);
                             ds_cfg_output_bank(NBANKS);
@@ -121,29 +130,34 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
                     v16f32 *sp = &((v16f32 *)0)[2048 + mbuf * 512];
                     v32i8 *w = &((v32i8 *)0)[cbuf * 2048 + port * 960];
                     v32i8 *sw = &((v32i8 *)0)[4096 + cbuf * 256 + port * 128];
+                    const int count = nb < cnt - pos ? nb : cnt - pos;
                     const int b0 = pos;
-                    mm_cfg_stride(1);
-                    mm_cfg_basic_int8(32, 16, 16);
-                    mm_cfg_dequant_scale(1.0f);
-                    for (int b = 0; b < nb; ++b) {
+                    for (int b = 0; b < count; ++b) {
                         mm_int4(&e_lo[b << 5], &((v32i8 *)0)[0], &w[(b0 + b) * 16], MAC_INT8_D8W4);
                         mm_int4(&e_hi[b << 5], &((v32i8 *)0)[32], &w[(b0 + b) * 16], MAC_INT8_D8W4);
                     }
-                    mm_cfg_dequant_scale(1.0f / 8.0f);
-                    for (int b = 0; b < nb; ++b) {
+
+                    for (int b = 0; b < count; ++b) {
                         int bi = b0 + b;
-                        int g = bi >> 5, bk = bi & 31;
-                        mm_int8(&sp[b << 5], &((v32i8 *)0)[64 + (bk << 5)], &sw[g << 5]);
+                        int bk = bi & 31;
+                        mm_int8(&sp[b << 5], &((v32i8 *)0)[64 + (bk << 5)], &sw[bi & 32]);
+                    }
+                    // The borrowed prefix uses only scale group zero.
+                    if (count < nb) {
+                        v32i8 *wn = &((v32i8 *)0)[nbuf * 2048 + port * 960];
+                        v32i8 *sn = &((v32i8 *)0)[4096 + nbuf * 256 + port * 128];
+                        for (int b = count; b < nb; ++b) {
+                            mm_int4(&e_lo[b << 5], (v32i8 *)0, wn + (b - count) * 16, MAC_INT8_D8W4);
+                            mm_int4(&e_hi[b << 5], (v32i8 *)0 + 32, wn + (b - count) * 16, MAC_INT8_D8W4);
+                        }
+                        for (int b = count; b < nb; ++b)
+                            mm_int8(&sp[b << 5], (v32i8 *)0 + 64 + ((b - count) << 5), sn);
                     }
                 } else if (Role == 5) {
                     const int mbuf = port;
                     v16f32 *e_lo = &((v16f32 *)0)[mbuf * 1024 + 0];
                     v16f32 *e_hi = &((v16f32 *)0)[mbuf * 1024 + 512];
                     v16f32 *sp = &((v16f32 *)0)[2048 + mbuf * 512];
-                    ew_cfg_activation_type(EW_NOACT);
-                    ew_cfg_findmax(0, 0.f);
-                    ew_cfg_col_size(NBANKS);
-                    ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
                     ew_cfg_stream_size(nb << 5);
                     ew_dsmul(e_lo, e_lo, sp, EW_L2E);
                     ew_dsmul(e_hi, e_hi, sp, EW_L2E);
@@ -227,6 +241,7 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
                 }
             }
         }
+        pos -= cnt;
     }
 }
 
@@ -247,24 +262,6 @@ __global__ void dequant_v7_wave60_ppw8(int8_t *dst_ppw8, const int8_t *W_v7, con
     if (w_end == 0 || w_end > my_waves) w_end = my_waves;
     if (w_start >= w_end) return;
 
-    if (cid == 0) {
-        xfence_lock(DMAIN_0);
-        dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(I32), 0.f);
-        dma_i((int8_t *)65536, lowptr(I32), 17408);
-        { xfence_unlock(DMAIN_0); }
-    }
-    sync();
-    if (cid == 3) {
-        xfence_lock(DS_0);
-        ds_shuffle_cfg_datatype(DS_INT8);
-        ds_shuffle_cfg_blkx(32);
-        ds_cfg_output_bank(NBANKS);
-        for (int i = 0; i < 34; ++i)
-            ds_shuffle_batch(&((v32i8 *)0)[i * 32][0], (int8_t *)(65536 + i * 512), 32, DS_L1D);
-        { xfence_unlock(DS_0); }
-    }
-    sync();
-
     const int my_eng =
         (cid == 0)
             ? DMAIN_0
@@ -284,6 +281,8 @@ __global__ void dequant_v7_wave60_ppw8(int8_t *dst_ppw8, const int8_t *W_v7, con
             auto slot = gptr_ci8(W_v7, ((long long)w_start * 8LL + (long long)(cl * 2)) * 32768LL);
             dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(slot), 0.f);
             dma_i((int8_t *)0, lowptr(slot), dma0);
+            dma_cfg(DMA_L2_0 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(I32), 0.f);
+            dma_i((int8_t *)65536, lowptr(I32), 17408);
             { xfence_unlock(DMAIN_0); }
         } else if (cid == 1) {
             xfence_lock(DMAIN_1);
@@ -301,6 +300,11 @@ __global__ void dequant_v7_wave60_ppw8(int8_t *dst_ppw8, const int8_t *W_v7, con
             ds_shuffle_batch(&((v32i8 *)0)[0][0], (int8_t *)0, cnt0 * 16, DS_L1W);
             ds_shuffle_cfg_blkx(nsg0 * 32);
             ds_shuffle_batch(&((v32i8 *)0)[4096][0], (int8_t *)(cnt0 * 512), nsg0 * 32, DS_L1W);
+            ds_shuffle_cfg_datatype(DS_INT8);
+            ds_shuffle_cfg_blkx(32);
+            ds_cfg_output_bank(NBANKS);
+            for (int i = 0; i < 34; ++i)
+                ds_shuffle_batch(&((v32i8 *)0)[i * 32][0], (int8_t *)(65536 + i * 512), 32, DS_L1D);
             { xfence_unlock(DS_0); }
         } else if (cid == 4) {
             xfence_lock(DS_1);
@@ -316,11 +320,23 @@ __global__ void dequant_v7_wave60_ppw8(int8_t *dst_ppw8, const int8_t *W_v7, con
     }
 
     xfence_lock(my_eng);
+    // Scale by the exact power of two on EW, keeping the MAC configuration fixed.
+    if (cid == 5) {
+        ew_cfg_activation_type(EW_NOACT);
+        ew_cfg_findmax(0, 0.f);
+        ew_cfg_col_size(NBANKS);
+        ew_cfg_coeff_scalar(0.f, 0.f, 0.125f);
+    }
+    if (cid == 2) {
+        mm_cfg_dequant_scale(1.f);
+        mm_cfg_stride(1);
+        mm_cfg_basic_int8(32, 16, 16);
+    }
 
     // A stage delayed by d slots starts with d empty barriers and drains
     // with 3-d. MAC -> EW -> RS -> DMAOUT share two slots per boundary,
     // indexed by port (the inner loop always visits 0,1 in that order).
-    // Hold each engine lock through the loop, fencing before every sync.
+    // MAC, EW, RS and DMAOUT fence at every step. DMAIN and DS fence on handoff.
     const int delay = cid == 5 ? 1 : cid == 6 ? 2 : cid == 7 ? 3 : 0;
     for (int i = 0; i < delay; ++i) barrier();
     if (cid == 2)

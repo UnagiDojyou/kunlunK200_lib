@@ -88,8 +88,11 @@ __global__ void dequant_v7_wave60_ppw8_cdnn(
                 const int widx = ((bg & ~15) >> 1) | ((bg & 15) >> 2);
                 uint32_t sw0 = in_s[widx];
                 uint32_t sw1 = in_s[widx + 4];
-                int bend = bg + 4;
-                if (bend > cnt) bend = cnt;
+                // Supported K values are multiples of 128. The last wave and
+                // the 60-block full waves both contain whole groups of four.
+                const int bend = bg + 4;
+
+                #pragma clang loop unroll(full)
                 for (int bi = bg; bi < bend; ++bi) {
                     const uint32_t s0 = sw0 & 255u;
                     const uint32_t s1 = sw1 & 255u;
