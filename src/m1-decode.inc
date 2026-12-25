@@ -722,7 +722,9 @@ void * m1_partial_buf(M1DecodeWorkspace & ws, int id) {
 
 void m1_peer_copy_direct(int dst, void * dp, int src, const void * sp, size_t bytes) {
     // Thread-safe lock-free direct P2P copy into non-KV scratch (e.g. m1_peer_recv_buffer)!
-    check(xpu_set_device(dst));
+    // Push runs on the producer thread. Keep its PD selected for the next
+    // launch/wait. The peer API takes both endpoints explicitly.
+    check(xpu_set_device(src));
     check(xpu_memcpy_peer(dst, dp, src, sp, bytes));
 }
 

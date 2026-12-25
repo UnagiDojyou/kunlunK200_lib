@@ -155,6 +155,8 @@ static __device__ __attribute__((noinline)) void run_wo_ds(int cid)
 
 static __device__ __attribute__((noinline)) void run_wo_mac()
 {
+    // Tile length 64, wave length 60 and total 1024 are multiples of four.
+    // Neither side of a tile boundary needs a scalar MAC tail.
     constexpr int kb = 64, total_blks = 1024, total_steps = 18, n_slots = 5;
     __local__ __attribute__((aligned(64))) int32_t fbuf[80], mac_v[16];
     xfence_lock(MAC); mm_cfg_stride(1);
@@ -179,22 +181,12 @@ static __device__ __attribute__((noinline)) void run_wo_mac()
             mm_int4(&e0[b+2], &((v32i8 *)0)[(k0+2)*32], &w0p[(b+2)*16], MAC_INT8_D8W4); mm_int4(&e1[b+2], &((v32i8 *)0)[(k0+2)*32], &w1p[(b+2)*16], MAC_INT8_D8W4);
             mm_int4(&e0[b+3], &((v32i8 *)0)[(k0+3)*32], &w0p[(b+3)*16], MAC_INT8_D8W4); mm_int4(&e1[b+3], &((v32i8 *)0)[(k0+3)*32], &w1p[(b+3)*16], MAC_INT8_D8W4);
         }
-        for (int b = (cA & ~3); b < cA; ++b) {
-            int k0 = kb0 + b;
-            mm_int4(&e0[b], &((v32i8 *)0)[k0*32], &w0p[b*16], MAC_INT8_D8W4);
-            mm_int4(&e1[b], &((v32i8 *)0)[k0*32], &w1p[b*16], MAC_INT8_D8W4);
-        }
         for (int b2 = 0; b2 + 4 <= cB; b2 += 4) {
             int o = cA + b2;
             mm_int4(&e0[o+0], &((v32i8 *)0)[(b2+0)*32], &w0p[(o+0)*16], MAC_INT8_D8W4); mm_int4(&e1[o+0], &((v32i8 *)0)[(b2+0)*32], &w1p[(o+0)*16], MAC_INT8_D8W4);
             mm_int4(&e0[o+1], &((v32i8 *)0)[(b2+1)*32], &w0p[(o+1)*16], MAC_INT8_D8W4); mm_int4(&e1[o+1], &((v32i8 *)0)[(b2+1)*32], &w1p[(o+1)*16], MAC_INT8_D8W4);
             mm_int4(&e0[o+2], &((v32i8 *)0)[(b2+2)*32], &w0p[(o+2)*16], MAC_INT8_D8W4); mm_int4(&e1[o+2], &((v32i8 *)0)[(b2+2)*32], &w1p[(o+2)*16], MAC_INT8_D8W4);
             mm_int4(&e0[o+3], &((v32i8 *)0)[(b2+3)*32], &w0p[(o+3)*16], MAC_INT8_D8W4); mm_int4(&e1[o+3], &((v32i8 *)0)[(b2+3)*32], &w1p[(o+3)*16], MAC_INT8_D8W4);
-        }
-        for (int b2 = (cB & ~3); b2 < cB; ++b2) {
-            int o = cA + b2;
-            mm_int4(&e0[o], &((v32i8 *)0)[b2*32], &w0p[o*16], MAC_INT8_D8W4);
-            mm_int4(&e1[o], &((v32i8 *)0)[b2*32], &w1p[o*16], MAC_INT8_D8W4);
         }
         v16f32 *s0 = &((v16f32 *)0)[l1e_base + 256], *s1 = &((v16f32 *)0)[l1e_base + 320];
         v32i8 *sw0 = &((v32i8 *)0)[l1w_base + 1920], *sw1 = &((v32i8 *)0)[l1w_base + 1984];
@@ -335,7 +327,7 @@ static __device__ __attribute__((noinline)) void run_p2_softmax(
     #pragma clang loop unroll(disable)
     for (int kh = 0; kh < 4; ++kh) {
         float s = 0.f;
-        #pragma clang loop unroll(disable)
+        #pragma clang loop unroll(full)
         for (int i = 0; i < 16; ++i) s += sum_buf[kh * 16 + i];
         ew_cfg_coeff_scalar((s > 0.f) ? (1.f / s) : 0.f, 0.f, 0.f);
         v16f32 *vs = (v16f32 *)0 + kh * vecs; ew_dsmadd(&((v16f32 *)0)[kh * vecs], vs, vs, EW_L2E);
@@ -532,6 +524,18 @@ __global__ void kunlun_rope_fa_wo_h16(_global_ptr_ const RopeFaWoCfg *cfg_gm, _g
     sync();
 
     if (cid == 5) run_p0_rope_ew(cfg, pos, cl, h0, reset_peaks);
+    if (cid <= 1) {
+        xfence_lock(dma_dev);
+        // RoPE has consumed the mask. Its L2 slot can now hold WO wave 2.
+        {
+            constexpr int ns = 2;
+            uint32_t soff = (uint32_t)((ns * 8 + cl * 2 + cid) << 15);
+            auto slot = (_global_ptr_ const int8_t *)(cfg.w_wo + (unsigned long long)soff);
+            dma_cfg(DMA_INT8 | dma_l2, DMA_INT8 | DMA_GM | highptr(slot), 0.f);
+            dma_i((int8_t *)(ns * 32768), lowptr(slot), 32768);
+        }
+        xfence_unlock(dma_dev);
+    }
     sync();
 
     float k_peak = 1.f, v_peak = 1.f, q_peak = 1.f;
@@ -545,9 +549,11 @@ __global__ void kunlun_rope_fa_wo_h16(_global_ptr_ const RopeFaWoCfg *cfg_gm, _g
     _global_ptr_ float *my_sums = (_global_ptr_ float *)(scratch + cl * 32768 + 16384);
     _global_ptr_ const int8_t *w_wo      = (_global_ptr_ const int8_t *)cfg.w_wo;
     _global_ptr_ const int8_t *i16_ident = (_global_ptr_ const int8_t *)cfg.i16_ident;
+    // WO occupies [0,98304). Q and probabilities share the next 512 bytes
+    // (two heads per port, up to 128 positions). Scales start at 99328.
     constexpr int wo_aux_off = 99328;
 
-    // ===== Phase 1: DMAIN K -> L2[0] AND Q -> L2[65536] together! =====
+    // ===== Phase 1: DMAIN K -> L2[0] AND Q -> L2[98304] together! =====
     if (cid <= 1) {
         uint32_t off = (uint32_t)((h0 + cid * 2) * 256);
         _global_ptr_ const unsigned char *kp = (_global_ptr_ const unsigned char *)(cfg.k_cache + (unsigned long long)off);
@@ -557,7 +563,7 @@ __global__ void kunlun_rope_fa_wo_h16(_global_ptr_ const RopeFaWoCfg *cfg_gm, _g
         dma_cfg_2d(s_aligned, 512, kv_stride_bytes);
         dma_i_2d((short *)0, lowptr(kp), 512);
         dma_cfg(dma_l2 | DMA_INT16, DMA_GM | DMA_INT16 | highptr(qp), 0.f);
-        dma_i((short *)65536, lowptr(qp), 512);
+        dma_i((short *)98304, lowptr(qp), 512);
         xfence_unlock(dma_dev);
     }
     sync();
@@ -580,11 +586,22 @@ __global__ void kunlun_rope_fa_wo_h16(_global_ptr_ const RopeFaWoCfg *cfg_gm, _g
             dma_i((int8_t *)wo_aux_off, lowptr(i16_ident), 1024);
         }
         xfence_unlock(dma_dev);
+        // 1 = V ready, 2 = DS finished reading V. Reuse both slots for WO.
+        while (v[0] != 2) sm2lm_off((unsigned int)(128 + cid * 64), v, 32);
+        xfence_lock(dma_dev);
+        #pragma clang loop unroll(disable)
+        for (int ns = 0; ns < 2; ++ns) {
+            uint32_t soff = (uint32_t)((ns * 8 + cl * 2 + cid) << 15);
+            auto slot = (_global_ptr_ const int8_t *)(cfg.w_wo + (unsigned long long)soff);
+            dma_cfg(DMA_INT8 | dma_l2, DMA_INT8 | DMA_GM | highptr(slot), 0.f);
+            dma_i((int8_t *)(ns * 32768), lowptr(slot), 32768);
+        }
+        xfence_unlock(dma_dev);
         v[0] = 0; while (v[0] == 0) sm2lm_off(320u, v, 32);
         _global_ptr_ short *mp = my_prob + cid * 2 * s_aligned;
         xfence_lock(dma_dev);
         dma_cfg(dma_l2 | DMA_INT16, DMA_GM | DMA_INT16 | highptr(mp), 0.f);
-        dma_i((short *)65536, lowptr(mp), 2 * s_aligned * 2);
+        dma_i((short *)98304, lowptr(mp), 2 * s_aligned * 2);
         xfence_unlock(dma_dev);
         v[0] = 1; lm2sm_off(v, (unsigned int)(384 + cid * 64), 32);
     } else if (cid == 3 || cid == 4) {
@@ -595,7 +612,7 @@ __global__ void kunlun_rope_fa_wo_h16(_global_ptr_ const RopeFaWoCfg *cfg_gm, _g
         ds_shuffle_cfg_blkx(128);
         #pragma clang loop unroll(disable)
         for (int kh = 0; kh < 2; ++kh)
-            ds_shuffle_batch(&((v16i16 *)0)[(my * 2 + kh) * 128][0], (short *)65536 + kh * 128, 128, DS_L1D);
+            ds_shuffle_batch(&((v16i16 *)0)[(my * 2 + kh) * 128][0], (short *)98304 + kh * 128, 128, DS_L1D);
         ds_shuffle_cfg_blkx(256);
         #pragma clang loop unroll(disable)
         for (int j = 0; j < vecs; ++j)
@@ -612,11 +629,13 @@ __global__ void kunlun_rope_fa_wo_h16(_global_ptr_ const RopeFaWoCfg *cfg_gm, _g
                 ds_shuffle_coa(s_aligned, &((v16i16 *)0)[vbase + (kh * 8 + j) * s_aligned][0],
                                (short *)0 + kh * 128 + j * 16, DS_L1W);
 
+        xfence();
+        v[0] = 2; lm2sm_off(v, (unsigned int)(128 + my * 64), 32);
         v[0] = 0; while (v[0] == 0) sm2lm_off((unsigned int)(384 + my * 64), v, 32);
         ds_shuffle_cfg_blkx(s_aligned);
         #pragma clang loop unroll(disable)
         for (int kh = 0; kh < 2; ++kh)
-            ds_shuffle_batch(&((v16i16 *)0)[(my * 2 + kh) * s_aligned][0], (short *)65536 + kh * s_aligned, s_aligned, DS_L1D);
+            ds_shuffle_batch(&((v16i16 *)0)[(my * 2 + kh) * s_aligned][0], (short *)98304 + kh * s_aligned, s_aligned, DS_L1D);
         xfence_unlock(ds_dev);
         v[0] = 1; lm2sm_off(v, (unsigned int)(512 + my * 64), 32);
     } else if (cid == 2) {
@@ -661,7 +680,7 @@ __global__ void kunlun_rope_fa_wo_h16(_global_ptr_ const RopeFaWoCfg *cfg_gm, _g
     }
     sync();
 
-    // ===== Phase 4b: Epilogue || WO Waves 0..2 + DS(ws_wo,i16_ident,Waves 0..2) + DMAIN(act_q) + SM init for WO! =====
+    // ===== Phase 4b: Epilogue || DS(ws_wo,i16_ident,Waves 0..2) + DMAIN(act_q) + SM init for WO! =====
     // SM: 704=dma0_wo, 768=dma1_wo, 832=epi_actq, 896=ds0_wo, 960=ds1_wo
     float wo_sc = 1.0f;
     if (cid == 5) {
@@ -671,14 +690,6 @@ __global__ void kunlun_rope_fa_wo_h16(_global_ptr_ const RopeFaWoCfg *cfg_gm, _g
     } else if (cid <= 1) {
         __local__ __attribute__((aligned(64))) int32_t pf[16];
         xfence_lock(dma_dev);
-        #pragma clang loop unroll(disable)
-        for (int ns = 0; ns < 3; ++ns) {
-            uint32_t soff = (uint32_t)((ns * 8 + cl * 2 + cid) << 15);
-            auto slot = (_global_ptr_ const int8_t *)(cfg.w_wo + (unsigned long long)soff);
-            dma_cfg(DMA_INT8 | dma_l2, DMA_INT8 | DMA_GM | highptr(slot), 0.f);
-            dma_i((int8_t *)(ns * 32768), lowptr(slot), 32768);
-        }
-        xfence();
         pf[0] = 1; lm2sm_off(pf, (unsigned int)(704 + cid * 64), 32);
         // Wait for DS to finish reading Waves 0..2 from L2 AND Epilogue to finish act_q, then load act_q into L2[65536]!
         pf[0] = 0; while (pf[0] == 0) sm2lm_off((unsigned int)(896 + cid * 64), pf, 32);
