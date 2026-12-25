@@ -8,6 +8,8 @@
 #include <vector>
 using Clock=std::chrono::steady_clock;
 int main(int argc,char** argv){
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+
     kunlun::require(argc==4);int pd=std::atoi(argv[1]),width=std::atoi(argv[2]),rows=std::atoi(argv[3]);
     kunlun::require(pd>=0&&pd<2&&width>0&&width<=16384&&rows>0&&rows<=256);
     int n=width*rows;kunlun::Buffer a(pd,(size_t)n*4),b(pd,(size_t)n*4),y(pd,(size_t)n*4);

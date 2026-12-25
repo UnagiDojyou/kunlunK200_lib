@@ -7,12 +7,15 @@
 using namespace native_q4_bench;
 static void verify(bool b){if(!b){std::fprintf(stderr,"Q4_DEFAULTS_FAIL\n");std::exit(2);}}
 static std::vector<unsigned char> get(const void*p,size_t n){std::vector<unsigned char>v(n);kunlun::check(kunlun::copy(v.data(),p,n,kunlun::device_to_host));kunlun::check(kunlun::wait());return v;}
-int main(int argc,char**argv){int pd=argc>1?atoi(argv[1]):0;verify(pd==0||pd==1);
+int main(int argc,char**argv){
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+int pd=argc>1?atoi(argv[1]):0;verify(pd==0||pd==1);
  // This test covers MAC/DMA stream and N-major defaults on the legacy common
  // layout. V7 changes the M=1 path and is tested separately.
- setenv("KUNLUN_V7_GEMV","0",1);setenv("KUNLUN_PP_W8","0",1);
+ kunlun::WeightConfig config;
+ config.v7 = false;
  for(auto shape:{std::array<int,3>{4096,4096,1},{2048,2048,1},{4096,4096,128},{512,512,1},{512,512,32}}){
-  int k=shape[0],n=shape[1],m=shape[2];Weights raw(k,n);auto x=input(k,m,0);kunlun::CommonQ4Weight w(pd,k,n);w.upload(raw.q4.data(),raw.q4.size());kunlun::Buffer dx(pd,x.size()*4),dy(pd,(size_t)m*n*4);
+  int k=shape[0],n=shape[1],m=shape[2];Weights raw(k,n);auto x=input(k,m,0);kunlun::CommonQ4Weight w(pd,kunlun::Q4Plan(config,k,n,nullptr));w.upload(raw.q4.data(),raw.q4.size());kunlun::Buffer dx(pd,x.size()*4),dy(pd,(size_t)m*n*4);
   kunlun::check(kunlun::copy(dx.data(),x.data(),x.size()*4,kunlun::host_to_device));kunlun::check(kunlun::wait());std::vector<unsigned char>gold;
   for(const char *mode:{"0","1","unset","invalid"}){
    for(const char*name:{"KUNLUN_Q4_MAC_DMA","KUNLUN_Q4_NMAJOR","KUNLUN_Q4_GEMM_OWNERS"})if(!strcmp(mode,"unset"))unsetenv(name);else setenv(name,mode,1);
@@ -24,10 +27,17 @@ int main(int argc,char**argv){int pd=argc>1?atoi(argv[1]):0;verify(pd==0||pd==1)
  }
  // Layout selection is fixed at construction. Changing the wave flags afterward
  // must not reinterpret the handle or abort a forward call.
- setenv("KUNLUN_V7_GEMV","1",1);setenv("KUNLUN_V7_WAVE60","0",1);setenv("KUNLUN_V7_WAVE102","1",1);
+ config.v7 = true;
+ config.wave60 = false;
  {
-  const int k=4096,n=512;kunlun::CommonQ4Weight w(pd,k,n);auto g0=w.generation();size_t pay=w.info().payload_bytes;
-  setenv("KUNLUN_V7_WAVE102","0",1);
+  const int k=4096,n=512;
+  const kunlun::Q4Plan plan(config,k,n,nullptr);
+  size_t pay=plan.bytes();
+  config.wave102 = false;
+  kunlun::CommonQ4Weight w(pd,plan);
+  verify(w.info().payload_bytes == pay && w.effective() == kunlun::Q4Layout::pending);
+  auto g0=w.generation();
+  config.v7 = false;
   Weights raw(k,n);w.upload(raw.q4.data(),raw.q4.size());
   verify(w.v7_wave102()&&w.v7_ready()&&w.generation()!=g0);
   auto x=input(k,1,0);kunlun::Buffer dx(pd,x.size()*4),dy(pd,(size_t)n*4);

@@ -29,7 +29,7 @@ bool common_q4_get_rows(Kernel &kernel,int id,void *output,size_t output_bytes,c
     if(!common_q4_get_rows_prepare(*kernel.impl_,weight,*weight.impl_,id,output,output_bytes,indices,index_bytes,rows,weights,scales,p))return false;
     auto a=weight.info();
     int chunk=rows>=128 && a.k%256==0?256:64;
-    if(const char *mode=std::getenv("KUNLUN_GET_ROWS_TILE")) {
+    if(const char *mode=execution_option("KUNLUN_GET_ROWS_TILE")) {
         if(!std::strcmp(mode,"64"))chunk=64;
         else if(!std::strcmp(mode,"256") && a.k%256==0)chunk=256;
     }

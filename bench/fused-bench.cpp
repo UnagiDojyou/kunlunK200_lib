@@ -8,6 +8,8 @@
 #include <vector>
 
 int main(int argc,char **argv) {
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+
     int pd=argc>1?std::atoi(argv[1]):0,k=argc>2?std::atoi(argv[2]):4096,n=argc>3?std::atoi(argv[3]):4096,batch=argc>4?std::atoi(argv[4]):1;
     kunlun::require(pd>=0 && pd<2 && k>0 && k<=16384 && k%32==0 && n>=16 && n<=32768 && batch>0 && batch<=32);
     std::vector<float>w((size_t)k*n),x((size_t)k*batch),y((size_t)n*batch),legacy(y.size());

@@ -27,7 +27,9 @@ struct Program{
 struct L3{void*p=nullptr;size_t bytes;L3(size_t n):bytes(n){kunlun::check(xpu_malloc(&p,n,XPU_MEM_L3));ensure((uintptr_t)p%256==0,"L3 alignment");}~L3(){kunlun::check(xpu_wait());kunlun::check(xpu_free(p));}};
 static std::vector<unsigned char>weights(int k,int n,uint32_t seed){int blocks=k/32;std::vector<unsigned char>b((size_t)n*blocks*18);for(int row=0;row<n;++row)for(int block=0;block<blocks;++block){auto*p=b.data()+((size_t)row*blocks+block)*18;auto h=native_q4_bench::random(seed);float d=std::ldexp((8+h%9)/1024.f,int((h>>4)%7)-3);if(h&0x80000000)d=-d;_Float16 half=(_Float16)d;std::memcpy(p,&half,2);for(int j=0;j<16;++j)p[j+2]=native_q4_bench::random(seed);}return b;}
 static void samples(const char*key,const std::vector<double>&v){std::printf(",\"%s\":[",key);for(size_t i=0;i<v.size();++i)std::printf("%s%.9f",i?",":"",v[i]);std::printf("]");}
-int main(int argc,char**argv){try{
+int main(int argc,char**argv){
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+try{
  ensure(argc==6,"PD K N pattern trials");int pd=std::stoi(argv[1]),k=std::stoi(argv[2]),n=std::stoi(argv[3]),pattern=std::stoi(argv[4]),trials=std::stoi(argv[5]);
  ensure(pd>=0&&pd<=1&&((k==4096&&n==11008)||(k==2048&&n==5632))&&pattern>=0&&pattern<=3&&trials>=3&&trials<=51,"arguments");
  std::lock_guard<std::recursive_mutex>lock(kunlun::runtime_mutex());kunlun::select(pd);

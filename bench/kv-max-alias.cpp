@@ -30,6 +30,8 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char **argv){
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+
  int pd=argc>1?atoi(argv[1]):0,d=64,s=512,hk=4,h=32,f=d*hk,cap=s+64;auto qp=dense(d,1,h,1),yp=dense(d,h,1,1),kp=dense(d,s,hk,1,InputType::f16);kp.nb[1]=f*2;kp.nb[2]=d*2;kp.nb[3]=f*s*2;
  Tensor q(pd,qp),a(pd,yp),b(pd,yp);Buffer storage(pd,(size_t)cap*f*2);KVMaxCache owner(pd,storage.data(),storage.size(),f,cap,"alias-KV");
  std::vector<_Float16>data((size_t)cap*f);for(size_t j=0;j<data.size();++j)data[j]=(_Float16)sinf(j*.17f);data[0]=32;data[(s+1)*f]=64;check(copy(storage.data(),data.data(),storage.size(),host_to_device));check(wait());for(int j=0;j<h;++j)for(int x=0;x<d;++x)q.put(cosf(x*.07f+j*.3f),x,0,j);q.upload();Flash4Layout p{};p.q=qp;p.k=p.v=kp;p.y=yp;p.scale=.125f;Kernel kernel;

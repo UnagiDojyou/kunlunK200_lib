@@ -24,7 +24,87 @@
 #include <stdexcept>
 #include <functional>
 
+extern char ** environ;
 namespace kunlun {
+
+// Share the legacy option snapshot with the front end. Keep phase markers live.
+const char * process_option(const char * name) {
+    static const auto options = [] {
+        std::map<std::string, std::string, std::less<>> values;
+        for (char ** it = environ; it && *it; ++it) {
+            if (std::strncmp(*it, "KUNLUN_", 7) && std::strncmp(*it, "GGML_KUNLUN_", 12) &&
+                std::strncmp(*it, "TP_", 3)) continue;
+            const char * eq = std::strchr(*it, '=');
+            if (eq) values.emplace(std::string(*it, eq - *it), eq + 1);
+        }
+        return values;
+    }();
+    auto it = options.find(name);
+    return it == options.end() ? nullptr : it->second.c_str();
+}
+
+const DeviceConfig & device_config(const DeviceConfig * initial) {
+    static const DeviceConfig config = [initial] {
+        DeviceConfig c;
+        if (initial) c = *initial;
+        else {
+            if (auto dir = process_option("KUNLUN_KERNEL_DIR")) c.kernel_dir = dir;
+            c.trace = process_option("GGML_KUNLUN_DIAGNOSTICS") ? 1 : 0;
+        }
+        if (c.hbm_limit > (8064ULL << 20) || c.l3_limit > (16ULL << 20))
+            throw std::invalid_argument("Kunlun device capacity exceeded");
+        return c;
+    }();
+    return config;
+}
+
+WeightConfig WeightConfig::parse(const char * (*read)(const char *)) {
+    WeightConfig c;
+    auto value = [read](const char * key) {
+        const char * s = read(key);
+        return std::string(s ? s : "");
+    };
+    auto enabled = [&](const char * key) {
+        auto s = value(key);
+        return !s.empty() && s != "0";
+    };
+    c.v7 = value("KUNLUN_V7_GEMV") != "0";
+    c.wave60 = value("KUNLUN_V7_WAVE60") != "0";
+    c.wave102 = value("KUNLUN_V7_WAVE102") != "0";
+    c.tp_wave60 = value("KUNLUN_TP_W60") != "0";
+    c.w8_pp = value("KUNLUN_W8_PP") != "0";
+    c.pp_w8 = enabled("KUNLUN_PP_W8");
+    c.pp_w4 = enabled("KUNLUN_PP_W4");
+    c.ffn_only = value("KUNLUN_PP_W4_FFN_ONLY") == "1";
+    c.mode = value("KUNLUN_PP_W4_MODE");
+    c.projections = value("KUNLUN_PP_W4_PROJS");
+    auto lo = value("KUNLUN_PP_W4_MIN_L"), hi = value("KUNLUN_PP_W4_MAX_L");
+    if (!lo.empty()) c.min_layer = std::atoi(lo.c_str());
+    if (!hi.empty()) c.max_layer = std::atoi(hi.c_str());
+    auto threshold = value("KUNLUN_PP_W4_MAX_NMSE");
+    if (!threshold.empty()) c.max_nmse = std::strtod(threshold.c_str(), nullptr);
+    return c;
+}
+
+const WeightConfig & default_weights() {
+    static const WeightConfig config = WeightConfig::parse(process_option);
+    return config;
+}
+
+static thread_local OptionReader option_reader = nullptr;
+OptionScope::OptionScope(OptionReader read) : previous_(option_reader) { option_reader = read; }
+OptionScope::~OptionScope() { option_reader = previous_; }
+const char * execution_option(const char * name) {
+    return option_reader ? option_reader(name) : process_option(name);
+}
+
+static thread_local const WeightConfig * active_weights = nullptr;
+WeightScope::WeightScope(const WeightConfig & config) : previous_(active_weights), frozen_(config) {
+    active_weights = &frozen_;
+}
+WeightScope::~WeightScope() { active_weights = previous_; }
+const WeightConfig & current_weights() { return active_weights ? *active_weights : default_weights(); }
+
 namespace xdnn = baidu::xpu::api;
 namespace {
 std::recursive_mutex mutex;
@@ -41,7 +121,7 @@ void diagnostic_print() {
 }
 void library_anchor() {}
 std::string kernel_directory() {
-    if (const char * path = std::getenv("KUNLUN_KERNEL_DIR")) return path;
+    if (!device_config().kernel_dir.empty()) return device_config().kernel_dir;
     Dl_info info{};
     require(dladdr(reinterpret_cast<void *>(&library_anchor), &info) != 0);
     char resolved[PATH_MAX];
@@ -82,6 +162,8 @@ void * allocate(int id, size_t bytes) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     select(id);
     void * ptr = nullptr;
+    const size_t limit = device_config().hbm_limit;
+    if (allocated[id] > limit || std::max<size_t>(bytes, 256) > limit - allocated[id]) return nullptr;
     if (xpu_malloc(&ptr, std::max<size_t>(bytes, 256)) != 0) return nullptr;
     allocated[id] += std::max<size_t>(bytes, 256);
     return ptr;
@@ -122,7 +204,7 @@ void tp_wo_sum_sync_peer(int dst,void * dp,int src,const void * sp,size_t bytes)
     ++peer_copies;
     peer_bytes+=bytes;
 }
-Buffer::Buffer(int id, size_t bytes): device_(id), bytes_(bytes), ptr_(allocate(id, bytes)) { require(ptr_); }
+Buffer::Buffer(int id, size_t bytes): device_(id), bytes_(bytes), ptr_(allocate(id, bytes)) { if (!ptr_) throw std::runtime_error("Kunlun insufficient HBM"); }
 Buffer::~Buffer() { release(device_, ptr_, bytes_); }
 size_t aligned(size_t n) { require(n <= SIZE_MAX - 255); return (n + 255) & ~size_t(255); }
 size_t packed_i8_size(int k, int n) { require(k > 0 && n >= 0); return aligned((size_t)k*n) + aligned((size_t)n*4) + 256; }
@@ -224,7 +306,7 @@ void combine_mv(Kernel::Impl & parent, int id, void * y, const void * products,
 void launch_mv(Kernel::Impl & fn, int id, void * y, const void * w, const void * x, int k, int n, int batch, int type, const float * row_scales, const float * weight_max, int tile) {
     select(id); fn.id = id;
     if (type == 3) {
-        const char * mode=std::getenv("KUNLUN_GEMV");
+        const char * mode=execution_option("KUNLUN_GEMV");
         bool packed=(!mode || std::strcmp(mode,"auto") == 0) ? batch <= 8 : std::strcmp(mode,"fused") == 0;
         bool fused=packed && n <= INT_MAX/8/batch;
         if (fused) {
@@ -333,13 +415,13 @@ int elementwise_impl(Kernel & kernel, int id, void * y, const void * a, const vo
     if (op == 3 || op == 5) require(std::isfinite(parameter) && parameter > 0);
     require(kernel.impl_->id == -1 || kernel.impl_->id == id);
     kernel.impl_->id=id;
-    const char * rms_mode=std::getenv("KUNLUN_RMS_NORM");
+    const char * rms_mode=execution_option("KUNLUN_RMS_NORM");
     if (op == 3 && width >= 256 && width <= 16384 && width%32 == 0 && n%width == 0 && n/width <= 32 && std::isfinite(parameter) && parameter > 0 &&
         !(rms_mode && std::strcmp(rms_mode,"legacy") == 0) &&
         ((width >= 512 && n/width <= 16) || (rms_mode && std::strcmp(rms_mode,"parallel") == 0))) {
         return rms_norm_impl(kernel,id,y,a,width,n/width,parameter,defer,options);
     }
-    const char * broadcast_mode=std::getenv("KUNLUN_BROADCAST_VECTOR");
+    const char * broadcast_mode=execution_option("KUNLUN_BROADCAST_VECTOR");
     bool vector_broadcast=(op == 0 || op == 1) && bn != n && bn%256 == 0 && (!broadcast_mode || std::strcmp(broadcast_mode,"1") == 0);
     auto * & program=vector_broadcast ? kernel.impl_->broadcast : kernel.impl_->elementwise;
     if (!program) program=new Kernel::Impl{};
@@ -357,7 +439,7 @@ int elementwise_impl(Kernel & kernel, int id, void * y, const void * a, const vo
             fn.alias_input=allocate(id,bytes); fn.alias_input_size=bytes;
         }
         require(fn.alias_input);
-        const char * mode=std::getenv("KUNLUN_ALIAS_COPY");
+        const char * mode=execution_option("KUNLUN_ALIAS_COPY");
         if (mode && std::string(mode) == "legacy") {
             check(xpu_memcpy(fn.alias_input,y,bytes,XPU_DEVICE_TO_DEVICE));
         } else {
@@ -474,7 +556,7 @@ bool swiglu(Kernel &kernel,int id,void *y,size_t y_bytes,const void *gate,size_t
     const bool xdnn_sg_ok = (p.type == InputType::f32) &&
         p.gate_stride == p.up_stride && (p.gate_stride % 4 == 0) &&
         p.gate_stride >= p.width * 4 && p.output_stride == p.width * 4 &&
-        (!std::getenv("KUNLUN_XDNN_SWIGLU") || std::strcmp(std::getenv("KUNLUN_XDNN_SWIGLU"), "0") != 0);
+        (!execution_option("KUNLUN_XDNN_SWIGLU") || std::strcmp(execution_option("KUNLUN_XDNN_SWIGLU"), "0") != 0);
     if (xdnn_sg_ok) {
         if ((p.gate_stride == p.width * 4 || p.rows == 1) && !ua && (yp >= uptr + us || uptr >= yp + ys)) {
             select(id);
@@ -599,7 +681,7 @@ bool set_rows_f16_impl(Kernel & kernel, int id, void * dst, size_t dst_bytes,
         require(p.source_stride[1] == p.source_bytes && p.index_stride[0] == p.index_bytes && p.destination_stride[0] == 2);
     } else require(p.cache_tokens == 0 && p.cache_stride == 0);
     require(kernel.impl_->id == -1 || kernel.impl_->id == id); kernel.impl_->id=id;
-    const char *flash_kv=std::getenv("KUNLUN_FLASH_KV");
+    const char *flash_kv=execution_option("KUNLUN_FLASH_KV");
     bool parallel=(!flash_kv||!std::strcmp(flash_kv,"1"))&&p.width>1&&p.rows>1&&p.rows<=256&&p.dim2==1&&p.dim3==1&&p.index_extent[0]==1&&p.index_extent[1]==1&&p.index_stride[0]==p.index_bytes&&!p.cache_features;
     auto &slot=parallel?kernel.impl_->flash_set_rows:kernel.impl_->set_rows;
     if(!slot)slot=new Kernel::Impl{};
@@ -680,6 +762,20 @@ void rms_norm(Kernel & kernel, int id, void * y, const void * input, int width, 
 }
 
 namespace {
+size_t l3_used[2] = {};
+bool reserve_l3(int id, void ** ptr, size_t bytes) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    if (bytes > device_config().l3_limit - l3_used[id]) return false;
+    int status = xpu_malloc(ptr, bytes, XPU_MEM_L3);
+    if (status) {
+        *ptr = nullptr;
+        if (status != XPUERR_NOMEM && status != -XPUERR_NOMEM &&
+            status != XPUERR_NOSUPPORT && status != -XPUERR_NOSUPPORT) check(status);
+        return false;
+    }
+    l3_used[id] += bytes;
+    return true;
+}
 struct NativeL3 {
     int id;
     void * pointer = nullptr;
@@ -687,18 +783,13 @@ struct NativeL3 {
     explicit NativeL3(int device): id(device) {}
     ~NativeL3() {
         std::lock_guard<std::recursive_mutex> lock(mutex);
-        if (pointer) { select(id); check(xpu_wait()); check(xpu_free(pointer)); }
+        if (pointer) { select(id); check(xpu_wait()); check(xpu_free(pointer)); l3_used[id] -= bytes; }
     }
     bool reserve(size_t size) {
         if (bytes >= size) return true;
         select(id); check(xpu_wait());
-        if (pointer) { check(xpu_free(pointer)); pointer=nullptr; bytes=0; }
-        int status=xpu_malloc(&pointer,size,XPU_MEM_L3);
-        if (status) {
-            pointer=nullptr;
-            if (status != XPUERR_NOMEM && status != -XPUERR_NOMEM && status != XPUERR_NOSUPPORT && status != -XPUERR_NOSUPPORT) check(status);
-            return false;
-        }
+        if (pointer) { check(xpu_free(pointer)); l3_used[id] -= bytes; pointer=nullptr; bytes=0; }
+        if (!reserve_l3(id, &pointer, size)) return false;
         require(pointer && ((uintptr_t)pointer&255) == 0); bytes=size; return true;
     }
 };
@@ -825,7 +916,7 @@ bool native_q4_matmul(NativeQ4Workspace & workspace, int id, void * y, const voi
 
 namespace {
 bool large_pp_enabled() {
-    const char *mode=std::getenv("KUNLUN_LARGE_PP");
+    const char *mode=execution_option("KUNLUN_LARGE_PP");
     return !mode || std::strcmp(mode,"0") != 0;
 }
 }
@@ -841,7 +932,7 @@ void row_pair_join(Kernel & kernel,int id,void * y0,void * y1,const void * local
 }
 // Keep explicit overrides, including 0, and apply the production default when unset.
 static const char * kunlun_default_on(const char * name) {
-    const char * setting = std::getenv(name);
+    const char * setting = execution_option(name);
     return setting ? setting : "1";
 }
 

@@ -1,6 +1,6 @@
 // One instance per PD in the two-device graph executor.
 static bool tp_pp_default_on(const char *name) {
-    const char *v = std::getenv(name);
+    const char *v = execution_option(name);
     return !v || std::strcmp(v, "0") != 0;
 }
 struct TPV7Prefill::Impl {
@@ -378,9 +378,9 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
         require(ws[d]->l3->reserve(14ULL << 20));
     }
 
-    const bool dn256 = (M > 256) && !(std::getenv("KUNLUN_TP_PP_DN256") && std::strcmp(std::getenv("KUNLUN_TP_PP_DN256"), "0") == 0);
+    const bool dn256 = (M > 256) && !(execution_option("KUNLUN_TP_PP_DN256") && std::strcmp(execution_option("KUNLUN_TP_PP_DN256"), "0") == 0);
     auto env_int = [](const char * nm, int def, int hi) {
-        const char * e = std::getenv(nm);
+        const char * e = execution_option(nm);
         return e ? std::max(0, std::min(hi, std::atoi(e))) : def;
     };
     const int cd_q  = env_int("KUNLUN_TP_PP_CD_Q",  18, 18);
@@ -388,10 +388,10 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
     const int cd_wo = env_int("KUNLUN_TP_PP_CD_WO", 16, 18);
     const int cd_g  = env_int("KUNLUN_TP_PP_CD_G",  23, 47);
     const int cd_dn = env_int("KUNLUN_TP_PP_CD_DN", 18, 46);
-    const bool ovl_p2p  = !(std::getenv("KUNLUN_TP_PP_OVL_P2P") && std::strcmp(std::getenv("KUNLUN_TP_PP_OVL_P2P"), "0") == 0);
-    const bool fp16_p2p = !(std::getenv("KUNLUN_TP_PP_FP16_P2P") && std::strcmp(std::getenv("KUNLUN_TP_PP_FP16_P2P"), "0") == 0);
-    const bool dn_k2    = (M > 256) && fp16_p2p && !(std::getenv("KUNLUN_TP_PP_DNK2") && std::strcmp(std::getenv("KUNLUN_TP_PP_DNK2"), "0") == 0);
-    const bool prof = std::getenv("KUNLUN_TP_PP_PROF") && std::strcmp(std::getenv("KUNLUN_TP_PP_PROF"), "0") != 0;
+    const bool ovl_p2p  = !(execution_option("KUNLUN_TP_PP_OVL_P2P") && std::strcmp(execution_option("KUNLUN_TP_PP_OVL_P2P"), "0") == 0);
+    const bool fp16_p2p = !(execution_option("KUNLUN_TP_PP_FP16_P2P") && std::strcmp(execution_option("KUNLUN_TP_PP_FP16_P2P"), "0") == 0);
+    const bool dn_k2    = (M > 256) && fp16_p2p && !(execution_option("KUNLUN_TP_PP_DNK2") && std::strcmp(execution_option("KUNLUN_TP_PP_DNK2"), "0") == 0);
+    const bool prof = execution_option("KUNLUN_TP_PP_PROF") && std::strcmp(execution_option("KUNLUN_TP_PP_PROF"), "0") != 0;
 
     // Fast signature check avoids rebuilding & memcmp-ing 131 KB of descriptors on steady-state calls!
     const unsigned desc_flags = (dn256 ? 1u : 0u) | (fp16_p2p ? 2u : 0u) | (dn_k2 ? 4u : 0u);

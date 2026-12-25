@@ -2,9 +2,74 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
+#include <string>
 
 namespace kunlun {
+
+// Immutable after the first initialization. Limits are per PD, in bytes.
+struct DeviceConfig {
+    std::string kernel_dir;
+    int trace = 0;
+    size_t hbm_limit = 8064ULL << 20;
+    size_t l3_limit = 16ULL << 20;
+};
+const DeviceConfig & device_config(const DeviceConfig * initial = nullptr);
+const char * process_option(const char * name);
+
+struct WeightConfig {
+    bool v7 = true, wave60 = true, wave102 = true, tp_wave60 = true;
+    bool w8_pp = true, pp_w8 = false, pp_w4 = false, ffn_only = false;
+    std::string mode, projections;
+    int min_layer = -1, max_layer = std::numeric_limits<int>::max();
+    double max_nmse = 0.02;
+    static WeightConfig parse(const char * (*read)(const char *));
+};
+const WeightConfig & default_weights();
+
+// Test tools may supply an option source for legacy execution-mode sweeps.
+// Device defaults and Q4 plans do not consult this source.
+using OptionReader = const char * (*)(const char *);
+class OptionScope {
+    OptionReader previous_;
+public:
+    explicit OptionScope(OptionReader read);
+    ~OptionScope();
+    OptionScope(const OptionScope &) = delete;
+    OptionScope & operator=(const OptionScope &) = delete;
+};
+const char * execution_option(const char * name);
+
+// Bind activation preparation and Q6 allocation to the same model as Q4.
+class WeightScope {
+    const WeightConfig * previous_;
+    WeightConfig frozen_;
+public:
+    explicit WeightScope(const WeightConfig & config);
+    ~WeightScope();
+    WeightScope(const WeightScope &) = delete;
+    WeightScope & operator=(const WeightScope &) = delete;
+};
+const WeightConfig & current_weights();
+
+
+enum class Q4Layout { pending, micro32, v7, wave60, wave102, pp4, pp8 };
+class Q4Plan {
+public:
+    Q4Plan(const WeightConfig & config, int k, int n, const char * name);
+    size_t bytes() const { return size_; }
+    Q4Layout requested() const { return layout_; }
+    Q4Layout resolve(double nmse) const;
+private:
+    friend class CommonQ4Weight;
+    int k_, n_;
+    size_t size_ = 0;
+    Q4Layout layout_ = Q4Layout::micro32;
+    bool w8_pp_, allow_w8_;
+    double threshold_;
+};
+
 
 // The runtime device selection and launch arguments are process global.
 std::recursive_mutex & runtime_mutex();
@@ -313,6 +378,8 @@ public:
     // Null storage allocates an owned Buffer. No upload occurs in a forward call.
     CommonQ4Weight(int device, int k, int n, void * storage = nullptr, size_t bytes = 0);
     CommonQ4Weight(int device, int k, int n, void * storage, size_t bytes, const char * tensor_name);
+    CommonQ4Weight(int device, const Q4Plan & plan, void * storage = nullptr, size_t bytes = 0);
+    Q4Layout effective() const;
     ~CommonQ4Weight();
     CommonQ4Weight(const CommonQ4Weight &) = delete;
     CommonQ4Weight & operator=(const CommonQ4Weight &) = delete;

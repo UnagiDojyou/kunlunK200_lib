@@ -15,7 +15,9 @@ static std::vector<unsigned char> download(const void* source,size_t bytes){
 static void samples(const char* key,const std::vector<double>& values){
     std::printf("\"%s\":[",key);for(size_t i=0;i<values.size();++i)std::printf("%s%.9f",i?",":"",values[i]);std::printf("]");
 }
-int main(int argc,char**argv){try{
+int main(int argc,char**argv){
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+try{
     ensure(argc==8,"k200-q4-dma-addr32-bench PD K N M f32|f16 pattern trials");
     int pd=std::stoi(argv[1]),k=std::stoi(argv[2]),n=std::stoi(argv[3]),m=std::stoi(argv[4]),pattern=std::stoi(argv[6]),trials=std::stoi(argv[7]);
     bool f16=std::string(argv[5])=="f16";ensure(pd>=0&&pd<2&&m>0&&m<=1024&&trials>=3&&trials<=31&&kunlun::common_q4_supported(k,n),"shape");

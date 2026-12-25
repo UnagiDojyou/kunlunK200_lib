@@ -32,13 +32,18 @@ struct M1L3Buf {
     int id = -1;
     void * ptr = nullptr;
     size_t sz = 0;
+    bool l3 = false;
     M1L3Buf(int dev, size_t bytes) : id(dev), sz(aligned(bytes)) {
         select(id);
-        if (xpu_malloc(&ptr, sz, XPU_MEM_L3) != 0 || !ptr) {
+        l3 = reserve_l3(id, &ptr, sz);
+        if (!l3) {
             check(xpu_malloc(&ptr, sz, XPU_MEM_MAIN));
         }
     }
-    ~M1L3Buf() { if (ptr) { select(id); xpu_free(ptr); } }
+    ~M1L3Buf() {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (ptr) { select(id); xpu_free(ptr); if (l3) l3_used[id] -= sz; }
+    }
     void * data() const { return ptr; }
 };
 
@@ -241,7 +246,7 @@ static void m1_ensure_init(M1DecodeWorkspace::Impl & s, int id) {
     load_kernel(s.k_softmax,  "kunlun-m1-attn-softmax", id, false);
     load_kernel(s.k_flash_kq, "kunlun-m1-flash-kq", id, true);
     load_kernel(s.k_flash_pv, "kunlun-m1-flash-pv", id, true);
-    const char *tp = std::getenv("KUNLUN_TP_W60");
+    const char *tp = execution_option("KUNLUN_TP_W60");
     const bool tp_w60 = !tp || std::strcmp(tp, "0") != 0;
     load_kernel(s.k_flash_attn_fused, tp_w60 ? "kunlun-tp-wave60-fa" : "kunlun-m1-flash-attn-fused", id, true);
     load_kernel(s.k_gemv_down_u86, "kunlun-q4-q8-gemv-down-u86", id, true);
@@ -856,7 +861,7 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
     void * aq = s.act_q[0]->data();
     void * as = s.act_s[0]->data();
     void * nullp = nullptr;
-    static const bool env_rms = []() { const char * e = std::getenv("KUNLUN_TP_RMS"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_rms = []() { const char * e = execution_option("KUNLUN_TP_RMS"); return !e || std::strcmp(e, "0") != 0; }();
     const void * peer_eff = (partial != nullptr) ? peer : nullptr;
     const bool safe_res = (res_out == nullptr) || (res_out != residual && res_out != partial && res_out != peer_eff);
     const bool fused = wq->v7_wave60() && safe_res && env_rms;
@@ -874,7 +879,7 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
         check(xpu_launch_async(safe_4cl ? s.k_sum_rms_4cl.fn : s.k_sum_rms.fn));
     }
 
-    static const bool env_pk = (std::getenv("TP_PROF_KERN") != nullptr);
+    static const bool env_pk = (execution_option("TP_PROF_KERN") != nullptr);
     const bool pk = (id == 0 && env_pk);
     static double pk_t[10]{}; static int pk_n[10]{};
     struct PkDump { ~PkDump(){ if(env_pk) for(int i=0;i<10;++i) if(pk_n[i]) std::fprintf(stderr,"[M1_KERN %d] cnt=%d avg=%.1fus tot=%.2fms\n",i,pk_n[i],pk_t[i]/pk_n[i],pk_t[i]/1000.0); } };
@@ -891,10 +896,10 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
     void * v_tmp = qkv_tmp + 16384;
     auto & ls = s.layers[layer_idx];
     const int s_aligned_fast = ((pos_host + 1 + 31) / 32) * 32;
-    static const bool env_f16 = []() { const char * e = std::getenv("KUNLUN_TP_FUSED_H16"); return !e || std::strcmp(e, "0") != 0; }();
-    static const bool env_qkv1 = []() { const char * e = std::getenv("KUNLUN_TP_QKV1"); return !e || std::strcmp(e, "0") != 0; }();
-    static const bool env_qkv1_ded = []() { const char * e = std::getenv("KUNLUN_TP_QKV1_DED"); return !e || std::strcmp(e, "0") != 0; }();
-    static const bool env_rfw = []() { const char * e = std::getenv("KUNLUN_TP_RFW"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_f16 = []() { const char * e = execution_option("KUNLUN_TP_FUSED_H16"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_qkv1 = []() { const char * e = execution_option("KUNLUN_TP_QKV1"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_qkv1_ded = []() { const char * e = execution_option("KUNLUN_TP_QKV1_DED"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_rfw = []() { const char * e = execution_option("KUNLUN_TP_RFW"); return !e || std::strcmp(e, "0") != 0; }();
     const bool use_fused_h16 = fused && wwo->v7_wave60() &&
         wq->info().n == 2048 && wq->info().k == 4096 && wk->info().n == 2048 && wv->info().n == 2048 &&
         s_aligned_fast <= 2048 && env_f16;
@@ -1373,7 +1378,7 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     void * aq = s.act_q[0]->data();
     void * as = s.act_s[0]->data();
     void * nullp = nullptr;
-    static const bool env_ffn_rms = []() { const char * e = std::getenv("KUNLUN_TP_RMS"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_ffn_rms = []() { const char * e = execution_option("KUNLUN_TP_RMS"); return !e || std::strcmp(e, "0") != 0; }();
     const bool fused = wg->v7_wave60() && env_ffn_rms &&
         (!res_out || (res_out != residual && res_out != partial && res_out != peer));
     if (!fused) {
@@ -1404,7 +1409,7 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     const void * kt_ptr = (!s.sig_loaded || s.sig_loaded_epoch != se) ? s.sig_ktbl->data() : nullptr;
     const void * bt_ptr = kt_ptr ? s.sig_btbl->data() : nullptr;
     if (kt_ptr) { s.sig_loaded = true; s.sig_loaded_epoch = se; }
-    static const bool env_pkf = (std::getenv("TP_PROF_KERN") != nullptr);
+    static const bool env_pkf = (execution_option("TP_PROF_KERN") != nullptr);
     const bool pkf = (id == 0 && env_pkf);
     static double pkf_t[2]{}; static int pkf_n[2]{};
     struct PkfDump { ~PkfDump(){ if(env_pkf) for(int i=0;i<2;++i) if(pkf_n[i]) std::fprintf(stderr,"[M1_FFN %d] cnt=%d avg=%.1fus tot=%.2fms\n",i,pkf_n[i],pkf_t[i]/pkf_n[i],pkf_t[i]/1000.0); } };
@@ -1412,8 +1417,8 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     auto pkf_t0 = pkf ? (check(xpu_wait()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
     if (w_gate->v7_wave60()) {
         require(w_up->v7_wave60() && wd->v7_wave60());
-        static const bool env_ffn_chain = []() { const char * e = std::getenv("KUNLUN_TP_FFN_CHAIN"); return !e || std::strcmp(e, "0") != 0; }();
-        static const bool env_down_g1 = []() { const char * e = std::getenv("KUNLUN_TP_DOWN_G1"); return !e || std::strcmp(e, "0") != 0; }();
+        static const bool env_ffn_chain = []() { const char * e = execution_option("KUNLUN_TP_FFN_CHAIN"); return !e || std::strcmp(e, "0") != 0; }();
+        static const bool env_down_g1 = []() { const char * e = execution_option("KUNLUN_TP_DOWN_G1"); return !e || std::strcmp(e, "0") != 0; }();
         if (fused && env_ffn_chain && env_down_g1 &&
             w_gate->info().n == 5504 && w_gate->info().k == 4096 && wd->info().n == 4096 && wd->info().k == 5504) {
             void * cfg = nullptr;
@@ -1547,7 +1552,7 @@ struct M1Prof1PD {
     double t_ffn_rms = 0, t_gu = 0, t_down = 0, t_final_rms = 0, t_lmhead = 0;
     long long tokens = 0;
     M1Prof1PD() {
-        const char * e = std::getenv("KUNLUN_1PD_PROFILE");
+        const char * e = execution_option("KUNLUN_1PD_PROFILE");
         enabled = e && std::strcmp(e, "0") != 0;
     }
     ~M1Prof1PD() {
@@ -1586,23 +1591,23 @@ static inline double m1_now_ms() {
 }
 }
 static inline bool m1_wo_pt_enabled() {
-    const char * e = std::getenv("KUNLUN_WO_PT");
+    const char * e = execution_option("KUNLUN_WO_PT");
     return !e || std::strcmp(e, "0") != 0;
 }
 static inline bool m1_qkv1_enabled() {
-    const char * e = std::getenv("KUNLUN_QKV1");
+    const char * e = execution_option("KUNLUN_QKV1");
     return !e || std::strcmp(e, "0") != 0;
 }
 static inline bool m1_lmhead_q4_enabled() {
-    const char * e = std::getenv("KUNLUN_LMHEAD_Q4");
+    const char * e = execution_option("KUNLUN_LMHEAD_Q4");
     return e && std::strcmp(e, "0") != 0;
 }
 static inline bool m1_w60_chain_enabled() {
-    const char * e = std::getenv("KUNLUN_W60_CHAIN");
+    const char * e = execution_option("KUNLUN_W60_CHAIN");
     return !e || std::strcmp(e, "0") != 0;
 }
 static inline bool m1_l3_res_enabled() {
-    const char * e = std::getenv("KUNLUN_L3_RES");
+    const char * e = execution_option("KUNLUN_L3_RES");
     return !e || std::strcmp(e, "0") != 0;
 }
 static inline void m1_launch_w60_pair(M1DecodeWorkspace::Impl & s, void * cfg1, void * cfg2) {
@@ -1856,7 +1861,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
         const bool wo_pt = m1_wo_pt_enabled() || (s_aligned > 512);
         const void * mrow = (const char *)s.attn_mask_tab->data() + (size_t)rem * 128;
 
-        const char * long_fa = std::getenv("KUNLUN_M1_FA_1024");
+        const char * long_fa = execution_option("KUNLUN_M1_FA_1024");
         const bool fused_fa = s_aligned <= 512 || (s_aligned <= 1024 && long_fa && *long_fa == '1');
         if (fused_fa) {
             const uint64_t se = m1_sig_epoch[id].load(std::memory_order_relaxed);
@@ -2426,7 +2431,7 @@ void m1_prepare_tp_lmhead(M1DecodeWorkspace & ws, int id, const Q6KWeight & w_ou
     std::lock_guard<std::recursive_mutex> lock(mutex);
     m1_ensure_init(s, id);
     if (w_out.info().k == 4096 && (w_out.info().n % 256) == 0) {
-        static const bool use_q4_lm = []() { const char * e = std::getenv("KUNLUN_TP_LMHEAD_Q4"); return e && std::strcmp(e, "0") != 0; }();
+        static const bool use_q4_lm = []() { const char * e = execution_option("KUNLUN_TP_LMHEAD_Q4"); return e && std::strcmp(e, "0") != 0; }();
         if (use_q4_lm) {
             const int t0 = (id == 0) ? 0 : 63;
             const int nt = (id == 0) ? 63 : 62;
@@ -2451,7 +2456,7 @@ void m1_submit_tp_final_lmhead(M1DecodeWorkspace & ws, int id,
     }
     check(xpu_set_device(id));
     const void * peer = peer_override ? peer_override : s.peer_recv->data();
-    static const bool use_q4_lm = []() { const char * e = std::getenv("KUNLUN_TP_LMHEAD_Q4"); return e && std::strcmp(e, "0") != 0; }();
+    static const bool use_q4_lm = []() { const char * e = execution_option("KUNLUN_TP_LMHEAD_Q4"); return e && std::strcmp(e, "0") != 0; }();
     if (use_q4_lm && w_out.impl_->q4_w60_tp_data && w_out.impl_->q4_w60_tp_ws_cl &&
         w_out.impl_->q4_w60_tp_t0 == tile_start && w_out.impl_->q4_w60_tp_nt == my_tiles) {
         M1Qkv1RmsCfgDev qcfg{};

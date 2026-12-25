@@ -275,17 +275,25 @@ static bool q6_ensure_q4_wave60_tp(const Q6KWeight::Impl & w, int tile_start, in
     w.q4_w60_tp_nt = my_tiles;
     return true;
 }
-Q6KWeight::Q6KWeight(int id, int k, int n, void *storage, size_t bytes): impl_(new Impl{}) {
+Q6KWeight::Q6KWeight(int id, int k, int n, void *storage, size_t bytes): impl_(nullptr) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    require(id>=0 && id<2 && q6_k_supported(k,n));
-    auto &s=*impl_;
-    s.info={1,id,k,n,aligned((size_t)k*n),q6_k_size(k,n)};
+    if (id<0 || id>=2 || !q6_k_supported(k,n) ||
+        (storage && ((uintptr_t)storage%256 || bytes<q6_k_size(k,n))))
+        throw std::invalid_argument("Kunlun invalid Q6 storage or shape");
+    std::unique_ptr<Impl> w(new Impl{});
+    w->info={1,id,k,n,aligned((size_t)k*n),q6_k_size(k,n)};
     if (!storage) {
-        s.owned.reset(new Buffer(id,s.info.payload_bytes));
-        storage=s.owned->data();bytes=s.info.payload_bytes;
+        w->owned.reset(new Buffer(id,w->info.payload_bytes));
+        storage=w->owned->data();
     }
-    require((uintptr_t)storage%256==0 && bytes>=s.info.payload_bytes);
-    s.storage=storage;
+    w->storage=storage;
+    if (w8_pp_enabled() && k % 256 == 0) {
+        w->w8_data.reset(new Buffer(id, aligned(size_t(n)*k)));
+        w->w8_scales.reset(new Buffer(id, aligned(size_t(n)*sizeof(float))));
+        if (k == 4096 && n % 128 == 0)
+            w->w8_sdnn_shard.reset(new Buffer(id, size_t((n/128+3)/4)*2*8*65536));
+    }
+    impl_=w.release();
 }
 Q6KWeight::~Q6KWeight() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -300,7 +308,6 @@ void Q6KWeight::upload(const void *raw, size_t bytes) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     auto &s=*impl_;s.ready=false;
     s.w8_ready=false; s.w8_sdnn_ready=false;
-    s.w8_data.reset(); s.w8_scales.reset(); s.w8_sdnn_shard.reset();
     s.w8_sdnn_full.reset(); s.w8_sdnn_full_ready=false;
     s.w8_sdnn_lf.reset(); s.w8_sdnn_lf_ready=false;
     s.q4_w60_data.reset(); s.q4_w60_ws_cl.reset(); s.q4_w60_ready=false;
@@ -313,7 +320,7 @@ void Q6KWeight::upload(const void *raw, size_t bytes) {
     s.stats.upload_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     ++s.stats.uploads;s.stats.upload_bytes+=pack.size();s.ready=true;
     s.w8_ready = false;
-    if (w8_pp_enabled() && s.info.k % 256 == 0) {
+    if (s.w8_data) {
         const int n = s.info.n, k = s.info.k, blocks = k / 256;
         std::vector<int8_t> w8((size_t)n * k);
         std::vector<float> ws(n, 0.0f);
@@ -353,8 +360,6 @@ void Q6KWeight::upload(const void *raw, size_t bytes) {
             }
         }
         select(s.info.device);
-        s.w8_data.reset(new Buffer(s.info.device, aligned(w8.size())));
-        s.w8_scales.reset(new Buffer(s.info.device, aligned(ws.size() * sizeof(float))));
         check(xpu_memcpy(s.w8_data->data(), w8.data(), w8.size(), XPU_HOST_TO_DEVICE));
         check(xpu_memcpy(s.w8_scales->data(), ws.data(), ws.size() * sizeof(float), XPU_HOST_TO_DEVICE));
         check(xpu_wait());
@@ -389,7 +394,6 @@ void Q6KWeight::upload(const void *raw, size_t bytes) {
                     }
                 }
             }
-            s.w8_sdnn_shard.reset(new Buffer(s.info.device, aligned(pack_sdnn.size())));
             check(xpu_memcpy(s.w8_sdnn_shard->data(), pack_sdnn.data(), pack_sdnn.size(), XPU_HOST_TO_DEVICE));
             check(xpu_wait());
             s.w8_sdnn_ready = true;
@@ -431,7 +435,7 @@ void q6_k_matmul(Q6KWorkspace &workspace, int id, void *y, const Q6KWeight &weig
     require(a.abi_version==1 && weight.impl_->ready && a.device==id && q6_k_supported(a.k,a.n));
     require(m>0 && m<=512 && (type==InputType::f32 || type==InputType::f16));
     // q6_k_matmul_w8_fast
-    if (m == 1 && w8_pp_enabled() && weight.impl_->w8_ready && type == InputType::f32 &&
+    if (m == 1 && weight.impl_->w8_ready && type == InputType::f32 &&
         a.k == 4096 && a.n >= 256 && (a.n % 64) == 0 && (uintptr_t)y % 256 == 0) {
         const void * wp_sdnn = q6_ensure_w8_sdnn_full(*weight.impl_);
         if (wp_sdnn) {
@@ -451,7 +455,7 @@ void q6_k_matmul(Q6KWorkspace &workspace, int id, void *y, const Q6KWeight &weig
             return;
         }
     }
-    if (w8_pp_enabled() && weight.impl_->w8_ready && type == InputType::f32 && m <= 512) {
+    if (weight.impl_->w8_ready && type == InputType::f32 && m <= 512) {
         s.id = id;
         select(id);
         if (!s.w8_vendor) { s.w8_vendor = xdnn::create_context(); require(s.w8_vendor); s.w8_vendor->set_ncluster(4); }
@@ -486,7 +490,7 @@ void q6_k_matmul(Q6KWorkspace &workspace, int id, void *y, const Q6KWeight &weig
     require(s.id==id);select(id);
     native_reserve(s.quant,id,(size_t)(a.k/16)*1024);
     native_reserve(s.scales,id,(a.k/16)*4);
-    const char *legacy_flag=std::getenv("KUNLUN_Q6_K_LEGACY");
+    const char *legacy_flag=execution_option("KUNLUN_Q6_K_LEGACY");
     bool legacy=legacy_flag && std::strcmp(legacy_flag,"1")==0;
     if(legacy)native_reserve(s.partial,id,(size_t)(a.k/16)*a.n*4);
     else s.partial.reset();
@@ -531,7 +535,7 @@ int q6_k_matmul_pair(Q6KWorkspace & ws0, Q6KWorkspace & ws1, void * y,
     constexpr int dtype = 0;
     constexpr size_t bytes = half*sizeof(float);
     constexpr size_t xb = k*sizeof(float);
-    const char * legacy = std::getenv("KUNLUN_Q6_K_LEGACY");
+    const char * legacy = execution_option("KUNLUN_Q6_K_LEGACY");
     if (&ws0 == &ws1 || !y || !x0 || !x1 || (uintptr_t)y%256 ||
             (uintptr_t)x0%4 || (uintptr_t)x1%4 || (legacy && std::strcmp(legacy,"1") == 0)) return 0;
     Q6KWorkspace::Impl * work[2] = {ws0.impl_, ws1.impl_};
@@ -552,7 +556,7 @@ int q6_k_matmul_pair(Q6KWorkspace & ws0, Q6KWorkspace & ws1, void * y,
                 std::chrono::steady_clock::now().time_since_epoch()).count();
     };
     if (timing) { *timing = {}; timing->begin_ns = timestamp(); }
-    if (w8_pp_enabled() && w0.impl_->w8_sdnn_ready && w1.impl_->w8_sdnn_ready && dtype == 0 && k == 4096) {
+    if (w0.impl_->w8_sdnn_ready && w1.impl_->w8_sdnn_ready && dtype == 0 && k == 4096) {
         for (int pd = 0; pd < 2; ++pd) {
             auto & s = *work[pd];
             s.id = pd;
@@ -602,7 +606,7 @@ int q6_k_matmul_pair(Q6KWorkspace & ws0, Q6KWorkspace & ws1, void * y,
         ++work[0]->stats.calls; ++work[1]->stats.calls;
         return 1;
     }
-    if (w8_pp_enabled() && w0.impl_->w8_ready && w1.impl_->w8_ready) {
+    if (w0.impl_->w8_ready && w1.impl_->w8_ready) {
         for (int pd = 0; pd < 2; ++pd) {
             auto & s = *work[pd];
             s.id = pd;

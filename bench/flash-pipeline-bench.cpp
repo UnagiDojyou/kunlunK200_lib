@@ -30,6 +30,8 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char **argv){
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+
  if(argc<7)return 2;
  int pd=atoi(argv[1]),d=atoi(argv[2]),s=atoi(argv[3]),m=atoi(argv[4]),hk=atoi(argv[5]),h=atoi(argv[6]),pattern=argc>7?atoi(argv[7]):0,batch=argc>8?atoi(argv[8]):1;
  void *reserved_l3=nullptr;if(auto hold=getenv("KUNLUN_FLASH_DECODE_BENCH_RESERVE_L3_MB")){int mb=atoi(hold);if(mb<1||mb>14)return 2;check(xpu_set_device(pd));check(xpu_malloc(&reserved_l3,(size_t)mb*1024*1024,XPU_MEM_L3));}

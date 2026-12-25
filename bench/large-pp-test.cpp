@@ -94,7 +94,9 @@ static void kv_test(int pd,int source_bytes,int index_bytes) {
  before=kv_max_statistics(pd);run();after=kv_max_statistics(pd);require(after.fallback_poison>before.fallback_poison);out.download();for(int h=0;h<32;++h)for(int x=0;x<64;++x)require(std::isfinite(out.get(x,h)));
  printf("LARGE_KV pd=%d rows=513 source_bytes=%d index_bytes=%d shuffled=1 copy_bitwise=1 verify_mismatch=0 poisoned_then_repaired_fallback=pass\n",pd,source_bytes,index_bytes);
 }
-int main(int argc,char **argv){try{
+int main(int argc,char **argv){
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+try{
  setvbuf(stdout,nullptr,_IONBF,0);int pd=argc>1?std::stoi(argv[1]):0;require(pd==0||pd==1);
  if(argc>2){flash_test(pd,64,8,64,8,2,false,false);puts("SMALL_PASS");return 0;}
  flash_test(pd,64,8,64,8,2,false,false);

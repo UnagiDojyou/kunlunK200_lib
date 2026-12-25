@@ -30,6 +30,8 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char **argv){
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+
  int pd=argc>1?atoi(argv[1]):0,d=argc>2?atoi(argv[2]):64,s=argc>3?atoi(argv[3]):2048,hk=argc>4?atoi(argv[4]):4,h=32,capacity=s+256,features=d*hk;
  auto qp=dense(d,1,h,1),kp=dense(d,s,hk,1,InputType::f16);kp.nb[1]=features*2;kp.nb[2]=d*2;kp.nb[3]=features*s*2;
  auto yp=dense(d,h,1,1);Tensor q(pd,qp),y(pd,yp),gold(pd,yp),mask(pd,dense(s,1,1,1));Buffer k(pd,features*capacity*2),v(pd,features*capacity*2);

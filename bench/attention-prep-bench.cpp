@@ -29,6 +29,8 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char**argv){
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+
  if(argc!=13){fprintf(stderr,"usage: %s pd op D S M HK HQ B-bytes pattern gap batches layout\n",argv[0]);return 2;}int pd=atoi(argv[1]),op=atoi(argv[2]),d=atoi(argv[3]),s=atoi(argv[4]),m=atoi(argv[5]),hk=atoi(argv[6]),hq=atoi(argv[7]),xb=atoi(argv[8]),pattern=atoi(argv[9]),gap=atoi(argv[10]),batch=atoi(argv[11]),layout=atoi(argv[12]);
  int k=op?s:d,n=op?d:s;auto bt=xb==2?InputType::f16:InputType::f32;
  auto al=dense(k,n,hk,1,InputType::f16,gap);if(op){al.nb[1]=(k+(layout==2?17:0))*2+gap;al.nb[2]=al.nb[1]*n;al.nb[3]=al.nb[2]*hk;}else if(layout){al.nb[2]=k*2;al.nb[1]=k*hk*2+gap;al.nb[3]=al.nb[1]*n;}

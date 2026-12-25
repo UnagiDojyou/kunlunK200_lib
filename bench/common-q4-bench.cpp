@@ -11,7 +11,8 @@ using Clock=std::chrono::steady_clock;
 static double ms(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
 int main(int argc,char ** argv){
     // PP W8 has a separate LLM validation path and no diagnostic activation view.
-    setenv("KUNLUN_PP_W8","0",1);
+    auto config = kunlun::default_weights();
+    config.pp_w8 = false;
     require(argc==9);int pd=std::stoi(argv[1]),k=std::stoi(argv[2]),n=std::stoi(argv[3]),m=std::stoi(argv[4]);
     bool f16=std::string(argv[5])=="f16";int pattern=std::stoi(argv[6]),trials=std::stoi(argv[7]);std::string mode=argv[8];
     require(mode=="common");
@@ -29,7 +30,7 @@ int main(int argc,char ** argv){
     kunlun::select(pd);kunlun::check(kunlun::copy(dx.data(),f16?(const void*)hx.data():x.data(),dx.size(),kunlun::host_to_device));kunlun::check(kunlun::wait());
     std::vector<float> poison(dy.size()/4,-1234567.f);kunlun::check(kunlun::copy(dy.data(),poison.data(),dy.size(),kunlun::host_to_device));
     float * out=(float*)dy.data()+64;
-    auto setup=Clock::now();kunlun::CommonQ4Weight weight(pd,k,n);weight.upload(raw.data(),raw.size());double setup_ms=ms(setup);
+    auto setup=Clock::now();kunlun::CommonQ4Weight weight(pd,kunlun::Q4Plan(config,k,n,nullptr));weight.upload(raw.data(),raw.size());double setup_ms=ms(setup);
     kunlun::CommonQ4Workspace workspace;
     auto invoke=[&](){kunlun::common_q4_matmul(workspace,pd,out,weight,dx.data(),m,f16?kunlun::InputType::f16:kunlun::InputType::f32);};
     setenv("K200_PROFILE_PHASE","warmup",1);

@@ -3,7 +3,7 @@ bool common_q4_tp_submit_pair_glu(CommonQ4Workspace & work,int id,void * y,size_
     std::lock_guard<std::recursive_mutex> lock(mutex);
     auto & s=*work.impl_;
     const auto a=w0.info(), b=w1.info();
-    const char * sum_mode=std::getenv("KUNLUN_Q4_PAIR_SUM_FAST");
+    const char * sum_mode=execution_option("KUNLUN_Q4_PAIR_SUM_FAST");
     if ((sum_mode && std::strcmp(sum_mode,"1")) || y_bytes<5504*sizeof(float) ||
         a.k!=4096 || a.n!=5504 || a.np!=5632 || b.k!=4096 || b.n!=5504 || b.np!=5632) return false;
     s.tp_mode=true;

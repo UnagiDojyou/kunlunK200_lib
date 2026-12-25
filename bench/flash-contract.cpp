@@ -29,6 +29,8 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(){
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+
  Flash4Layout p{};p.q=dense(64,33,8,2);p.k=dense(64,288,2,1,InputType::f16);p.v=p.k;p.y=dense(64,8,33,2);p.mask=dense(288,33,2,1);p.has_mask=true;p.scale=.125f;
  require(!*flash_attention_reason(p));int rejected=0;
  auto test=[&](Flash4Layout bad){require(*flash_attention_reason(bad));++rejected;};

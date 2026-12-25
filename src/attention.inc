@@ -49,7 +49,7 @@ const void *attention_pack(Kernel::Impl &parent,Kernel::Impl *Kernel::Impl::*mem
     auto dense=attention_dense(layout);size_t size=tensor4_count(dense)*4;
     auto &state=attention_program(parent,member,id);
     if(state.scratch_size<size){release(id,state.scratch,state.scratch_size);state.scratch=allocate(id,size);state.scratch_size=size;require(state.scratch);}
-    const char *mode=std::getenv("KUNLUN_ATTENTION_PACK");
+    const char *mode=execution_option("KUNLUN_ATTENTION_PACK");
     if(mode && !std::strcmp(mode,"cl")) {
         auto cfg=attention_config(dense,layout);cfg.round_b=round;
         attention_launch(state,id,"kunlun-attention-pack",cfg,{state.scratch,x});
@@ -85,7 +85,7 @@ bool attention_sdnn_shape(const Matmul4Layout &p) {
 }
 const void *attention_half(Kernel::Impl &parent,Kernel::Impl *Kernel::Impl::*member,int id,const void *x,Tensor4Layout &layout,bool defer=false) {
     auto &state=attention_program(parent,member,id);size_t count=tensor4_count(layout),bytes=count*2;
-    bool prep_trace=std::getenv("KUNLUN_ATTENTION_PREP_TRACE")!=nullptr;
+    bool prep_trace=execution_option("KUNLUN_ATTENTION_PREP_TRACE")!=nullptr;
     std::chrono::steady_clock::time_point tick;if(prep_trace)tick=std::chrono::steady_clock::now();
     bool dense=true;int stride=tensor4_bytes(layout);
     for(int d=0;d<4;++d){if(layout.ne[d]>1 && layout.nb[d]!=stride)dense=false;stride*=layout.ne[d];}
@@ -139,26 +139,26 @@ bool attention_matmul(Kernel &kernel,int id,void *y,size_t yb,const void *a,size
     std::lock_guard<std::recursive_mutex> lock(mutex);
     if(*attention_matmul_reason(p) || id<0 || id>1 || (kernel.impl_->id!=-1 && kernel.impl_->id!=id))return false;
     if(!tensor4_pointer(y,yb,p.y) || !tensor4_pointer(a,ab,p.a) || !tensor4_pointer(b,bb,p.b) || tensor4_overlap(y,p.y,a,p.a) || tensor4_overlap(y,p.y,b,p.b))return false;
-    bool timing=std::getenv("KUNLUN_ATTENTION_TIMING")!=nullptr;
+    bool timing=execution_option("KUNLUN_ATTENTION_TIMING")!=nullptr;
     std::chrono::steady_clock::time_point begin,core_begin;
     if(timing)begin=std::chrono::steady_clock::now();
-    const char *mode=std::getenv("KUNLUN_ATTENTION_MATMUL");
+    const char *mode=execution_option("KUNLUN_ATTENTION_MATMUL");
     // The measured long-context GQA KQ GEMV is faster on CL; KQV stays on SDNN.
     bool force_sdnn=mode && !std::strcmp(mode,"sdnn");
     bool slow_kq=!force_sdnn && p.b.ne[1]==1 && p.a.ne[0]==64 && p.a.ne[1]>=1024 && p.a.ne[2]<p.b.ne[2];
     if((!mode || force_sdnn || !std::strcmp(mode,"auto")) && !slow_kq && attention_sdnn_shape(p) && (((uintptr_t)y|(uintptr_t)a|(uintptr_t)b)&31)==0) {
-        bool prep_trace=std::getenv("KUNLUN_ATTENTION_PREP_TRACE")!=nullptr;
+        bool prep_trace=execution_option("KUNLUN_ATTENTION_PREP_TRACE")!=nullptr;
         std::chrono::steady_clock::time_point trace_tick;if(prep_trace)trace_tick=std::chrono::steady_clock::now();
         auto trace=[&](const char *label){if(prep_trace){auto now=std::chrono::steady_clock::now();std::fprintf(stderr,"PREP_STAGE stage=%s ms=%.6f\n",label,std::chrono::duration<double,std::milli>(now-trace_tick).count());trace_tick=now;}};
         auto &state=attention_program(*kernel.impl_,&Kernel::Impl::attention_sd,id);
         size_t range_bytes=(((size_t)(p.b.ne[1]+31)/32*p.b.ne[2]*p.b.ne[3]*32+255)&~size_t(255))+256;
         if(state.correction_size<range_bytes){release(id,state.correction,state.correction_size);state.correction=allocate(id,range_bytes);state.correction_size=range_bytes;require(state.correction);}
-        const char *prep_mode=std::getenv("KUNLUN_ATTENTION_PREP");
+        const char *prep_mode=execution_option("KUNLUN_ATTENTION_PREP");
         // These contexts and custom launches use the default stream. The final
         // preprocessing wait covers cast, gather, A findmax and B range before MAC.
         bool enabled=!prep_mode || !std::strcmp(prep_mode,"auto") || !std::strcmp(prep_mode,"dma");
         bool pipe=enabled;
-        const char *pipeline=std::getenv("KUNLUN_ATTENTION_PREP_PIPELINE");if(pipeline && !std::strcmp(pipeline,"0"))pipe=false;
+        const char *pipeline=execution_option("KUNLUN_ATTENTION_PREP_PIPELINE");if(pipeline && !std::strcmp(pipeline,"0"))pipe=false;
         // Interleaved query rows need many small DMA requests: keep their CL range.
         bool dma=enabled && (p.b.ne[1]==1 || p.b.nb[1]==p.b.ne[0]*tensor4_bytes(p.b) || (prep_mode && !std::strcmp(prep_mode,"dma")));
         for(int d=1;d<4;++d)if(p.b.ne[d]>1 && p.b.nb[d]%32)dma=false;
@@ -182,7 +182,7 @@ bool attention_matmul(Kernel &kernel,int id,void *y,size_t yb,const void *a,size
             auto range_config=attention_config(p.b,p.b);
             attention_launch(range,id,"kunlun-attention-range",range_config,{state.correction,b});check(xpu_wait());
         }
-        if(std::getenv("KUNLUN_ATTENTION_PREP_VERIFY")){
+        if(execution_option("KUNLUN_ATTENTION_PREP_VERIFY")){
             std::vector<unsigned char> original(tensor4_span(p.b)),packed(tensor4_span(pb)),left(tensor4_span(pa));
             size_t tasks=(size_t)(p.b.ne[1]+31)/32*p.b.ne[2]*p.b.ne[3];std::vector<float> scales(tasks*8),am(8);
             check(xpu_memcpy(original.data(),b,original.size(),XPU_DEVICE_TO_HOST));check(xpu_memcpy(packed.data(),half,packed.size(),XPU_DEVICE_TO_HOST));
@@ -241,7 +241,7 @@ bool attention_softmax(Kernel &kernel,int id,void *y,size_t yb,const void *x,siz
     cfg.type_b=p.has_mask && p.mask.type==InputType::f16?1:0;cfg.round_b=p.y.type==InputType::f16?1:0;
     // A complete row and the conversion tile fit the checked KL1 local stack.
     // Longer rows retain the original F32 streaming implementation.
-    const char *mode=std::getenv("KUNLUN_ATTENTION_SOFTMAX");
+    const char *mode=execution_option("KUNLUN_ATTENTION_SOFTMAX");
     bool fast=p.x.ne[0]<=3072 && (!mode || std::strcmp(mode,"legacy"));
     bool typed=!fast && (p.x.type==InputType::f16 || p.y.type==InputType::f16);
     auto &state=attention_program(*kernel.impl_,fast?&Kernel::Impl::attention_sm_fast:(typed?&Kernel::Impl::attention_sm_typed:&Kernel::Impl::attention_sm),id);

@@ -30,6 +30,8 @@ static void decode(const unsigned char *b, float *weights) {
     }
 }
 int main(int argc, char **argv) {
+    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+
     using namespace kunlun;
     require(argc == 6);
     int k = std::atoi(argv[3]), n = std::atoi(argv[4]), pd = std::atoi(argv[5]);
