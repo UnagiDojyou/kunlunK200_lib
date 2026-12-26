@@ -1,4 +1,3 @@
-#include "experiment.h"
 #include <kunlun/k200.h>
 #include <xpu/runtime.h>
 #include <algorithm>
@@ -31,7 +30,7 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char **argv){
-    kunlun::OptionScope sweep(k200_experiment);
+    kunlun::OptionScope sweep;
 
  if(argc<7)return 2;
  int pd=atoi(argv[1]),d=atoi(argv[2]),s=atoi(argv[3]),m=atoi(argv[4]),hk=atoi(argv[5]),h=atoi(argv[6]),pattern=argc>7?atoi(argv[7]):0,batch=argc>8?atoi(argv[8]):1;
@@ -68,12 +67,12 @@ int main(int argc,char **argv){
  std::vector<double> times[2];std::vector<unsigned char> reference;
  for(int trial=-8;trial<48;++trial){
   int mode=(trial+8)%4;mode=(mode==0||mode==3)?0:1;
-  setenv("K200_TEST_FLASH_KV_DMA",mode?candidate:"legacy",1);
+  kunlun::OptionScope::set(kunlun::ExecutionOption::flash_kv_dma, mode?candidate:"legacy");
   auto t=std::chrono::steady_clock::now();run();double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
   if(trial>=0)times[mode].push_back(ms);
   y.download();if(reference.empty())reference=y.raw;else require(y.raw==reference);
  }
  y.download();require(y.raw==reference);
- for(int mode=0;mode<2;++mode){std::sort(times[mode].begin(),times[mode].end());double sum=0;for(double x:times[mode])sum+=x;printf("KV_DMA_API pd=%d D=%d S=%d M=%d HK=%d H=%d mode=%s buffer=%s median_ms=%.9f min_ms=%.9f mean_ms=%.9f count=%zu exact=1\n",pd,d,s,m,hk,h,mode?candidate:"legacy",getenv("K200_TEST_FLASH_PIPELINE_BUFFER")?getenv("K200_TEST_FLASH_PIPELINE_BUFFER"):"auto",times[mode][times[mode].size()/2],times[mode][0],sum/times[mode].size(),times[mode].size());}
+ for(int mode=0;mode<2;++mode){std::sort(times[mode].begin(),times[mode].end());double sum=0;for(double x:times[mode])sum+=x;printf("KV_DMA_API pd=%d D=%d S=%d M=%d HK=%d H=%d mode=%s buffer=%s median_ms=%.9f min_ms=%.9f mean_ms=%.9f count=%zu exact=1\n",pd,d,s,m,hk,h,mode?candidate:"legacy","auto",times[mode][times[mode].size()/2],times[mode][0],sum/times[mode].size(),times[mode].size());}
  return 0;
 }

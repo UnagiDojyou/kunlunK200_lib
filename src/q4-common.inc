@@ -995,8 +995,7 @@ bool common_wo_option(ExecutionOption name, bool default_value=false) {
 }
 bool common_tp_wo_gemv_enabled() {
     return common_wo_option(kunlun::ExecutionOption::q4_mac_dma,true) &&
-        common_wo_option(kunlun::ExecutionOption::q4_nmajor,true) &&
-        common_wo_option(kunlun::ExecutionOption::q4_dma_addr32,true);
+        common_wo_option(kunlun::ExecutionOption::q4_nmajor,true);
 }
 bool common_tp_fast(const CommonQ4Workspace::Impl & s,const CommonQ4Info & a) {
     return s.tp_mode && a.k==5504 && a.kp==5632 && a.n==4096 && a.np==4096;
@@ -1031,8 +1030,6 @@ bool common_stream_enabled(CommonQ4Workspace::Impl & s,const CommonQ4Info & a) {
     s.mac_shape_logged=true;return false;
 }
 bool common_addr32_enabled(const CommonQ4Info & a, bool row=false) {
-    const char * mode=kunlun_default_on(kunlun::ExecutionOption::q4_dma_addr32);
-    if(!mode || std::strcmp(mode,"1"))return false;
     if(row)return true;
     if(a.k!=a.kp || a.n!=a.np)return false;
     return (a.k==4096 && (a.n==4096 || a.n==11008)) ||
@@ -1041,8 +1038,6 @@ bool common_addr32_enabled(const CommonQ4Info & a, bool row=false) {
            (a.k==5632 && a.n==2048);
 }
 bool common_fast_sum_enabled(const CommonQ4Info & a, bool row=false) {
-    const char * mode=kunlun::execution_option(kunlun::ExecutionOption::q4_gemv_sum_fast);
-    if(mode && std::strcmp(mode,"1"))return false;
     if(row)return true;
     if(a.k!=a.kp || a.n!=a.np)return false;
     return (a.k==4096 && (a.n==4096 || a.n==11008)) || (a.k==11008 && a.n==4096) ||
@@ -1128,7 +1123,7 @@ bool common_gemv(CommonQ4Workspace::Impl & s, void * y, const CommonQ4Info & a, 
     if(addr32 && !s.programs[gemv_program].fn)std::fprintf(stderr,"Kunlun Q4 DMA address32 PD%d: %s K=%d N=%d ABI=1 fence/order unchanged\n",s.id,gemv_name,a.k,a.n);
     if(nmajor && !s.programs[gemv_program].fn)std::fprintf(stderr,"Kunlun Q4 N-major PD%d: shape-selected, ABI=1, unchanged partial order\n",s.id);
     if(stream && !nmajor && !s.programs[gemv_program].fn)std::fprintf(stderr,"Kunlun Q4 MAC/DMA stream PD%d: ABI=1 K=%d N=%d resident_L1D<=524288; original MAC order\n",s.id,a.k,a.n);
-    const bool wo_fast_sum=wo && common_wo_option(kunlun::ExecutionOption::q4_gemv_sum_fast,true);
+    const bool wo_fast_sum=wo;
     const bool fast_sum=wo_fast_sum || (stream && common_fast_sum_enabled(a,common_row_dispatch(s,a)));
     auto & sum=common_program(s,fast_sum?23:4,fast_sum?"kunlun-common-sum-fast":"kunlun-common-sum");
     auto finish=[&,y,partial,scales,k,n,batch,first,mode]() {

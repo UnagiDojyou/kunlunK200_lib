@@ -11,8 +11,7 @@ int main(int argc,char **argv) {
     int pd=argc>1?std::atoi(argv[1]):0,width=argc>2?std::atoi(argv[2]):4096,rows=argc>3?std::atoi(argv[3]):1;
     kunlun::require(pd>=0 && pd<2 && width>=256 && width<=16384 && width%32==0 && rows>0 && rows<=32);
     int count=width*rows;float epsilon=1e-5f;
-    const char *mode=std::getenv("K200_TEST_RMS_NORM");bool legacy=mode && std::strcmp(mode,"legacy")==0;
-    double tolerance=legacy?1e-4:1e-5;
+    double tolerance=1e-5;
     std::vector<float>input(count),actual(count),gold(count);kunlun::Buffer x(pd,count*4),y(pd,count*4);kunlun::Kernel kernel;
     double max_abs=0,max_rel=0,error=0,energy=0;
     for(int pattern=0;pattern<4;++pattern) {
@@ -33,7 +32,7 @@ int main(int argc,char **argv) {
             }
         }
     }
-    if(error/std::max(energy,1e-30)>(legacy?1e-8:1e-10))return 1;
+    if(error/std::max(energy,1e-30)>(1e-10))return 1;
     for(int j=0;j<count;++j)input[j]=std::sin(j*.017f);
     kunlun::check(kunlun::copy(x.data(),input.data(),count*4,kunlun::host_to_device));kunlun::check(kunlun::wait());
     auto run=[&]{kunlun::elementwise(kernel,pd,y.data(),x.data(),x.data(),count,width,count,kunlun::ElementwiseOp::rms_norm,epsilon);};

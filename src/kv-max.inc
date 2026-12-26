@@ -88,9 +88,9 @@ static bool kv_row_inputs_fit(const SetRowsLayout & p, size_t source_bytes, size
 }
 
 static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const void *src,size_t sb,const void *indices,size_t ib,
-                                 const SetRowsLayout &p,const int64_t *targets,size_t count,KVRowsPending *pending){
+                                 const SetRowsLayout &p,const int64_t *targets,size_t count,KVRowsPending *pending,bool indices_in_order){
  std::lock_guard<std::recursive_mutex>lock(mutex);auto *r=kv_find(id,dst,db);
- if(!r||r->data!=dst||db!=r->bytes||p.cache_features||p.dim2!=1||p.dim3!=1||p.width!=r->features||p.destination_rows!=r->rows||p.destination_stride[0]!=r->features*2||p.source_stride[0]!=p.source_bytes||p.index_stride[0]!=p.index_bytes||p.index_extent[0]!=1||p.index_extent[1]!=1||count!=(size_t)p.rows||(p.rows>256&&(!large_pp_enabled()||p.rows>1024)))return false;
+ if(!r||r->data!=dst||db!=r->bytes||p.cache_features||p.dim2!=1||p.dim3!=1||p.width!=r->features||p.destination_rows!=r->rows||p.destination_stride[0]!=r->features*2||p.source_stride[0]!=p.source_bytes||p.index_stride[0]!=p.index_bytes||p.index_extent[0]!=1||p.index_extent[1]!=1||count!=(size_t)p.rows||p.rows>1024)return false;
  uintptr_t da=(uintptr_t)dst,sa=(uintptr_t)src,ia=(uintptr_t)indices;
  if(da+db<da||sa+sb<sa||ia+ib<ia||(da<sa+sb&&sa<da+db)||(da<ia+ib&&ia<da+db))return false;
  require(src&&indices&&targets&&count>0&&(uintptr_t)dst%2==0&&(p.source_bytes==2||p.source_bytes==4)&&(p.index_bytes==4||p.index_bytes==8));
@@ -100,7 +100,8 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
   if(!std::is_sorted(targets,targets+count)){std::vector<int64_t>sorted(targets,targets+count);std::sort(sorted.begin(),sorted.end());if(std::adjacent_find(sorted.begin(),sorted.end())!=sorted.end())return false;}
   else if(std::adjacent_find(targets,targets+count)!=targets+count)return false;
  }
- if(p.rows>=8&&p.source_bytes==4&&
+ // A sorted target set alone cannot establish device scatter order.
+ if(indices_in_order&&p.rows>=8&&p.source_bytes==4&&
     p.source_stride[1]==p.width*4&&p.destination_stride[0]==p.width*2&&
     targets[0]>=0&&targets[count-1]<r->rows){
   bool contig=true;
@@ -146,14 +147,12 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
   }
   return true;
  }
- const char *prefill=kunlun::execution_option(kunlun::ExecutionOption::flash_kv_max_prefill);
  const bool tp_rows=pending&&kv_mode()==1&&r->features==2048;
- bool pp_max=(prefill&&!std::strcmp(prefill,"fused"))||tp_rows;
  const bool fast_prefill=tp_rows&&p.rows==128&&p.source_bytes==4&&
      p.source_stride[1]==8192&&((da|sa)&31)==0;
  bool fused=kv_mode()==2||(kv_mode()==1&&r->rows>=kv_min_s(r->features));
  bool tg_max=p.rows==1&&(tp_rows||kv_mode()==2||(r->last_s>=kv_min_s(r->features)&&(r->all_finite||r->global_valid)));
- bool update_max=tg_max||(p.rows>1&&pp_max);
+ bool update_max=tg_max||(p.rows>1&&tp_rows);
  if(!fused){kv_max_mark_rows(id,dst,targets,count);struct Guard{bool saved;Guard():saved(kv_rows_notice_suppressed){kv_rows_notice_suppressed=true;}~Guard(){kv_rows_notice_suppressed=saved;}}guard;require(set_rows_f16_impl(kernel,id,dst,db,src,sb,indices,ib,p,pending));return true;}
  // Same source/indices/layout contract as the original writer, with unique targets
  // validated by the backend. Maximum is computed from the stored rounded F16.
@@ -172,7 +171,7 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
   r->global_valid=false;
  }
  for(size_t i=0;i<count;++i)r->zero[targets[i]]=0;
- int cfg[128]={};std::memcpy(cfg,&p,sizeof(p));cfg[23]=p.rows==1?(tg_max?0:-1):(pp_max?1:0);
+ int cfg[128]={};std::memcpy(cfg,&p,sizeof(p));cfg[23]=p.rows==1?(tg_max?0:-1):(tp_rows?1:0);
  const bool reuse=pending&&kv_mode()==1&&r->features==2048;
  if(!reuse||!e.writer_config_ready||std::memcmp(e.writer_config,cfg,sizeof(e.writer_config))!=0){
   KVDiag diag{"writer-config-upload",id,sizeof(cfg)};
@@ -207,11 +206,20 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
 
 bool kv_max_set_rows(Kernel &kernel,int id,void *dst,size_t db,const void *src,size_t sb,const void *indices,size_t ib,
                      const SetRowsLayout &p,const int64_t *targets,size_t count){
+ return kv_max_set_rows(kernel,id,dst,db,src,sb,indices,ib,p,targets,count,false);
+}
+
+bool kv_max_set_rows(Kernel &kernel,int id,void *dst,size_t db,const void *src,size_t sb,const void *indices,size_t ib,
+                     const SetRowsLayout &p,const int64_t *targets,size_t count,bool indices_in_order){
  if(!kv_row_inputs_fit(p,sb,ib))return false;
- return kv_max_set_rows_impl(kernel,id,dst,db,src,sb,indices,ib,p,targets,count,nullptr);
+ return kv_max_set_rows_impl(kernel,id,dst,db,src,sb,indices,ib,p,targets,count,nullptr,indices_in_order);
 }
 
 bool kv_set_rows_pair(const KVRowUpdate (&jobs)[2],const int64_t *targets,size_t count){
+ return kv_set_rows_pair(jobs,targets,count,false);
+}
+
+bool kv_set_rows_pair(const KVRowUpdate (&jobs)[2],const int64_t *targets,size_t count,bool indices_in_order){
  std::lock_guard<std::recursive_mutex>lock(mutex);
  if(!targets || !count || count>512 || jobs[0].kernel==jobs[1].kernel ||
     jobs[0].layout.destination_rows!=jobs[1].layout.destination_rows ||
@@ -225,7 +233,7 @@ bool kv_set_rows_pair(const KVRowUpdate (&jobs)[2],const int64_t *targets,size_t
  bool ok=true;
  for(int d=0;d<2;++d){
   const auto & j=jobs[d];
-  if(!kv_max_set_rows_impl(*j.kernel,d,j.dst,j.dst_bytes,j.src,j.src_bytes,j.indices,j.index_bytes,j.layout,targets,count,&pending[d]))
+  if(!kv_max_set_rows_impl(*j.kernel,d,j.dst,j.dst_bytes,j.src,j.src_bytes,j.indices,j.index_bytes,j.layout,targets,count,&pending[d],indices_in_order))
    set_rows_f16_impl(*j.kernel,d,j.dst,j.dst_bytes,j.src,j.src_bytes,j.indices,j.index_bytes,j.layout,&pending[d]);
   if(pending[d].launch_error){ok=false;break;}
  }

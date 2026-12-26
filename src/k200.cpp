@@ -44,11 +44,25 @@ const WeightConfig & default_weights() {
     return config;
 }
 
-static thread_local OptionReader option_reader = nullptr;
-OptionScope::OptionScope(OptionReader read) : previous_(option_reader) { option_reader = read; }
-OptionScope::~OptionScope() { option_reader = previous_; }
+static thread_local OptionScope * experiment = nullptr;
+OptionScope::OptionScope(const char * (*phase)()) : previous_(experiment), phase_(phase) {
+    experiment = this;
+}
+OptionScope::~OptionScope() { experiment = previous_; }
+
+void OptionScope::set(ExecutionOption key, const char * value) {
+    if (!experiment || key == ExecutionOption::profile_phase)
+        throw std::logic_error("invalid numerical test scope or option");
+    if (value) experiment->values_[key] = value;
+    else experiment->values_.erase(key);
+}
+
 const char * execution_option(ExecutionOption key) {
-    return option_reader ? option_reader(key) : nullptr;
+    if (!experiment) return nullptr;
+    if (key == ExecutionOption::profile_phase)
+        return experiment->phase_ ? experiment->phase_() : nullptr;
+    auto it = experiment->values_.find(key);
+    return it == experiment->values_.end() ? nullptr : it->second.c_str();
 }
 
 static thread_local const WeightConfig * active_weights = nullptr;
@@ -368,10 +382,8 @@ int elementwise_impl(Kernel & kernel, int id, void * y, const void * a, const vo
     if (op == 3 || op == 5) require(std::isfinite(parameter) && parameter > 0);
     require(kernel.impl_->id == -1 || kernel.impl_->id == id);
     kernel.impl_->id=id;
-    const char * rms_mode=kunlun::execution_option(kunlun::ExecutionOption::rms_norm);
     if (op == 3 && width >= 256 && width <= 16384 && width%32 == 0 && n%width == 0 && n/width <= 32 && std::isfinite(parameter) && parameter > 0 &&
-        !(rms_mode && std::strcmp(rms_mode,"legacy") == 0) &&
-        ((width >= 512 && n/width <= 16) || (rms_mode && std::strcmp(rms_mode,"parallel") == 0))) {
+        width >= 512 && n/width <= 16) {
         return rms_norm_impl(kernel,id,y,a,width,n/width,parameter,defer,options);
     }
     const char * broadcast_mode=kunlun::execution_option(kunlun::ExecutionOption::broadcast_vector);
@@ -629,8 +641,7 @@ bool set_rows_f16_impl(Kernel & kernel, int id, void * dst, size_t dst_bytes,
         require(p.source_stride[1] == p.source_bytes && p.index_stride[0] == p.index_bytes && p.destination_stride[0] == 2);
     } else require(p.cache_tokens == 0 && p.cache_stride == 0);
     require(kernel.impl_->id == -1 || kernel.impl_->id == id); kernel.impl_->id=id;
-    const char *flash_kv=kunlun::execution_option(kunlun::ExecutionOption::flash_kv);
-    bool parallel=(!flash_kv||!std::strcmp(flash_kv,"1"))&&p.width>1&&p.rows>1&&p.rows<=256&&p.dim2==1&&p.dim3==1&&p.index_extent[0]==1&&p.index_extent[1]==1&&p.index_stride[0]==p.index_bytes&&!p.cache_features;
+    bool parallel=p.width>1&&p.rows>1&&p.rows<=256&&p.dim2==1&&p.dim3==1&&p.index_extent[0]==1&&p.index_extent[1]==1&&p.index_stride[0]==p.index_bytes&&!p.cache_features;
     auto &slot=parallel?kernel.impl_->flash_set_rows:kernel.impl_->set_rows;
     if(!slot)slot=new Kernel::Impl{};
     auto & fn=*slot;
@@ -862,12 +873,6 @@ bool native_q4_matmul(NativeQ4Workspace & workspace, int id, void * y, const voi
     check(xpu_wait()); ++s.accelerated; ++matmuls[id]; return true;
 }
 
-namespace {
-bool large_pp_enabled() {
-    const char *mode=kunlun::execution_option(kunlun::ExecutionOption::large_pp);
-    return !mode || std::strcmp(mode,"0") != 0;
-}
-}
 void row_pair_join(Kernel & kernel,int id,void * y0,void * y1,const void * local,const void * remote,
                    int nl,int nr,int pl,int pr,int main) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -878,12 +883,6 @@ void row_pair_join(Kernel & kernel,int id,void * y0,void * y1,const void * local
     native_launch(fn,{native_arg(y0),native_arg(y1),native_arg(local),native_arg(remote),native_arg(nl),native_arg(nr),native_arg(pl),native_arg(pr),native_arg(main)},8);
     check(xpu_wait());
 }
-// Keep explicit overrides, including 0, and apply the production default when unset.
-static const char * kunlun_default_on(kunlun::ExecutionOption name) {
-    const char * setting = execution_option(name);
-    return setting ? setting : "1";
-}
-
 namespace { void m1_note_kv_invalidation(int id);
 void m1_note_sdnn_clobber(int id); }
 #include "q4-common.inc"

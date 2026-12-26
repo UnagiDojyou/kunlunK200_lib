@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <string>
 
@@ -527,6 +528,8 @@ void kv_max_mark_rows(int device,void *data,const int64_t *rows,size_t count);
 // been copied/validated by the backend. The host target set must match the device
 // indices exactly and contain no duplicates; the kernel independently checks bounds.
 bool kv_max_set_rows(Kernel &,int device,void *dst,size_t dst_bytes,const void *src,size_t src_bytes,const void *indices,size_t index_bytes,const SetRowsLayout &,const int64_t *targets,size_t count);
+// Only certify order when the device indices match targets element by element.
+bool kv_max_set_rows(Kernel &,int device,void *dst,size_t dst_bytes,const void *src,size_t src_bytes,const void *indices,size_t index_bytes,const SetRowsLayout &,const int64_t *targets,size_t count,bool indices_in_order);
 struct KVRowUpdate {
     Kernel * kernel;
     void * dst;
@@ -540,6 +543,8 @@ struct KVRowUpdate {
 // Jobs are PD0 and PD1. Device indices must mirror the same immutable logical input.
 // targets is the sorted set of those indices. Both PDs are complete on success.
 bool kv_set_rows_pair(const KVRowUpdate (&jobs)[2],const int64_t * targets,size_t count);
+// Only certify order when the device indices match targets element by element.
+bool kv_set_rows_pair(const KVRowUpdate (&jobs)[2],const int64_t * targets,size_t count,bool indices_in_order);
 struct KVMaxStatistics {
  size_t seeds=0,fallback_unverified=0;
  size_t lookups=0,hits=0,full_calls=0,verify_calls=0,rebuilds=0,rebuild_rows=0,writer_calls=0,writer_rows=0,invalidations=0,retired=0,metadata_bytes=0,zero_bytes=0,scan_bytes=0,meta_read_bytes=0,verify_mismatches=0;

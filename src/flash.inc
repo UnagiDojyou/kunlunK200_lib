@@ -89,12 +89,12 @@ const char *flash_attention_reason(const Flash4Layout &p){
     for(auto *t:{&p.q,&p.k,&p.v,&p.y})if(*tensor4_reason(*t))return tensor4_reason(*t);
     if(p.k.type!=InputType::f16 || p.v.type!=InputType::f16 || p.y.type!=InputType::f32)return "flash types";
     int d=p.q.ne[0],m=p.q.ne[1],h=p.q.ne[2],b=p.q.ne[3];
-    if((d!=64&&d!=128) || m>(large_pp_enabled()?1024:256) || h>128 || b>16 || p.k.ne[1]%32 || p.k.ne[1]>16384)return "flash dimensions";
+    if((d!=64&&d!=128) || m>1024 || h>128 || b>16 || p.k.ne[1]%32 || p.k.ne[1]>16384)return "flash dimensions";
     if(p.k.ne[0]!=d || p.v.ne[0]!=d || p.k.ne[1]!=p.v.ne[1] || p.k.ne[2]!=p.v.ne[2] || h%p.k.ne[2] || b%p.k.ne[3] || b%p.v.ne[3])return "flash KV broadcast";
     if(p.y.ne[0]!=d || p.y.ne[1]!=h || p.y.ne[2]!=m || p.y.ne[3]!=b)return "flash output";
     if(!std::isfinite(p.scale) || !std::isfinite(p.max_bias) || p.max_bias<0)return "flash scale";
     if(p.has_mask){if(*tensor4_reason(p.mask))return "flash mask layout";if(p.mask.ne[0]!=p.k.ne[1] || p.mask.ne[1]<m || h%p.mask.ne[2] || b%p.mask.ne[3])return "flash mask broadcast";}
-    const int active_m=m>128 && large_pp_enabled()?128:m;
+    const int active_m=m>128?128:m;
     size_t rows=(size_t)active_m*h*b,bytes=rows*(4*std::min(flash_block(p.q.ne[1],p.q.ne[2]/p.k.ne[2]),p.k.ne[1])+8*d+32);
     if((p.q.ne[1]==1?p.q.ne[2]/p.k.ne[2]:std::min(flash_query_tile(),p.q.ne[1]))*std::min(flash_block(p.q.ne[1],p.q.ne[2]/p.k.ne[2]),p.k.ne[1])*2>128*1024)return "flash input SRAM";
     if(bytes>16*1024*1024)return "flash workspace";
@@ -114,7 +114,7 @@ bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,
     if(!kernel.impl_->flash)kernel.impl_->flash=std::make_shared<FlashState>(id);
     auto &s=*std::static_pointer_cast<FlashState>(kernel.impl_->flash);
     if(s.tp_pending || (s.tp_prepared && phase_mode!=2) || (phase_mode==2 && !s.tp_prepared))return false;
-    if(p.q.ne[1]>128 && large_pp_enabled()) {
+    if(p.q.ne[1]>128) {
         if(!s.query_batches++)std::fprintf(stderr,"KUNLUN large PP PD%d: Flash M=%d query_chunk=128 shared_KV=1\n",id,p.q.ne[1]);
         // Slice the query axes only. Mask rows already encode absolute positions.
         // Each existing call completes before its workspace/config is reused.
@@ -185,10 +185,9 @@ bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,
     if(p.has_mask){std::copy(p.mask.nb,p.mask.nb+4,cfg.mask);std::copy(p.mask.ne,p.mask.ne+4,cfg.mask_ne);cfg.mask_type=p.mask.type==InputType::f16;}else for(int d=0;d<4;++d)cfg.mask_ne[d]=1;cfg.tg_group=true;cfg.has_mask=p.has_mask;cfg.scale=p.scale;cfg.max_bias=p.max_bias;
     if(!defer && flash_decode(s,id,y,q,k,v,p.has_mask?mask:nullptr,cfg))return true;
     const char *pipeline_mode=kunlun::execution_option(kunlun::ExecutionOption::flash_pipeline);
-    const char *pipeline_buffer=kunlun::execution_option(kunlun::ExecutionOption::flash_pipeline_buffer);
     const char *pipeline_kq=kunlun::execution_option(kunlun::ExecutionOption::flash_kq),*pipeline_online=kunlun::execution_option(kunlun::ExecutionOption::flash_online);
     bool pipeline_auto=!pipeline_mode||!std::strcmp(pipeline_mode,"auto");
-    bool pipeline_defaults=(!pipeline_kq||!std::strcmp(pipeline_kq,"auto")||!std::strcmp(pipeline_kq,"reuse1024"))&&(!pipeline_online||!std::strcmp(pipeline_online,"auto")||!std::strcmp(pipeline_online,"ordered")||!std::strcmp(pipeline_online,"unroll16")||!std::strcmp(pipeline_online,"simd8"))&&(!pipeline_buffer||!std::strcmp(pipeline_buffer,"auto")||!std::strcmp(pipeline_buffer,"l3"));
+    bool pipeline_defaults=(!pipeline_kq||!std::strcmp(pipeline_kq,"auto")||!std::strcmp(pipeline_kq,"reuse1024"))&&(!pipeline_online||!std::strcmp(pipeline_online,"auto")||!std::strcmp(pipeline_online,"ordered")||!std::strcmp(pipeline_online,"unroll16")||!std::strcmp(pipeline_online,"simd8"));
     // Limit auto to the TG families with measured LLM benefits on both PDs.
     bool pipeline_shape=cfg.m==1&&cfg.h==32&&cfg.b==1&&cfg.block==1024&&cfg.qt==128&&((cfg.d==128&&cfg.hk==32&&cfg.s>1024&&cfg.s<=4352)||(cfg.d==64&&cfg.hk==4&&cfg.s>=8192&&cfg.s<=8448));
     bool pipeline=!defer && ((pipeline_auto&&pipeline_shape&&pipeline_defaults)||(pipeline_mode&&!std::strcmp(pipeline_mode,"on")))&&cfg.s>cfg.block&&!trace;
@@ -199,26 +198,21 @@ bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,
     native_reserve(s.config,id,256);if(s.config_cache.size()!=sizeof(cfg)||std::memcmp(s.config_cache.data(),&cfg,sizeof(cfg))){check(xpu_memcpy(s.config->data(),&cfg,sizeof(cfg),XPU_HOST_TO_DEVICE));check(xpu_wait());s.config_cache.assign((unsigned char*)&cfg,(unsigned char*)&cfg+sizeof(cfg));}
     size_t rows=(size_t)cfg.m*cfg.h*cfg.b,sc=rows*cfg.block*4,pr=0,ou=rows*cfg.d*4,total=sc+pr+2*ou+rows*32;
     if(!s.l3){s.l3=native_l3[id].lock();if(!s.l3){s.l3=std::make_shared<NativeL3>(id);native_l3[id]=s.l3;}}
-    void *workspace=nullptr,*next_score=nullptr,*state_workspace=nullptr;
+    void *workspace=nullptr,*next_score=nullptr;
     bool hbm=false;
-    const char *buffer=kunlun::execution_option(kunlun::ExecutionOption::flash_pipeline_buffer);
-    bool state_hbm=pipeline&&buffer&&!std::strcmp(buffer,"state-hbm")&&2*sc<=16*1024*1024&&!hbm;
-    bool both_l3=pipeline&&!hbm&&total+sc<=16*1024*1024&&(!buffer||std::strcmp(buffer,"hbm"));
-    if(pipeline&&buffer&&!std::strcmp(buffer,"l3")&&!both_l3)pipeline=false;
-    size_t requested=state_hbm?2*sc:total+(both_l3?sc:0);
-    if(!hbm&&s.l3->reserve(requested)){
+    const bool both_l3=pipeline&&total+sc<=16*1024*1024;
+    size_t requested=total+(both_l3?sc:0);
+    if(s.l3->reserve(requested)){
         workspace=s.l3->pointer;
-        if(state_hbm){native_reserve(s.pipeline_score,id,2*ou+rows*32);state_workspace=s.pipeline_score->data();next_score=(char*)workspace+sc;total=2*sc;}
-        else if(both_l3){next_score=(char*)workspace+total;total+=sc;}
+        if(both_l3){next_score=(char*)workspace+total;total+=sc;}
     }else{
         // A failed reserve releases the previous pool. Never retain that pointer.
-        native_reserve(s.hbm,id,total);workspace=s.hbm->data();hbm=true;state_hbm=false;both_l3=false;
-        if(buffer&&!std::strcmp(buffer,"l3"))pipeline=false;
+        native_reserve(s.hbm,id,total);workspace=s.hbm->data();hbm=true;
     }
     if(pipeline&&pipeline_auto&&hbm)pipeline=false;
     if(pipeline&&!next_score){native_reserve(s.pipeline_score,id,sc);next_score=s.pipeline_score->data();}
     s.workspace=total;s.last_l3=!hbm;s.last_block=cfg.block;s.last_qt=cfg.qt;
-    void *score=workspace,*prob=score,*partial=state_workspace?state_workspace:(char*)score+sc,*acc=(char*)partial+ou,*stats=(char*)acc+ou,*cp=s.config->data(),*kp=s.peaks->data(),*qr=s.ranges->data();
+    void *score=workspace,*prob=score,*partial=(char*)score+sc,*acc=(char*)partial+ou,*stats=(char*)acc+ou,*cp=s.config->data(),*kp=s.peaks->data(),*qr=s.ranges->data();
     const char *kq_mode=kunlun::execution_option(kunlun::ExecutionOption::flash_kq);
     int key_tiles=cfg.block/32,partitions=(4+cfg.b*cfg.hk-1)/(cfg.b*cfg.hk);
     if(partitions>key_tiles)partitions=key_tiles;
@@ -298,7 +292,7 @@ bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,
         native_launch(online,{native_arg(y),native_arg(prob),native_arg(acc),native_arg(stats),native_arg(partial),native_arg(score),native_arg(mp),native_arg(qr),native_arg(cp),native_arg(s0),native_arg(count)},16);if(!defer)check(xpu_wait());stage("final");
     }
     if(defer){s.tp_pending=true;s.tp_prepared=false;}
-    if(!s.calls++||trace)std::fprintf(stderr,"KUNLUN Flash PD%d D=%d S=%d M=%d H=%d block=%d workspace=%zu storage=%s kq=%s pipeline=%d second_score=%s calls=%zu\n",id,cfg.d,cfg.s,cfg.m,cfg.h,cfg.block,total,hbm?"HBM":"L3",kq_optimized?"reuse1024":"legacy",pipeline,pipeline?(state_hbm?"state-HBM":(both_l3?"L3":"HBM")):"none",s.calls);
+    if(!s.calls++||trace)std::fprintf(stderr,"KUNLUN Flash PD%d D=%d S=%d M=%d H=%d block=%d workspace=%zu storage=%s kq=%s pipeline=%d second_score=%s calls=%zu\n",id,cfg.d,cfg.s,cfg.m,cfg.h,cfg.block,total,hbm?"HBM":"L3",kq_optimized?"reuse1024":"legacy",pipeline,pipeline?(both_l3?"L3":"HBM"):"none",s.calls);
     return true;
 }
 

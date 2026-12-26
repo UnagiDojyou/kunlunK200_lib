@@ -1,4 +1,3 @@
-#include "experiment.h"
 #include <kunlun/k200.h>
 #include <xpu/runtime.h>
 #include <algorithm>
@@ -31,7 +30,7 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char **argv){
-    kunlun::OptionScope sweep(k200_experiment);
+    kunlun::OptionScope sweep;
 
  if(argc<7)return 2;
  int pd=atoi(argv[1]),d=atoi(argv[2]),s=atoi(argv[3]),m=atoi(argv[4]),hk=atoi(argv[5]),h=atoi(argv[6]),pattern=argc>7?atoi(argv[7]):0,batch=argc>8?atoi(argv[8]):1;
@@ -67,7 +66,7 @@ int main(int argc,char **argv){
   q.put((trial&1)?-7.f:3.f,d-1,m-1,h-1,batch-1);k.put(trial%3?5.f:-11.f,d-1,s-1,hk-1);v.put(trial*.25f,d-1,s-1,hk-1);
   for(int x=0;x<s;++x)mask.put(trial%4==0?-INFINITY:0.f,x,0);
   q.upload();k.upload();v.upload();mask.upload();std::vector<unsigned char> observed;
-  for(int mode=0;mode<2;++mode){setenv("K200_TEST_FLASH_PIPELINE",mode?"on":"off",1);require(flash_attention(kernels[mode],pd,y.ptr(),y.bytes(),q.ptr(),q.bytes(),k.ptr(),k.bytes(),v.ptr(),v.bytes(),mask.ptr(),mask.bytes(),p));y.download();if(mode)require(y.raw==observed);else observed=y.raw;}
+  for(int mode=0;mode<2;++mode){kunlun::OptionScope::set(kunlun::ExecutionOption::flash_pipeline, mode?"on":"off");require(flash_attention(kernels[mode],pd,y.ptr(),y.bytes(),q.ptr(),q.bytes(),k.ptr(),k.bytes(),v.ptr(),v.bytes(),mask.ptr(),mask.bytes(),p));y.download();if(mode)require(y.raw==observed);else observed=y.raw;}
  }
  printf("PIPE_RACE pd=%d D=%d S=%d M=%d HK=%d H=%d trials=16 exact=1\n",pd,d,s,m,hk,h);return 0;
 }

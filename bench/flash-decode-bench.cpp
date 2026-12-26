@@ -1,4 +1,3 @@
-#include "experiment.h"
 #include <kunlun/k200.h>
 #include <xpu/runtime.h>
 #include <algorithm>
@@ -31,7 +30,7 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char **argv){
-    kunlun::OptionScope sweep(k200_experiment);
+    kunlun::OptionScope sweep([]() -> const char * { return std::getenv("K200_TEST_PROFILE_PHASE"); });
 
  if(argc<7)return 2;
  int pd=atoi(argv[1]),d=atoi(argv[2]),s=atoi(argv[3]),m=atoi(argv[4]),hk=atoi(argv[5]),h=atoi(argv[6]),pattern=argc>7?atoi(argv[7]):0,batch=argc>8?atoi(argv[8]):1;
@@ -61,11 +60,15 @@ int main(int argc,char **argv){
  auto qr=q.raw,kr=k.raw,vr=v.raw,mr=mask.raw;q.upload();k.upload();v.upload();mask.upload();y.upload();
  Flash4Layout p{};p.q=qp;p.k=kp;p.v=vp;p.y=out;p.mask=maskp;p.has_mask=true;p.scale=1.f/sqrtf(d);if(pattern==20){p.has_mask=false;memset(&p.mask,0x5a,sizeof(p.mask));}if(pattern==21)p.scale=0;if(pattern==22)p.scale=-p.scale;if(pattern==7||pattern==24||pattern==25)p.max_bias=8;
  if(*flash_attention_reason(p)){printf("REJECT %s\n",flash_attention_reason(p));return 3;}
- std::string mode=getenv("K200_TEST_FLASH_DECODING")?getenv("K200_TEST_FLASH_DECODING"):"auto";Kernel flash,baseline;auto run=[&]{return flash_attention(flash,pd,y.ptr(),y.bytes(),q.ptr(),q.bytes(),k.ptr(),k.bytes(),v.ptr(),v.bytes(),mask.ptr(),mask.bytes(),p);};
+ std::string mode="auto";Kernel flash,baseline;auto run=[&]{return flash_attention(flash,pd,y.ptr(),y.bytes(),q.ptr(),q.bytes(),k.ptr(),k.bytes(),v.ptr(),v.bytes(),mask.ptr(),mask.bytes(),p);};
  std::vector<double>times;for(int rep=0;rep<5;++rep){setenv("K200_TEST_PROFILE_PHASE",rep?"flash.steady":"flash.cold",1);auto t=std::chrono::steady_clock::now();require(run());double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();if(rep)times.push_back(ms);}
  std::sort(times.begin(),times.end());setenv("K200_TEST_PROFILE_PHASE","reference",1);y.download();
  Tensor yo(pd,out);
- auto oldrun=[&]{bool compare_fixed=getenv("K200_TEST_FLASH_DECODING_COMPARE_FIXED");std::string fixed=getenv("K200_TEST_FLASH_DECODING_FIXED_KEYS")?getenv("K200_TEST_FLASH_DECODING_FIXED_KEYS"):"";if(compare_fixed)unsetenv("K200_TEST_FLASH_DECODING_FIXED_KEYS");bool compare_work=getenv("K200_TEST_FLASH_DECODING_COMPARE_WORK");std::string work=getenv("K200_TEST_FLASH_DECODING_WORK")?getenv("K200_TEST_FLASH_DECODING_WORK"):"chunk";if(compare_work)setenv("K200_TEST_FLASH_DECODING_WORK","chunk",1);bool compare_layout=getenv("K200_TEST_FLASH_DECODING_COMPARE_LAYOUT");setenv("K200_TEST_FLASH_DECODING",(compare_layout||compare_work||compare_fixed)?"on":"off",1);if(compare_layout)setenv("K200_TEST_FLASH_DECODING_LAYOUT","chunk",1);require(flash_attention(baseline,pd,yo.ptr(),yo.bytes(),q.ptr(),q.bytes(),k.ptr(),k.bytes(),v.ptr(),v.bytes(),mask.ptr(),mask.bytes(),p));setenv("K200_TEST_FLASH_DECODING",mode.c_str(),1);if(compare_layout)setenv("K200_TEST_FLASH_DECODING_LAYOUT","head",1);if(compare_work)setenv("K200_TEST_FLASH_DECODING_WORK",work.c_str(),1);if(compare_fixed)setenv("K200_TEST_FLASH_DECODING_FIXED_KEYS",fixed.c_str(),1);};
+ auto oldrun=[&]{
+    kunlun::OptionScope::set(kunlun::ExecutionOption::flash_decoding, "off");
+    require(flash_attention(baseline,pd,yo.ptr(),yo.bytes(),q.ptr(),q.bytes(),k.ptr(),k.bytes(),v.ptr(),v.bytes(),mask.ptr(),mask.bytes(),p));
+    kunlun::OptionScope::set(kunlun::ExecutionOption::flash_decoding, mode.c_str());
+ };
  std::vector<double>ot;for(int rep=0;rep<5;++rep){auto t=std::chrono::steady_clock::now();oldrun();if(rep)ot.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count());}std::sort(ot.begin(),ot.end());yo.download();
  int bitdiff=0;for(int b=0;b<batch;++b)for(int j=0;j<h;++j)for(int r=0;r<m;++r)for(int x=0;x<d;++x)bitdiff+=memcmp(y.raw.data()+y.off(x,j,r,b),yo.raw.data()+yo.off(x,j,r,b),4)!=0;
  printf("DECODE_COMPARE mode=%s bitdiff=%d\n",mode.c_str(),bitdiff);

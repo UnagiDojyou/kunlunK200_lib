@@ -1,4 +1,3 @@
-#include "experiment.h"
 #include <kunlun/k200.h>
 #include "native-q4-reference.h"
 #include <chrono>
@@ -17,7 +16,7 @@ static void samples(const char* key,const std::vector<double>& values){
     std::printf("\"%s\":[",key);for(size_t i=0;i<values.size();++i)std::printf("%s%.9f",i?",":"",values[i]);std::printf("]");
 }
 int main(int argc,char**argv){
-    kunlun::OptionScope sweep(k200_experiment);
+    kunlun::OptionScope sweep;
 try{
     ensure(argc==8,"k200-q4-mac-bench PD K N M f32|f16 pattern trials");
     int pd=std::stoi(argv[1]),k=std::stoi(argv[2]),n=std::stoi(argv[3]),m=std::stoi(argv[4]),pattern=std::stoi(argv[6]),trials=std::stoi(argv[7]);
@@ -35,12 +34,12 @@ try{
     std::vector<unsigned char> poison(dy.size(),0xa7);kunlun::check(kunlun::copy(dy.data(),poison.data(),poison.size(),kunlun::host_to_device));kunlun::check(kunlun::wait());
     void* y=(char*)dy.data()+256;kunlun::CommonQ4Weight weight(pd,k,n);weight.upload(raw.data(),raw.size());auto info=weight.info();auto weight_before=download(weight.data(),info.payload_bytes);
     kunlun::CommonQ4Workspace ordinary,prepared;kunlun::CommonQ4ActivationLease lease;
-    setenv("K200_TEST_Q4_MAC_DMA","0",1);kunlun::common_q4_matmul(ordinary,pd,y,weight,dx.data(),m,type);auto gold=download(dy.data(),dy.size());
+    kunlun::OptionScope::set(kunlun::ExecutionOption::q4_mac_dma, "0");kunlun::common_q4_matmul(ordinary,pd,y,weight,dx.data(),m,type);auto gold=download(dy.data(),dy.size());
     bool available=kunlun::common_q4_prepare(prepared,pd,dx.data(),k,m,type,7,lease);
     std::vector<std::vector<unsigned char>> quant;
     if(available)for(size_t i=0;i<lease.chunks();++i){auto c=lease.chunk(i);quant.push_back(download(c.values,m==1?4*info.kp:(size_t)c.padded_rows*info.kp));quant.push_back(download(c.scales,m==1?64:(size_t)c.padded_rows*64));}
     auto invoke=[&](int mode){
-        setenv("K200_TEST_Q4_MAC_DMA",mode&1?"1":"0",1);
+        kunlun::OptionScope::set(kunlun::ExecutionOption::q4_mac_dma, mode&1?"1":"0");
         if(mode<2)kunlun::common_q4_matmul(ordinary,pd,y,weight,dx.data(),m,type);
         else ensure(kunlun::common_q4_matmul_shared(prepared,pd,y,weight,lease,7),"prepared execution refused");
     };
@@ -48,7 +47,7 @@ try{
     for(int mode=0;mode<modes;++mode){for(int i=0;i<3;++i)invoke(mode);ensure(download(dy.data(),dy.size())==gold,"warmup bitwise mismatch");}
     for(int trial=0;trial<trials;++trial)for(int step=0;step<modes;++step){
         int mode=trial%2?modes-1-step:step;
-        setenv("K200_TEST_Q4_MAC_DMA",mode&1?"1":"0",1);
+        kunlun::OptionScope::set(kunlun::ExecutionOption::q4_mac_dma, mode&1?"1":"0");
         auto begin=Clock::now();
         if(mode<2)kunlun::common_q4_matmul(ordinary,pd,y,weight,dx.data(),m,type);
         else ensure(kunlun::common_q4_matmul_shared(prepared,pd,y,weight,lease,7),"prepared execution refused");
@@ -60,7 +59,7 @@ try{
     for(size_t i=0;i<256;++i)ensure(gold[i]==0xa7&&gold[gold.size()-1-i]==0xa7,"output guard");
     auto a=ordinary.mac_statistics(),b=prepared.mac_statistics();auto aw=ordinary.statistics(),bw=prepared.statistics();
     // Invalid modes retain the stable path.
-    setenv("K200_TEST_Q4_MAC_DMA","invalid-test",1);kunlun::common_q4_matmul(ordinary,pd,y,weight,dx.data(),m,type);ensure(download(dy.data(),dy.size())==gold,"invalid mode fallback");
+    kunlun::OptionScope::set(kunlun::ExecutionOption::q4_mac_dma, "invalid-test");kunlun::common_q4_matmul(ordinary,pd,y,weight,dx.data(),m,type);ensure(download(dy.data(),dy.size())==gold,"invalid mode fallback");
     std::printf("MAC_API_RESULT {\"pd\":%d,\"k\":%d,\"n\":%d,\"m\":%d,\"f16\":%s,\"pattern\":%d,\"prepared\":%s,\"bitwise\":true,\"quant_unchanged\":true,\"weight_unchanged\":true,\"uploads\":1,\"baseline_sd\":%zu,\"stream_sd\":%zu,\"shape_fallback\":%zu,\"resident_l1d\":%zu,\"ordinary_hbm\":%zu,\"prepared_hbm\":%zu,\"l3\":%zu,",pd,k,n,m,f16?"true":"false",pattern,available?"true":"false",a.baseline_sd_calls+b.baseline_sd_calls,a.stream_sd_calls+b.stream_sd_calls,a.shape_fallbacks+b.shape_fallbacks,std::max(a.resident_l1d_bytes,b.resident_l1d_bytes),aw.hbm_workspace_bytes,bw.hbm_workspace_bytes,std::max(aw.l3_workspace_bytes,bw.l3_workspace_bytes));
     samples("ordinary0_ms",times[0]);std::printf(",");samples("ordinary1_ms",times[1]);std::printf(",");samples("prepared0_ms",times[2]);std::printf(",");samples("prepared1_ms",times[3]);std::puts("}");
     return 0;

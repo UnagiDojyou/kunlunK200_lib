@@ -20,6 +20,6 @@ A plan owns its layout and size decisions. Reserve the full storage before trans
 
 ## Execution and experiments
 
-Grouped TP uses global quantization. The Wave60, duplex transport, lookahead, attention, RMS, PP and hybrid paths retain their tested defaults and their shape and capacity checks. The W8 scratch target is 8 MiB. The reference prefill copy is controlled by the typed `w8_pp` field. A scoped execution reader supports numerical experiments, independently of weight planning.
+Grouped TP uses global quantization. The Wave60, duplex transport, lookahead, attention, RMS, PP and hybrid paths retain their tested defaults and their shape and capacity checks. The W8 scratch target is 8 MiB. The reference prefill copy is controlled by the typed `w8_pp` field. Numerical tests bind individual C++ values with OptionScope::set inside a thread-local scope. The optional callback supplies the diagnostic phase alone. There is no environment adapter for kernel selection. Flash decoding uses automatic chunking and head layout. KV prefill follows the TP shape check. Q4 address and sum paths follow their shape checks.
 
 Benchmark environment inputs use the `K200_TEST_` prefix. For example, `K200_TEST_LOG_DIR` is the directory for thermal samples and the persistent abort latch. Build inputs `XRE`, `XDNN` and `XTDK_DIR` are unchanged. Use matching headers and binaries when upgrading.

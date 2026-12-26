@@ -15,8 +15,6 @@ bool common_q4_matmul_pair(CommonQ4Workspace & work,int id,void * y0,void * y1,
     const bool row=s.submit_only;
     if(s.pending || s.preparing || s.post_pending || s.crop_pending || s.crop_running)return false;
     auto reject=[&](CommonQ4PairStatus reason=CommonQ4PairStatus::InvalidInput){++s.pair_stats.declined;s.pair_status=reason;return false;};
-    const char *flag=kunlun::execution_option(kunlun::ExecutionOption::q4_gate_up_pair);
-    if(flag && std::strcmp(flag,"auto") && std::strcmp(flag,"1"))return reject(CommonQ4PairStatus::Disabled);
     const int gate=s.tp_pair_glu_gate;
     const bool glu=gate>=0;
     if(id<0 || id>1 || s.id!=id || !y0 || (!glu && !y1) ||
@@ -25,9 +23,8 @@ bool common_q4_matmul_pair(CommonQ4Workspace & work,int id,void * y0,void * y1,
          (row && ((a.k==4096 && a.n==5504 && a.np==5632) || (a.k==2048 && a.n==2816)))))return reject();
     if(l.storage!=s.activation || l.m!=1 || l.type!=InputType::f32 ||
        !lease.matches(id,a.k,1,InputType::f32,generation) || l.chunks.size()!=1)return reject(CommonQ4PairStatus::Lease);
-    for(auto name:{ExecutionOption::q4_mac_dma,ExecutionOption::q4_dma_addr32}){
-        const char *value=execution_option(name);if(value && std::strcmp(value,"1"))return reject(CommonQ4PairStatus::Configuration);
-    }
+    const char * mac = execution_option(ExecutionOption::q4_mac_dma);
+    if (mac && std::strcmp(mac,"1")) return reject(CommonQ4PairStatus::Configuration);
     if(w0.v7_ready || w1.v7_ready || w0.pp_w8_ready || w1.pp_w8_ready)return reject(CommonQ4PairStatus::WeightAbi);
     if(a.k==4096){const char *value=kunlun::execution_option(kunlun::ExecutionOption::q4_nmajor);if(value && std::strcmp(value,"1"))return reject(CommonQ4PairStatus::Configuration);}
     auto expected=common_q4::describe(a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);

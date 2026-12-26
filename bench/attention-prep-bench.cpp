@@ -1,4 +1,3 @@
-#include "experiment.h"
 #include <kunlun/k200.h>
 #include <algorithm>
 #include <chrono>
@@ -30,7 +29,7 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char**argv){
-    kunlun::OptionScope sweep(k200_experiment);
+    kunlun::OptionScope sweep([]() -> const char * { return std::getenv("K200_TEST_PROFILE_PHASE"); });
 
  if(argc!=13){fprintf(stderr,"usage: %s pd op D S M HK HQ B-bytes pattern gap batches layout\n",argv[0]);return 2;}int pd=atoi(argv[1]),op=atoi(argv[2]),d=atoi(argv[3]),s=atoi(argv[4]),m=atoi(argv[5]),hk=atoi(argv[6]),hq=atoi(argv[7]),xb=atoi(argv[8]),pattern=atoi(argv[9]),gap=atoi(argv[10]),batch=atoi(argv[11]),layout=atoi(argv[12]);
  int k=op?s:d,n=op?d:s;auto bt=xb==2?InputType::f16:InputType::f32;
@@ -45,7 +44,7 @@ int main(int argc,char**argv){
  for(const char*mode:{"legacy","auto","dma"}){
   a.raw=ar;b.raw=br;a.upload();b.upload();
   if(std::getenv("K200_TEST_PREP_AUDIT"))setenv("K200_TEST_PROFILE_PHASE",(std::string("warmup.")+mode).c_str(),1);
-  setenv("K200_TEST_ATTENTION_PREP",mode,1);Kernel kernel;auto run=[&]{return attention_matmul(kernel,pd,y.ptr(),y.bytes(),a.ptr(),a.bytes(),b.ptr(),b.bytes(),mm);};require(run());if(std::getenv("K200_TEST_PREP_AUDIT"))setenv("K200_TEST_PROFILE_PHASE",mode,1);std::vector<double>times;
+  kunlun::OptionScope::set(kunlun::ExecutionOption::attention_prep, mode);Kernel kernel;auto run=[&]{return attention_matmul(kernel,pd,y.ptr(),y.bytes(),a.ptr(),a.bytes(),b.ptr(),b.bytes(),mm);};require(run());if(std::getenv("K200_TEST_PREP_AUDIT"))setenv("K200_TEST_PROFILE_PHASE",mode,1);std::vector<double>times;
   for(int t=0;t<7;++t){auto start=std::chrono::steady_clock::now();require(run());times.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());}
   y.download();Error cpu,delta;std::vector<float>value;int changed=0;idx=0;
   for(int ba=0;ba<batch;++ba)for(int h=0;h<hq;++h)for(int j=0;j<m;++j)for(int z=0;z<n;++z){float v=y.get(z,j,h,ba);value.push_back(v);cpu.add(v,ref[idx]);if(!old.empty()){delta.add(v,old[idx]);if(memcmp(&v,&old[idx],4))++changed;}++idx;}
