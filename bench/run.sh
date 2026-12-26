@@ -8,7 +8,7 @@ XRE="${XRE:-/usr/local/xpu-4.33.0}"
 XDNN="${XDNN:?set XDNN to the external KL1 XDNN directory}"
 export PATH="$XRE/bin:$XRE/tools:$PATH"
 export LD_LIBRARY_PATH="$XRE/lib64:$XDNN/so${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-XPU_SMI="${XPU_SMI:-$XRE/bin/xpu_smi}"
+K200_TEST_XPU_SMI="${K200_TEST_XPU_SMI:-$XRE/bin/xpu_smi}"
 PLL="${PLL:-$REPO/clock/k200-pll}"
 
 PROFILE="${1:-}"
@@ -59,7 +59,7 @@ fi
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="$ROOT/out/${PROFILE}-${STAMP}"
 mkdir -p "$OUT"
-"$XPU_SMI" | tee "$OUT/smi_pre.txt" || true
+"$K200_TEST_XPU_SMI" | tee "$OUT/smi_pre.txt" || true
 
 cleanup() {
   if [[ -n "$SET_MHZ" && "$KEEP" -eq 0 ]]; then
@@ -69,7 +69,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 "$ROOT/monitor.py" --smi "$XPU_SMI" --interval 0.25 \
+python3 "$ROOT/monitor.py" --smi "$K200_TEST_XPU_SMI" --interval 0.25 \
   --out "$OUT/smi.csv" --summary "$OUT/smi.summary.txt" &
 MON_PID=$!
 sleep 0.4
@@ -86,6 +86,6 @@ RC=${PIPESTATUS[0]}
 set -e
 kill "$MON_PID" 2>/dev/null || true
 wait "$MON_PID" 2>/dev/null || true
-"$XPU_SMI" | tee "$OUT/smi_post.txt" || true
+"$K200_TEST_XPU_SMI" | tee "$OUT/smi_post.txt" || true
 echo "logdir=$OUT rc=$RC"
 exit "$RC"

@@ -16,30 +16,20 @@ struct DeviceConfig {
     size_t l3_limit = 16ULL << 20;
 };
 const DeviceConfig & device_config(const DeviceConfig * initial = nullptr);
-const char * process_option(const char * name);
 
+enum class WeightProfile { v7, ref, w8, gu, gud };
 struct WeightConfig {
-    bool v7 = true, wave60 = true, wave102 = true, tp_wave60 = true;
-    bool w8_pp = true, pp_w8 = false, pp_w4 = false, ffn_only = false;
-    std::string mode, projections;
-    int min_layer = -1, max_layer = std::numeric_limits<int>::max();
-    double max_nmse = 0.02;
-    static WeightConfig parse(const char * (*read)(const char *));
+    WeightProfile profile = WeightProfile::v7;
+    bool wave60 = true, wave102 = true, tp_wave60 = true;
+    bool w8_pp = true; // Secondary copy for Micro32Bank, independent of the W8 profile.
+    bool allow_w8_fallback = false; // GU/GUD never grow an allocation during upload.
+    bool v7() const { return profile != WeightProfile::ref; }
+    bool pp_w4() const { return profile == WeightProfile::gu || profile == WeightProfile::gud; }
+    bool pp_w8() const { return profile == WeightProfile::w8; }
 };
 const WeightConfig & default_weights();
 
-// Test tools may supply an option source for legacy execution-mode sweeps.
-// Device defaults and Q4 plans do not consult this source.
-using OptionReader = const char * (*)(const char *);
-class OptionScope {
-    OptionReader previous_;
-public:
-    explicit OptionScope(OptionReader read);
-    ~OptionScope();
-    OptionScope(const OptionScope &) = delete;
-    OptionScope & operator=(const OptionScope &) = delete;
-};
-const char * execution_option(const char * name);
+#include "execution-options.inc"
 
 // Bind activation preparation and Q6 allocation to the same model as Q4.
 class WeightScope {
@@ -67,7 +57,7 @@ private:
     size_t size_ = 0;
     Q4Layout layout_ = Q4Layout::micro32;
     bool w8_pp_, allow_w8_;
-    double threshold_;
+    static constexpr double threshold_ = 0.02;
 };
 
 
@@ -284,14 +274,14 @@ private:
 };
 // Contiguous X[M,K], Y[M,N]. M=1..512 uses sequential SDNN GEMV per row.
 // Chunk256 symmetric A8; no host activation readback. Completes under runtime_mutex.
-// EW/L1E aggregation is the default; KUNLUN_Q6_K_LEGACY=1 keeps HBM partials.
+// EW/L1E aggregation is the default. The reference test can select HBM partials.
 // Dedicated typed weight handle prevents interpreting Q4 or raw Q6 bytes as W8.
 void q6_k_matmul(Q6KWorkspace&,int device,void*y,const Q6KWeight&,const void*x,int m=1,InputType type=InputType::f32);
 
 // Byte strides describe a non-overlapping four-dimensional device view.
 struct Tensor4Layout { int ne[4],nb[4];InputType type; };
 // SDNN uses half inputs, symmetric INT16 DMA conversion and visible F32 accumulation/output.
-// KUNLUN_ATTENTION_MATMUL=cl selects the F32 SIMD arithmetic reference; see docs/attention.md.
+// Attention chooses the implementation by shape and layout.
 struct Matmul4Layout { Tensor4Layout a,b,y;bool round_b_to_f16=true; };
 struct Softmax4Layout { Tensor4Layout x,y,mask;bool has_mask=false;float scale=1,max_bias=0; };
 struct Rope4Layout { Tensor4Layout x,y;int n_dims,mode,n_offs;float freq_base,freq_scale,attn_factor; };
@@ -741,7 +731,7 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
 
 // Single-PD prefill workspace. It is bound to one PD, completes before returning,
 // and requires 14 MB of L3 scratch plus the PP W8/W4 or V7 weights described by
-// the layer specs. With KUNLUN_PP_FA enabled, PP W8/W4 layers may allocate a
+// the layer specs. PP W8/W4 layers may allocate a
 // persistent FP16 KV shadow of up to 256 MB; V7-converted layers use the
 // non-persistent attention path. Buffers referenced by the run spec must stay
 // valid until return.

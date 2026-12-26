@@ -28,8 +28,8 @@ struct FlashState {
         std::lock_guard<std::recursive_mutex> lock(mutex);select(id);check(xpu_wait());
         if(pipeline_sd){check(xpu_wait(pipeline_sd));check(xpu_stream_destroy(pipeline_sd));}
         if(pipeline_cl){check(xpu_wait(pipeline_cl));check(xpu_stream_destroy(pipeline_cl));}
-        if(execution_option("KUNLUN_FLASH_PIPELINE_STATS")&&calls)std::fprintf(stderr,"FLASH_PIPELINE_STATS pd=%d calls=%zu pipeline_calls=%zu blocks=%zu\n",id,calls,pipeline_calls,pipeline_blocks);
-        if(query_batches && execution_option("KUNLUN_LARGE_PP_STATS"))std::fprintf(stderr,"LARGE_PP pd=%d flash_batches=%zu query_chunks=%zu\n",id,query_batches,query_chunks);
+        if((kunlun::device_config().trace >= 2)&&calls)std::fprintf(stderr,"FLASH_PIPELINE_STATS pd=%d calls=%zu pipeline_calls=%zu blocks=%zu\n",id,calls,pipeline_calls,pipeline_blocks);
+        if(query_batches && (kunlun::device_config().trace >= 2))std::fprintf(stderr,"LARGE_PP pd=%d flash_batches=%zu query_chunks=%zu\n",id,query_batches,query_chunks);
         if(vendor)xdnn::destroy_context(vendor);
         for(auto *s:{&tp_max,&kv_dma_kq,&kv_dma_pv,&kv_dma_decode_kq,&kv_dma_decode_pv,&kv_dma_decode_pv_head,&pipeline_profile_kq,&pipeline_profile_online,&pipeline_profile_pv,&kq,&kq1024,&pv,&pv_wide,&online,&online_ordered,&online_unroll16,&online_simd8,&decode_online_simd8,&decode_online_head_simd8,&decode_kq,&decode_kq_head,&decode_pv,&decode_online,&decode_reduce,&decode_pv_head,&decode_pv_head_affinity,&decode_online_head,&decode_reduce_head,&profile_kq,&profile_pv,&profile_online,&profile_decode_kq,&profile_decode_kq_head,&profile_decode_pv,&profile_decode_pv_head,&profile_decode_online,&profile_decode_reduce,&qpack,&kpack,&vpack,&range}){
             if(s->vendor)xdnn::destroy_context(s->vendor);
@@ -52,14 +52,12 @@ void flash_kv_launch(Kernel::Impl &program,std::initializer_list<NativeArgument>
  require(!timeline);size_t off=0;for(auto a:args){check(xpu_launch_argument_set(a.value,a.size,off));off+=a.size;}check(xpu_launch_argument_set(&group,sizeof(group),off));check(xpu_launch_config(4,8,stream));check(xpu_launch_async(program.fn));
 }
 int flash_kv_group(const KunlunFlashConfig &p,const int *stride,int chunks=1,bool decoding=false,bool tensor_parallel=false){
- const char *mode=execution_option("KUNLUN_FLASH_KV_DMA");int g=0;
+ const char *mode=kunlun::execution_option(kunlun::ExecutionOption::flash_kv_dma);int g=0;
  if(stride[0]!=2||stride[2]!=p.d*2||stride[1]!=p.d*p.hk*2)return 0;
  bool automatic=!mode||!std::strcmp(mode,"auto");
  if(automatic){
   // Four groups keep all four SDNNs active on each 16-head shard.
-  const char *tp_group=execution_option("GGML_KUNLUN_TP_FA_H16_KV_GROUP");
-  const bool tp_shape=tensor_parallel&&(!tp_group||!std::strcmp(tp_group,"1"))&&
-      !decoding&&chunks==1&&p.d==128&&p.m==1&&p.h==16&&p.hk==16&&
+  const bool tp_shape=tensor_parallel&&!decoding&&chunks==1&&p.d==128&&p.m==1&&p.h==16&&p.hk==16&&
       p.b==1&&p.bk==1&&p.bv==1&&p.qt==128&&
       p.s>=512&&p.s<=1024&&p.s%256==0&&p.block==p.s&&
       p.has_mask&&p.mask_type&&p.max_bias==0&&
@@ -79,19 +77,10 @@ int flash_kv_group(const KunlunFlashConfig &p,const int *stride,int chunks=1,boo
  return g;
 }
 int flash_query_tile(){
-    const char *s=execution_option("KUNLUN_FLASH_QUERY_TILE");
-    if(!s)return 128;
-    if(s&&!std::strcmp(s,"16"))return 16;
-    if(s&&!std::strcmp(s,"64"))return 64;
-    if(s&&!std::strcmp(s,"128"))return 128;
-    return 32;
+    return 128;
 }
 int flash_block(int queries=128,int groups=1){
-    const char *s=execution_option("KUNLUN_FLASH_BLOCK");if(!s)return queries==1&&groups<=64?1024:512;
-    if(!std::strcmp(s,"128"))return 128;
-    if(!std::strcmp(s,"512"))return 512;
-    if(!std::strcmp(s,"1024"))return 1024;
-    return 256;
+    return queries == 1 && groups <= 64 ? 1024 : 512;
 }
 }
 #include "flash-profile.inc"
@@ -140,9 +129,9 @@ bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,
         }
         return true;
     }
-    bool profile=!defer && execution_option("KUNLUN_FLASH_DECODING_PROFILE")&&p.q.ne[1]==1&&p.q.ne[2]*p.q.ne[3]>=32;
-    bool trace=!defer && (execution_option("KUNLUN_FLASH_TRACE")!=nullptr||profile);auto start=std::chrono::steady_clock::now(),tick=start;
-    auto stage=[&](const char *name){if(trace){check(xpu_wait());auto now=std::chrono::steady_clock::now();std::fprintf(stderr,"FLASH_STAGE stage=%s ms=%.6f kv_max=%s phase=%s\n",name,std::chrono::duration<double,std::milli>(now-tick).count(),execution_option("KUNLUN_FLASH_KV_MAX")?execution_option("KUNLUN_FLASH_KV_MAX"):"default",std::getenv("K200_PROFILE_PHASE")?std::getenv("K200_PROFILE_PHASE"):"none");tick=now;if(profile){flash_profile_report(name,s);tick=std::chrono::steady_clock::now();}}};
+    bool profile=!defer && (kunlun::device_config().trace >= 2)&&p.q.ne[1]==1&&p.q.ne[2]*p.q.ne[3]>=32;
+    bool trace=!defer && ((kunlun::device_config().trace >= 2)||profile);auto start=std::chrono::steady_clock::now(),tick=start;
+    auto stage=[&](const char *name){if(trace){check(xpu_wait());auto now=std::chrono::steady_clock::now();std::fprintf(stderr,"FLASH_STAGE stage=%s ms=%.6f kv_max=%s phase=%s\n",name,std::chrono::duration<double,std::milli>(now-tick).count(),kunlun::execution_option(kunlun::ExecutionOption::flash_kv_max)?kunlun::execution_option(kunlun::ExecutionOption::flash_kv_max):"default",kunlun::execution_option(kunlun::ExecutionOption::profile_phase)?kunlun::execution_option(kunlun::ExecutionOption::profile_phase):"none");tick=now;if(profile){flash_profile_report(name,s);tick=std::chrono::steady_clock::now();}}};
     auto pq=p.q,pk=p.k,pv=p.v;
     // Each owner survives all enqueued blocks. Recompute on every call for KV updates.
     auto half=[&](Kernel::Impl &state,const void *src,Tensor4Layout &layout){
@@ -193,13 +182,13 @@ bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,
     attention_launch(s.range,id,"kunlun-flash-range",rcfg,{s.ranges->data(),q},true);stage("ranges");
     KunlunFlashConfig cfg{};cfg.d=pq.ne[0];cfg.s=pk.ne[1];cfg.m=pq.ne[1];cfg.h=pq.ne[2];cfg.hk=pk.ne[2];cfg.b=pq.ne[3];cfg.bk=pk.ne[3];cfg.bv=pv.ne[3];cfg.block=std::min(flash_block(cfg.m,cfg.h/cfg.hk),cfg.s);cfg.qt=flash_query_tile();
     std::copy(pq.nb,pq.nb+4,cfg.q);std::copy(pk.nb,pk.nb+4,cfg.k);std::copy(pv.nb,pv.nb+4,cfg.v);std::copy(p.y.nb,p.y.nb+4,cfg.y);
-    if(p.has_mask){std::copy(p.mask.nb,p.mask.nb+4,cfg.mask);std::copy(p.mask.ne,p.mask.ne+4,cfg.mask_ne);cfg.mask_type=p.mask.type==InputType::f16;}else for(int d=0;d<4;++d)cfg.mask_ne[d]=1;cfg.tg_group=!execution_option("KUNLUN_FLASH_TG_GROUP")||std::strcmp(execution_option("KUNLUN_FLASH_TG_GROUP"),"0");cfg.has_mask=p.has_mask;cfg.scale=p.scale;cfg.max_bias=p.max_bias;
+    if(p.has_mask){std::copy(p.mask.nb,p.mask.nb+4,cfg.mask);std::copy(p.mask.ne,p.mask.ne+4,cfg.mask_ne);cfg.mask_type=p.mask.type==InputType::f16;}else for(int d=0;d<4;++d)cfg.mask_ne[d]=1;cfg.tg_group=true;cfg.has_mask=p.has_mask;cfg.scale=p.scale;cfg.max_bias=p.max_bias;
     if(!defer && flash_decode(s,id,y,q,k,v,p.has_mask?mask:nullptr,cfg))return true;
-    const char *pipeline_mode=execution_option("KUNLUN_FLASH_PIPELINE");
-    const char *pipeline_buffer=execution_option("KUNLUN_FLASH_PIPELINE_BUFFER");
-    const char *pipeline_kq=execution_option("KUNLUN_FLASH_KQ"),*pipeline_online=execution_option("KUNLUN_FLASH_ONLINE"),*pipeline_pv=execution_option("KUNLUN_FLASH_PV");
+    const char *pipeline_mode=kunlun::execution_option(kunlun::ExecutionOption::flash_pipeline);
+    const char *pipeline_buffer=kunlun::execution_option(kunlun::ExecutionOption::flash_pipeline_buffer);
+    const char *pipeline_kq=kunlun::execution_option(kunlun::ExecutionOption::flash_kq),*pipeline_online=kunlun::execution_option(kunlun::ExecutionOption::flash_online);
     bool pipeline_auto=!pipeline_mode||!std::strcmp(pipeline_mode,"auto");
-    bool pipeline_defaults=(!pipeline_kq||!std::strcmp(pipeline_kq,"auto")||!std::strcmp(pipeline_kq,"reuse1024"))&&(!pipeline_online||!std::strcmp(pipeline_online,"auto")||!std::strcmp(pipeline_online,"ordered")||!std::strcmp(pipeline_online,"unroll16")||!std::strcmp(pipeline_online,"simd8"))&&(!pipeline_pv||std::strcmp(pipeline_pv,"narrow"))&&(!pipeline_buffer||!std::strcmp(pipeline_buffer,"auto")||!std::strcmp(pipeline_buffer,"l3"));
+    bool pipeline_defaults=(!pipeline_kq||!std::strcmp(pipeline_kq,"auto")||!std::strcmp(pipeline_kq,"reuse1024"))&&(!pipeline_online||!std::strcmp(pipeline_online,"auto")||!std::strcmp(pipeline_online,"ordered")||!std::strcmp(pipeline_online,"unroll16")||!std::strcmp(pipeline_online,"simd8"))&&(!pipeline_buffer||!std::strcmp(pipeline_buffer,"auto")||!std::strcmp(pipeline_buffer,"l3"));
     // Limit auto to the TG families with measured LLM benefits on both PDs.
     bool pipeline_shape=cfg.m==1&&cfg.h==32&&cfg.b==1&&cfg.block==1024&&cfg.qt==128&&((cfg.d==128&&cfg.hk==32&&cfg.s>1024&&cfg.s<=4352)||(cfg.d==64&&cfg.hk==4&&cfg.s>=8192&&cfg.s<=8448));
     bool pipeline=!defer && ((pipeline_auto&&pipeline_shape&&pipeline_defaults)||(pipeline_mode&&!std::strcmp(pipeline_mode,"on")))&&cfg.s>cfg.block&&!trace;
@@ -211,8 +200,8 @@ bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,
     size_t rows=(size_t)cfg.m*cfg.h*cfg.b,sc=rows*cfg.block*4,pr=0,ou=rows*cfg.d*4,total=sc+pr+2*ou+rows*32;
     if(!s.l3){s.l3=native_l3[id].lock();if(!s.l3){s.l3=std::make_shared<NativeL3>(id);native_l3[id]=s.l3;}}
     void *workspace=nullptr,*next_score=nullptr,*state_workspace=nullptr;
-    bool hbm=execution_option("KUNLUN_FLASH_HBM")&&!std::strcmp(execution_option("KUNLUN_FLASH_HBM"),"1");
-    const char *buffer=execution_option("KUNLUN_FLASH_PIPELINE_BUFFER");
+    bool hbm=false;
+    const char *buffer=kunlun::execution_option(kunlun::ExecutionOption::flash_pipeline_buffer);
     bool state_hbm=pipeline&&buffer&&!std::strcmp(buffer,"state-hbm")&&2*sc<=16*1024*1024&&!hbm;
     bool both_l3=pipeline&&!hbm&&total+sc<=16*1024*1024&&(!buffer||std::strcmp(buffer,"hbm"));
     if(pipeline&&buffer&&!std::strcmp(buffer,"l3")&&!both_l3)pipeline=false;
@@ -230,7 +219,7 @@ bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,
     if(pipeline&&!next_score){native_reserve(s.pipeline_score,id,sc);next_score=s.pipeline_score->data();}
     s.workspace=total;s.last_l3=!hbm;s.last_block=cfg.block;s.last_qt=cfg.qt;
     void *score=workspace,*prob=score,*partial=state_workspace?state_workspace:(char*)score+sc,*acc=(char*)partial+ou,*stats=(char*)acc+ou,*cp=s.config->data(),*kp=s.peaks->data(),*qr=s.ranges->data();
-    const char *kq_mode=execution_option("KUNLUN_FLASH_KQ");
+    const char *kq_mode=kunlun::execution_option(kunlun::ExecutionOption::flash_kq);
     int key_tiles=cfg.block/32,partitions=(4+cfg.b*cfg.hk-1)/(cfg.b*cfg.hk);
     if(partitions>key_tiles)partitions=key_tiles;
     // With only one key tile per SDNN part there is no Q reuse to amortize.
@@ -238,12 +227,12 @@ bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,
     bool kq_optimized=(automatic&&key_tiles>partitions)||(kq_mode&&!std::strcmp(kq_mode,"reuse1024"));
     if(profile&&!kq_optimized)profile=false;
     auto *kq_program=profile?&s.profile_kq:(kq_optimized?&s.kq1024:&s.kq);
-    load_kernel(*kq_program,profile?"kunlun-flash-profile-kq":(kq_optimized?"kunlun-flash-kq-reuse1024":"kunlun-flash-kq"),id,true);bool wide=!execution_option("KUNLUN_FLASH_PV")||std::strcmp(execution_option("KUNLUN_FLASH_PV"),"narrow");auto &pv_program=profile?s.profile_pv:(wide?s.pv_wide:s.pv);load_kernel(pv_program,profile?"kunlun-flash-profile-pv":(wide?"kunlun-flash-pv-wide":"kunlun-flash-pv"),id,true);const char *mode=execution_option("KUNLUN_FLASH_ONLINE");
+    load_kernel(*kq_program,profile?"kunlun-flash-profile-kq":(kq_optimized?"kunlun-flash-kq-reuse1024":"kunlun-flash-kq"),id,true);bool wide=true;auto &pv_program=profile?s.profile_pv:(wide?s.pv_wide:s.pv);load_kernel(pv_program,profile?"kunlun-flash-profile-pv":(wide?"kunlun-flash-pv-wide":"kunlun-flash-pv"),id,true);const char *mode=kunlun::execution_option(kunlun::ExecutionOption::flash_online);
     int kv_kg=!profile&&kq_optimized?flash_kv_group(cfg,cfg.k,1,false,defer):0;
     int kv_vg=!profile&&wide?flash_kv_group(cfg,cfg.v,1,false,defer):0;
     if(kv_kg){if(flash_kv_load(s.kv_dma_kq,"kunlun-flash-kq-kv-group",id))kq_program=&s.kv_dma_kq;else kv_kg=0;}
     if(kv_vg&&!flash_kv_load(s.kv_dma_pv,"kunlun-flash-pv-kv-group",id))kv_vg=0;auto &selected_pv=kv_vg?s.kv_dma_pv:pv_program;
-    if(execution_option("KUNLUN_FLASH_KV_DMA_TRACE"))std::fprintf(stderr,"FLASH_KV_DMA pd=%d D=%d S=%d M=%d HK=%d Kstride=%d,%d,%d Vstride=%d,%d,%d kmod4096=%zu vmod4096=%zu kg=%d vg=%d\n",id,cfg.d,cfg.s,cfg.m,cfg.hk,cfg.k[0],cfg.k[1],cfg.k[2],cfg.v[0],cfg.v[1],cfg.v[2],(uintptr_t)k%4096,(uintptr_t)v%4096,kv_kg,kv_vg);
+    if((kunlun::device_config().trace >= 2))std::fprintf(stderr,"FLASH_KV_DMA pd=%d D=%d S=%d M=%d HK=%d Kstride=%d,%d,%d Vstride=%d,%d,%d kmod4096=%zu vmod4096=%zu kg=%d vg=%d\n",id,cfg.d,cfg.s,cfg.m,cfg.hk,cfg.k[0],cfg.k[1],cfg.k[2],cfg.v[0],cfg.v[1],cfg.v[2],(uintptr_t)k%4096,(uintptr_t)v%4096,kv_kg,kv_vg);
     // Ordered FP32 sum preserves the 0.7.0 probability and running-state results.
     // Unknown settings select the conservative reference implementation.
     bool simd8=mode&&!std::strcmp(mode,"simd8");
@@ -252,7 +241,7 @@ bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,
     auto &online=profile?s.profile_online:(simd8?s.online_simd8:(unroll16?s.online_unroll16:(optimized?s.online_ordered:s.online)));
     load_kernel(online,profile?"kunlun-flash-profile-online":(simd8?"kunlun-flash-online-simd8":(unroll16?"kunlun-flash-online-unroll16":(optimized?"kunlun-flash-online-ordered":"kunlun-flash-online"))),id,false);
     stage("workspace");
-    bool pipeline_profile=pipeline&&!kv_kg&&!kv_vg&&execution_option("KUNLUN_FLASH_PIPELINE_PROFILE")&&kq_optimized&&wide&&optimized;
+    bool pipeline_profile=pipeline&&!kv_kg&&!kv_vg&&(kunlun::device_config().trace >= 2)&&kq_optimized&&wide&&optimized;
     void *timeline=nullptr;
     if(pipeline_profile){
         native_reserve(s.pipeline_timeline,id,((cfg.s+cfg.block-1)/cfg.block*3+1)*4096);

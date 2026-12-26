@@ -1,3 +1,4 @@
+#include "experiment.h"
 #include <kunlun/k200.h>
 #include <xpu/runtime.h>
 #include <algorithm>
@@ -30,11 +31,11 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char **argv){
-    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+    kunlun::OptionScope sweep(k200_experiment);
 
  if(argc<7)return 2;
  int pd=atoi(argv[1]),d=atoi(argv[2]),s=atoi(argv[3]),m=atoi(argv[4]),hk=atoi(argv[5]),h=atoi(argv[6]),pattern=argc>7?atoi(argv[7]):0,batch=argc>8?atoi(argv[8]):1;
- void *reserved_l3=nullptr;if(auto hold=getenv("KUNLUN_FLASH_DECODE_BENCH_RESERVE_L3_MB")){int mb=atoi(hold);if(mb<1||mb>14)return 2;check(xpu_set_device(pd));check(xpu_malloc(&reserved_l3,(size_t)mb*1024*1024,XPU_MEM_L3));}
+ void *reserved_l3=nullptr;if(auto hold=getenv("K200_TEST_FLASH_DECODE_BENCH_RESERVE_L3_MB")){int mb=atoi(hold);if(mb<1||mb>14)return 2;check(xpu_set_device(pd));check(xpu_malloc(&reserved_l3,(size_t)mb*1024*1024,XPU_MEM_L3));}
  auto qp=dense(d,m,h,batch);auto kp=dense(d,s,hk,1);kp.type=InputType::f16;for(int z=0;z<4;++z)kp.nb[z]/=2;
  if(pattern==18){kp.ne[3]=2;}
  auto vp=kp;auto out=dense(d,h,m,batch);auto maskp=dense(s,m,pattern==13?2:1,pattern==13?batch:1);
@@ -66,7 +67,7 @@ int main(int argc,char **argv){
   q.put((trial&1)?-7.f:3.f,d-1,m-1,h-1,batch-1);k.put(trial%3?5.f:-11.f,d-1,s-1,hk-1);v.put(trial*.25f,d-1,s-1,hk-1);
   for(int x=0;x<s;++x)mask.put(trial%4==0?-INFINITY:0.f,x,0);
   q.upload();k.upload();v.upload();mask.upload();std::vector<unsigned char> observed;
-  for(int mode=0;mode<2;++mode){setenv("KUNLUN_FLASH_PIPELINE",mode?"on":"off",1);require(flash_attention(kernels[mode],pd,y.ptr(),y.bytes(),q.ptr(),q.bytes(),k.ptr(),k.bytes(),v.ptr(),v.bytes(),mask.ptr(),mask.bytes(),p));y.download();if(mode)require(y.raw==observed);else observed=y.raw;}
+  for(int mode=0;mode<2;++mode){setenv("K200_TEST_FLASH_PIPELINE",mode?"on":"off",1);require(flash_attention(kernels[mode],pd,y.ptr(),y.bytes(),q.ptr(),q.bytes(),k.ptr(),k.bytes(),v.ptr(),v.bytes(),mask.ptr(),mask.bytes(),p));y.download();if(mode)require(y.raw==observed);else observed=y.raw;}
  }
  printf("PIPE_RACE pd=%d D=%d S=%d M=%d HK=%d H=%d trials=16 exact=1\n",pd,d,s,m,hk,h);return 0;
 }

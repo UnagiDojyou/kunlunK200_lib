@@ -33,7 +33,7 @@ int main(int argc,char**argv){try{
  std::lock_guard<std::recursive_mutex>lock(kunlun::runtime_mutex());kunlun::select(pd);
  auto raw0=weights(k,n,0x12345678),raw1=weights(k,n,0x87654321);kunlun::CommonQ4Weight w0(pd,k,n),w1(pd,k,n);w0.upload(raw0.data(),raw0.size());w1.upload(raw1.data(),raw1.size());
  auto weight0=w0.data(),weight1=w1.data();const void*scale0=(const char*)weight0+w0.info().scale_offset,*scale1=(const char*)weight1+w1.info().scale_offset;
- std::string olddir=std::getenv("KUNLUN_KERNEL_DIR"),newdir=std::getenv("K200_PAIR_PROBE_DIR"),route=k==4096?"nmajor":"stream";
+ std::string olddir=std::getenv("KUNLUN_KERNEL_DIR"),newdir=std::getenv("K200_TEST_PAIR_PROBE_DIR"),route=k==4096?"nmajor":"stream";
  Program oldsd(pd,olddir,"kunlun-common-gemv-addr32-"+route,true),oldsum(pd,olddir,"kunlun-common-sum",false),pairsd(pd,newdir,"kunlun-common-gemv-pair-"+route,true),pairsum(pd,newdir,"kunlun-common-sum-pair",false);
  const size_t partial_bytes=(size_t)n*(k/32)*4;L3 l3(partial_bytes*2+1024);void*p0=(char*)l3.p+256,*p1=(char*)l3.p+partial_bytes+768;
  std::vector<unsigned char>pguard(l3.bytes,0xa5);put(l3.p,pguard.data(),pguard.size());

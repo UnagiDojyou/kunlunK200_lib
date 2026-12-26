@@ -31,7 +31,7 @@ def main():
     params = sys.argv[3]
     labels_path = sys.argv[4] if len(sys.argv) > 4 else ""
 
-    use_cpu = os.environ.get("PADDLE_CPU") == "1"
+    use_cpu = os.environ.get("K200_TEST_PADDLE_CPU") == "1"
     config = Config(model, params)
     config.switch_ir_optim(True)
     if not use_cpu:

@@ -14,10 +14,6 @@ struct KVDiag {
  void result(const char *tag){name=tag;}
  ~KVDiag(){if(start)k200_kv_max_diag(name,id,start,kv_diag_clock(),bytes);}
 };
-bool kv_opt_in(const char *name){
- const char *flag=execution_option(name);
- return !flag || std::strcmp(flag,"1") == 0;
-}
 }
 namespace {
 struct KVMaxEngine {
@@ -29,8 +25,8 @@ struct KVMaxEngine {
 };
 std::weak_ptr<KVMaxEngine> kv_engines[2];KVMaxStatistics kv_stats[2];uint64_t kv_generation=0;
 bool kv_rows_notice_suppressed=false;
-int kv_mode(){const char *p=execution_option("KUNLUN_FLASH_KV_MAX");return !p||!std::strcmp(p,"auto")?1:!std::strcmp(p,"verify")?2:0;}
-int kv_min_s(int features){const char *p=execution_option("KUNLUN_FLASH_KV_MAX_MIN_S");if(p){int n=std::atoi(p);if(n==256||n==512||n==1024||n==2048||n==4096||n==8192||n==16384)return n;}return features>=1024?512:features>=256?8192:INT_MAX;}
+int kv_mode(){const char *p=kunlun::execution_option(kunlun::ExecutionOption::flash_kv_max);return !p||!std::strcmp(p,"auto")?1:!std::strcmp(p,"verify")?2:0;}
+int kv_min_s(int features){return features>=1024?512:features>=256?8192:INT_MAX;}
 }
 struct KVMaxCache::Impl {
  int id,features,rows,last_s=0;void *data;size_t bytes;std::string name;uint64_t generation,revision=0;bool active=true,poison=false;
@@ -104,8 +100,7 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
   if(!std::is_sorted(targets,targets+count)){std::vector<int64_t>sorted(targets,targets+count);std::sort(sorted.begin(),sorted.end());if(std::adjacent_find(sorted.begin(),sorted.end())!=sorted.end())return false;}
   else if(std::adjacent_find(targets,targets+count)!=targets+count)return false;
  }
- const char *fast_kv_env=execution_option("KUNLUN_FAST_KV_CAST");
- if((!fast_kv_env||std::strcmp(fast_kv_env,"0")!=0)&&p.rows>=8&&p.source_bytes==4&&
+ if(p.rows>=8&&p.source_bytes==4&&
     p.source_stride[1]==p.width*4&&p.destination_stride[0]==p.width*2&&
     targets[0]>=0&&targets[count-1]<r->rows){
   bool contig=true;
@@ -151,16 +146,14 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
   }
   return true;
  }
- const char *wm=execution_option("KUNLUN_FLASH_KV_MAX_WRITER");const char *prefill=execution_option("KUNLUN_FLASH_KV_MAX_PREFILL");
- const bool tp_rows=pending&&kv_mode()==1&&kv_opt_in("GGML_KUNLUN_TP_KV_MAX_ROWS")&&r->features==2048;
+ const char *prefill=kunlun::execution_option(kunlun::ExecutionOption::flash_kv_max_prefill);
+ const bool tp_rows=pending&&kv_mode()==1&&r->features==2048;
  bool pp_max=(prefill&&!std::strcmp(prefill,"fused"))||tp_rows;
  const bool fast_prefill=tp_rows&&p.rows==128&&p.source_bytes==4&&
-     p.source_stride[1]==8192&&((da|sa)&31)==0&&
-     kv_opt_in("GGML_KUNLUN_TP_KV_MAX_PP_WRITER");
+     p.source_stride[1]==8192&&((da|sa)&31)==0;
  bool fused=kv_mode()==2||(kv_mode()==1&&r->rows>=kv_min_s(r->features));
  bool tg_max=p.rows==1&&(tp_rows||kv_mode()==2||(r->last_s>=kv_min_s(r->features)&&(r->all_finite||r->global_valid)));
  bool update_max=tg_max||(p.rows>1&&pp_max);
- if(wm&&!std::strcmp(wm,"lazy"))fused=false;
  if(!fused){kv_max_mark_rows(id,dst,targets,count);struct Guard{bool saved;Guard():saved(kv_rows_notice_suppressed){kv_rows_notice_suppressed=true;}~Guard(){kv_rows_notice_suppressed=saved;}}guard;require(set_rows_f16_impl(kernel,id,dst,db,src,sb,indices,ib,p,pending));return true;}
  // Same source/indices/layout contract as the original writer, with unique targets
  // validated by the backend. Maximum is computed from the stored rounded F16.
@@ -172,7 +165,6 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
  native_reserve(e.descriptor,id,512);
  // The reducer can lower the cached peak by rescanning row maxima if needed.
  const bool retain_overwrite=tp_rows&&tg_max&&r->global_valid&&
-     kv_opt_in("GGML_KUNLUN_TP_KV_MAX_OVERWRITE")&&
      r->rows_known(r->cached_start,r->cached_start+r->cached_count)&&
      r->rows_known(targets[0],targets[0]+1);
  if(tg_max&&!r->zero[targets[0]]&&!retain_overwrite){
@@ -181,8 +173,7 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
  }
  for(size_t i=0;i<count;++i)r->zero[targets[i]]=0;
  int cfg[128]={};std::memcpy(cfg,&p,sizeof(p));cfg[23]=p.rows==1?(tg_max?0:-1):(pp_max?1:0);
- const bool reuse=pending&&kv_mode()==1&&r->features==2048&&
-     kv_opt_in("GGML_KUNLUN_TP_KV_MAX_WRITER_REUSE");
+ const bool reuse=pending&&kv_mode()==1&&r->features==2048;
  if(!reuse||!e.writer_config_ready||std::memcmp(e.writer_config,cfg,sizeof(e.writer_config))!=0){
   KVDiag diag{"writer-config-upload",id,sizeof(cfg)};
   check(xpu_memcpy(e.descriptor->data(),cfg,sizeof(cfg),XPU_HOST_TO_DEVICE));check(xpu_wait());
@@ -293,7 +284,6 @@ bool kv_max_prepare_rows(int id,const void *k,const Tensor4Layout &pk,const void
  load_kernel(e.reduce,"kunlun-kv-max-reduce",id);const void *km=kr->maxima->data(),*vm=vr->maxima->data();int count=pk.ne[1];
  const void *kp=kr->partials?kr->partials->data():km,*vp=vr->partials?vr->partials->data():vm;int krow=kr->pending,vrow=vr->pending;
  int kold=kr->global_valid&&kr->cached_start==ks&&kr->cached_count<=count?kr->cached_count:-1,vold=vr->global_valid&&vr->cached_start==vs&&vr->cached_count<=count?vr->cached_count:-1;
- const char *rm=execution_option("KUNLUN_FLASH_KV_MAX_REDUCE");if(rm&&!std::strcmp(rm,"linear"))kold=vold=-1;
  void *kg=kr->global->data(),*vg=vr->global->data();
  native_launch(e.reduce,{native_arg(peaks),native_arg(km),native_arg(vm),native_arg(ks),native_arg(vs),native_arg(count),native_arg(kp),native_arg(vp),native_arg(krow),native_arg(vrow),native_arg(kg),native_arg(vg),native_arg(kold),native_arg(vold)},8);
  kr->pending=vr->pending=-1;kr->global_valid=vr->global_valid=true;kr->cached_start=ks;vr->cached_start=vs;kr->cached_count=vr->cached_count=count;s.meta_read_bytes+=(size_t)(2*count-std::max(kold,0)-std::max(vold,0))*4+(krow>=0?132:0)+(vrow>=0?132:0)+8;++s.hits;
@@ -323,14 +313,12 @@ bool kv_max_prepare(int id,const void *k,const Tensor4Layout &pk,const void *v,c
  KVDiag diag{"lookup",id,size_t(pk.ne[1])|(uint64_t(queries)<<32)};
  auto *kr=kv_find(id,k,tensor4_span(pk)),*vr=kv_find(id,v,tensor4_span(pv));int ks=0,vs=0;bool owned=kv_view(kr,k,pk,ks)&&kv_view(vr,v,pv,vs)&&kr!=vr;
  const int mode=kv_mode();
- const bool tp_rows=tensor_parallel&&mode==1&&kv_opt_in("GGML_KUNLUN_TP_KV_MAX_ROWS")&&
-     pk.ne[0]==128&&pk.ne[2]==16&&pv.ne[0]==128&&pv.ne[2]==16&&
+ const bool tp_rows=tensor_parallel&&mode==1&&pk.ne[0]==128&&pk.ne[2]==16&&pv.ne[0]==128&&pv.ne[2]==16&&
      pk.nb[0]==2&&pk.nb[1]==4096&&pk.nb[2]==256&&
      pv.nb[0]==2&&pv.nb[1]==4096&&pv.nb[2]==256&&
      pk.ne[1]>=256&&pk.ne[1]<=1024&&pk.ne[1]%256==0&&queries==1;
  bool eligible=owned&&mode&&(mode==2||(queries==1&&(tp_rows||pk.ne[1]>=std::max(kv_min_s(kr->features),kv_min_s(vr->features)))))&&!kr->poison&&!vr->poison;
- const char *rebuild=execution_option("KUNLUN_FLASH_KV_MAX_REBUILD"),*reduce=execution_option("KUNLUN_FLASH_KV_MAX_REDUCE");
- bool row_path=(rebuild&&!std::strcmp(rebuild,"rows"))||(reduce&&!std::strcmp(reduce,"linear"));
+ bool row_path = false;
  bool unverified=false;
  if(eligible){for(int w=0;w<2;++w){auto *r=w?vr:kr;if(r->all_finite)continue;int first=w?vs:ks;for(int row=first;row<first+pk.ne[1];++row)if(!r->finite[row]){unverified=true;break;}}}
  if(unverified&&kv_mode()==2)row_path=true;

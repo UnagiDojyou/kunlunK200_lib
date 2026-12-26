@@ -30,14 +30,14 @@ struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!st
 template<class F>static void measure(const char *name,F run,Error e,int guards,int pd){
  require(run());std::vector<double>times;
  for(int i=0;i<7;++i){auto t=std::chrono::steady_clock::now();require(run());times.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count());}
- std::sort(times.begin(),times.end());bool pass=!e.bad && !guards && e.nmse()<((std::getenv("KUNLUN_ATTN_TEST_HALF") && (!std::strcmp(name,"KQ") || !std::strcmp(name,"KQV")))?2e-6:1e-9);
+ std::sort(times.begin(),times.end());bool pass=!e.bad && !guards && e.nmse()<((std::getenv("K200_TEST_ATTN_TEST_HALF") && (!std::strcmp(name,"KQ") || !std::strcmp(name,"KQV")))?2e-6:1e-9);
  std::printf("ATTENTION_UNIT op=%s pd=%d nmse=%.12g max_abs=%.12g bad=%d guards=%d median_ms=%.6f min_ms=%.6f max_ms=%.6f pass=%d\n",name,pd,e.nmse(),e.max,e.bad,guards,times[3],times.front(),times.back(),pass);std::fflush(stdout);require(pass);
 }
 int main(int argc,char **argv){
  int pd=argc>1?std::atoi(argv[1]):0,d=argc>2?std::atoi(argv[2]):64,s=argc>3?std::atoi(argv[3]):257,m=argc>4?std::atoi(argv[4]):3;
  int hk=argc>5?std::atoi(argv[5]):4,hq=argc>6?std::atoi(argv[6]):32,bs=argc>7?std::atoi(argv[7]):2,past=argc>8?std::atoi(argv[8]):7,gap=argc>9?std::atoi(argv[9]):16,batch=argc>10?std::atoi(argv[10]):1;
  require(pd>=0 && pd<2 && d>0 && d<=512 && s>0 && s<=16384 && m>0 && m<=256 && hq%hk==0 && batch>0 && batch<=4 && (bs==2 || bs==4));
- int pattern=std::getenv("KUNLUN_ATTN_TEST_PATTERN")?std::atoi(std::getenv("KUNLUN_ATTN_TEST_PATTERN")):0;
+ int pattern=std::getenv("K200_TEST_ATTN_TEST_PATTERN")?std::atoi(std::getenv("K200_TEST_ATTN_TEST_PATTERN")):0;
  auto type=bs==2?InputType::f16:InputType::f32;
  Tensor4Layout kl={{d,s,hk,1},{bs,d*hk*bs+gap,d*bs,(d*hk*bs+gap)*(s+17)},type};
  Tensor4Layout ql={{d,m,hq,batch},{4,d*hq*4+gap,d*4,(d*hq*4+gap)*m},InputType::f32};
@@ -51,7 +51,7 @@ int main(int argc,char **argv){
  k.upload();q.upload();score.upload();prob.upload();
  Kernel kernel;Matmul4Layout mm{k.p,q.p,score.p,true};
  require(attention_matmul(kernel,pd,score.ptr(),score.bytes(),k.ptr(),k.bytes(),q.ptr(),q.bytes(),mm));score.download();Error ke;
- for(int b=0;b<batch;++b)for(int h=0;h<hq;++h)for(int j=0;j<m;++j)for(int z=0;z<s;++z){double ref=0;for(int t=0;t<d;++t){float bv=q.get(t,j,h,b);if(bs==2)bv=(float)(_Float16)bv;ref+=double(k.get(t,z,h/(hq/hk)))*bv;}if(std::getenv("KUNLUN_ATTN_TEST_DEBUG") && std::abs(score.get(z,j,h,b)-ref)>.01){static int shown=0;if(shown++<24)std::printf("MISMATCH h=%d m=%d n=%d actual=%g ref=%g\n",h,j,z,score.get(z,j,h,b),ref);}ke.add(score.get(z,j,h,b),ref);}
+ for(int b=0;b<batch;++b)for(int h=0;h<hq;++h)for(int j=0;j<m;++j)for(int z=0;z<s;++z){double ref=0;for(int t=0;t<d;++t){float bv=q.get(t,j,h,b);if(bs==2)bv=(float)(_Float16)bv;ref+=double(k.get(t,z,h/(hq/hk)))*bv;}if(std::getenv("K200_TEST_ATTN_TEST_DEBUG") && std::abs(score.get(z,j,h,b)-ref)>.01){static int shown=0;if(shown++<24)std::printf("MISMATCH h=%d m=%d n=%d actual=%g ref=%g\n",h,j,z,score.get(z,j,h,b),ref);}ke.add(score.get(z,j,h,b),ref);}
  measure("KQ",[&]{return attention_matmul(kernel,pd,score.ptr(),score.bytes(),k.ptr(),k.bytes(),q.ptr(),q.bytes(),mm);},ke,score.guards(),pd);
  for(int h=0;h<mask.p.ne[2];++h)for(int j=0;j<m;++j)for(int z=0;z<s;++z)mask.put((pattern==3 && j==0)?-INFINITY:z<=past+j?(z%5)*-.125f*(h+1):-INFINITY,z,j,h);
  mask.upload();Softmax4Layout sm{score.p,prob.p,mask.p,true,1/std::sqrt((float)d),pattern==4?8.f:0.f};
@@ -76,7 +76,7 @@ int main(int argc,char **argv){
   Tensor rx(pd,dense(d,hq,m,1,type,gap)),ry(pd,dense(d,hq,m,1,type));std::vector<int32_t>pos(m);for(int j=0;j<m;++j)pos[j]=past+j;
   Buffer positions(pd,m*4);check(copy(positions.data(),pos.data(),m*4,host_to_device));check(wait());
   for(int j=0;j<m;++j)for(int h=0;h<hq;++h)for(int z=0;z<d;++z)rx.put(sample(z+j*5+h*7),z,h,j);rx.upload();ry.upload();
-  bool neox=std::getenv("KUNLUN_ATTN_TEST_NEOX");Rope4Layout rp{rx.p,ry.p,neox?d/2:d,neox?2:0,neox?2:0,10000,neox?.75f:1.f,neox?1.1f:1.f};require(attention_rope(kernel,pd,ry.ptr(),ry.bytes(),rx.ptr(),rx.bytes(),(int32_t*)positions.data(),m*4,rp));ry.download();Error re;float theta_scale=std::pow(rp.freq_base,-2.f/rp.n_dims);
+  bool neox=std::getenv("K200_TEST_ATTN_TEST_NEOX");Rope4Layout rp{rx.p,ry.p,neox?d/2:d,neox?2:0,neox?2:0,10000,neox?.75f:1.f,neox?1.1f:1.f};require(attention_rope(kernel,pd,ry.ptr(),ry.bytes(),rx.ptr(),rx.bytes(),(int32_t*)positions.data(),m*4,rp));ry.download();Error re;float theta_scale=std::pow(rp.freq_base,-2.f/rp.n_dims);
   for(int j=0;j<m;++j)for(int h=0;h<hq;++h){std::vector<float>ref(d);for(int z=0;z<d;++z)ref[z]=rx.get(z,h,j);float theta=pos[j];for(int z=0;z<rp.n_dims/2;++z){int i=rp.n_offs+(rp.mode==0?2*z:z),k=i+(rp.mode==0?1:rp.n_dims/2);float sn=std::sin(theta*rp.freq_scale)*rp.attn_factor,cs=std::cos(theta*rp.freq_scale)*rp.attn_factor,a=rx.get(i,h,j),b=rx.get(k,h,j);ref[i]=a*cs-b*sn;ref[k]=a*sn+b*cs;theta*=theta_scale;}for(int z=0;z<d;++z){float refv=bs==2?(float)(_Float16)ref[z]:ref[z];re.add(ry.get(z,h,j),refv);}}
 
   measure("RoPE",[&]{return attention_rope(kernel,pd,ry.ptr(),ry.bytes(),rx.ptr(),rx.bytes(),(int32_t*)positions.data(),m*4,rp);},re,ry.guards(),pd);

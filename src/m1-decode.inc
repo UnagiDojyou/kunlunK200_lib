@@ -246,8 +246,7 @@ static void m1_ensure_init(M1DecodeWorkspace::Impl & s, int id) {
     load_kernel(s.k_softmax,  "kunlun-m1-attn-softmax", id, false);
     load_kernel(s.k_flash_kq, "kunlun-m1-flash-kq", id, true);
     load_kernel(s.k_flash_pv, "kunlun-m1-flash-pv", id, true);
-    const char *tp = execution_option("KUNLUN_TP_W60");
-    const bool tp_w60 = !tp || std::strcmp(tp, "0") != 0;
+    const bool tp_w60 = true;
     load_kernel(s.k_flash_attn_fused, tp_w60 ? "kunlun-tp-wave60-fa" : "kunlun-m1-flash-attn-fused", id, true);
     load_kernel(s.k_gemv_down_u86, "kunlun-q4-q8-gemv-down-u86", id, true);
     load_kernel(s.k_gemv_wo_u64, "kunlun-q4-q8-gemv-wo-u64", id, true);
@@ -861,7 +860,7 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
     void * aq = s.act_q[0]->data();
     void * as = s.act_s[0]->data();
     void * nullp = nullptr;
-    static const bool env_rms = []() { const char * e = execution_option("KUNLUN_TP_RMS"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_rms = true;
     const void * peer_eff = (partial != nullptr) ? peer : nullptr;
     const bool safe_res = (res_out == nullptr) || (res_out != residual && res_out != partial && res_out != peer_eff);
     const bool fused = wq->v7_wave60() && safe_res && env_rms;
@@ -879,7 +878,7 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
         check(xpu_launch_async(safe_4cl ? s.k_sum_rms_4cl.fn : s.k_sum_rms.fn));
     }
 
-    static const bool env_pk = (execution_option("TP_PROF_KERN") != nullptr);
+    static const bool env_pk = ((kunlun::device_config().trace >= 2));
     const bool pk = (id == 0 && env_pk);
     static double pk_t[10]{}; static int pk_n[10]{};
     struct PkDump { ~PkDump(){ if(env_pk) for(int i=0;i<10;++i) if(pk_n[i]) std::fprintf(stderr,"[M1_KERN %d] cnt=%d avg=%.1fus tot=%.2fms\n",i,pk_n[i],pk_t[i]/pk_n[i],pk_t[i]/1000.0); } };
@@ -896,10 +895,10 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
     void * v_tmp = qkv_tmp + 16384;
     auto & ls = s.layers[layer_idx];
     const int s_aligned_fast = ((pos_host + 1 + 31) / 32) * 32;
-    static const bool env_f16 = []() { const char * e = execution_option("KUNLUN_TP_FUSED_H16"); return !e || std::strcmp(e, "0") != 0; }();
-    static const bool env_qkv1 = []() { const char * e = execution_option("KUNLUN_TP_QKV1"); return !e || std::strcmp(e, "0") != 0; }();
-    static const bool env_qkv1_ded = []() { const char * e = execution_option("KUNLUN_TP_QKV1_DED"); return !e || std::strcmp(e, "0") != 0; }();
-    static const bool env_rfw = []() { const char * e = execution_option("KUNLUN_TP_RFW"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_f16 = true;
+    static const bool env_qkv1 = true;
+    static const bool env_qkv1_ded = true;
+    static const bool env_rfw = true;
     const bool use_fused_h16 = fused && wwo->v7_wave60() &&
         wq->info().n == 2048 && wq->info().k == 4096 && wk->info().n == 2048 && wv->info().n == 2048 &&
         s_aligned_fast <= 2048 && env_f16;
@@ -1378,7 +1377,7 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     void * aq = s.act_q[0]->data();
     void * as = s.act_s[0]->data();
     void * nullp = nullptr;
-    static const bool env_ffn_rms = []() { const char * e = execution_option("KUNLUN_TP_RMS"); return !e || std::strcmp(e, "0") != 0; }();
+    static const bool env_ffn_rms = true;
     const bool fused = wg->v7_wave60() && env_ffn_rms &&
         (!res_out || (res_out != residual && res_out != partial && res_out != peer));
     if (!fused) {
@@ -1409,7 +1408,7 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     const void * kt_ptr = (!s.sig_loaded || s.sig_loaded_epoch != se) ? s.sig_ktbl->data() : nullptr;
     const void * bt_ptr = kt_ptr ? s.sig_btbl->data() : nullptr;
     if (kt_ptr) { s.sig_loaded = true; s.sig_loaded_epoch = se; }
-    static const bool env_pkf = (execution_option("TP_PROF_KERN") != nullptr);
+    static const bool env_pkf = ((kunlun::device_config().trace >= 2));
     const bool pkf = (id == 0 && env_pkf);
     static double pkf_t[2]{}; static int pkf_n[2]{};
     struct PkfDump { ~PkfDump(){ if(env_pkf) for(int i=0;i<2;++i) if(pkf_n[i]) std::fprintf(stderr,"[M1_FFN %d] cnt=%d avg=%.1fus tot=%.2fms\n",i,pkf_n[i],pkf_t[i]/pkf_n[i],pkf_t[i]/1000.0); } };
@@ -1417,8 +1416,8 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     auto pkf_t0 = pkf ? (check(xpu_wait()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
     if (w_gate->v7_wave60()) {
         require(w_up->v7_wave60() && wd->v7_wave60());
-        static const bool env_ffn_chain = []() { const char * e = execution_option("KUNLUN_TP_FFN_CHAIN"); return !e || std::strcmp(e, "0") != 0; }();
-        static const bool env_down_g1 = []() { const char * e = execution_option("KUNLUN_TP_DOWN_G1"); return !e || std::strcmp(e, "0") != 0; }();
+        static const bool env_ffn_chain = true;
+        static const bool env_down_g1 = true;
         if (fused && env_ffn_chain && env_down_g1 &&
             w_gate->info().n == 5504 && w_gate->info().k == 4096 && wd->info().n == 4096 && wd->info().k == 5504) {
             void * cfg = nullptr;
@@ -1552,8 +1551,7 @@ struct M1Prof1PD {
     double t_ffn_rms = 0, t_gu = 0, t_down = 0, t_final_rms = 0, t_lmhead = 0;
     long long tokens = 0;
     M1Prof1PD() {
-        const char * e = execution_option("KUNLUN_1PD_PROFILE");
-        enabled = e && std::strcmp(e, "0") != 0;
+        enabled = kunlun::device_config().trace >= 2;
     }
     ~M1Prof1PD() {
         if (!enabled || tokens == 0) return;
@@ -1585,30 +1583,30 @@ struct M1Prof1PD {
             tot, 1000.0/tot);
     }
 };
-static M1Prof1PD g_m1_prof1pd;
+// Do not freeze DeviceConfig at shared library load time. The backend
+// supplies its trace level when registering the device.
+static M1Prof1PD & m1_profiler() {
+    static M1Prof1PD profile;
+    return profile;
+}
 static inline double m1_now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 }
 static inline bool m1_wo_pt_enabled() {
-    const char * e = execution_option("KUNLUN_WO_PT");
-    return !e || std::strcmp(e, "0") != 0;
+    return true;
 }
 static inline bool m1_qkv1_enabled() {
-    const char * e = execution_option("KUNLUN_QKV1");
-    return !e || std::strcmp(e, "0") != 0;
+    return true;
 }
 static inline bool m1_lmhead_q4_enabled() {
-    const char * e = execution_option("KUNLUN_LMHEAD_Q4");
-    return e && std::strcmp(e, "0") != 0;
+    return false;
 }
 static inline bool m1_w60_chain_enabled() {
-    const char * e = execution_option("KUNLUN_W60_CHAIN");
-    return !e || std::strcmp(e, "0") != 0;
+    return true;
 }
 static inline bool m1_l3_res_enabled() {
-    const char * e = execution_option("KUNLUN_L3_RES");
-    return !e || std::strcmp(e, "0") != 0;
+    return true;
 }
 static inline void m1_launch_w60_pair(M1DecodeWorkspace::Impl & s, void * cfg1, void * cfg2) {
     void * bar = s.w60_bar->data();
@@ -1749,7 +1747,8 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
     }
     check(xpu_set_device(id));
 
-    double _tp = g_m1_prof1pd.enabled ? (xpu_wait(), m1_now_ms()) : 0.0;
+    auto & profile = m1_profiler();
+    double _tp = profile.enabled ? (xpu_wait(), m1_now_ms()) : 0.0;
     const bool use_w60 = wq && wk && wv && wwo && wq->v7_wave60() && wk->v7_wave60() && wv->v7_wave60() && wwo->v7_wave60();
     if (use_w60) {
         if (layer_idx == 0) {
@@ -1774,7 +1773,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             m1_flush_pending_w60(s);
             m1_launch_sdnn_rms_pt(s, res_out_eff, s.act_q[0]->data(), s.act_s[0]->data(), partial_eff, residual_eff, norm_w, eps);
         }
-        if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_attn_rms += _t - _tp; _tp = _t; }
+        if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_attn_rms += _t - _tp; _tp = _t; }
 
         {
             const bool use_qkv1 = m1_qkv1_enabled() && wq->info().n == 4096 && wq->info().k == 4096 && wk->info().n == 4096 && wv->info().n == 4096;
@@ -1825,7 +1824,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             }
             m1_launch_w60_or_chain(s, cfg_dev);
         }
-        if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_qkv += _t - _tp; _tp = _t; }
+        if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_qkv += _t - _tp; _tp = _t; }
 
         void * peaks_ptr = (char *)s.kv_peaks->data() + (size_t)layer_idx * 512;
         void * v_peaks_ptr = (char *)peaks_ptr + 256;
@@ -1861,8 +1860,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
         const bool wo_pt = m1_wo_pt_enabled() || (s_aligned > 512);
         const void * mrow = (const char *)s.attn_mask_tab->data() + (size_t)rem * 128;
 
-        const char * long_fa = execution_option("KUNLUN_M1_FA_1024");
-        const bool fused_fa = s_aligned <= 512 || (s_aligned <= 1024 && long_fa && *long_fa == '1');
+        const bool fused_fa = s_aligned <= 512;
         if (fused_fa) {
             const uint64_t se = m1_sig_epoch[id].load(std::memory_order_relaxed);
             const int load_sig = (!s.sig_loaded || s.sig_loaded_epoch != se) ? 1 : 0;
@@ -1947,7 +1945,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             check(xpu_launch_async(s.k_flash_attn_fused_h32.fn));
             m1_note_sdnn_clobber(id);
         }
-        if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_fa += _t - _tp; _tp = _t; }
+        if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_fa += _t - _tp; _tp = _t; }
 
         {
             M1Wave60CfgDev wcfg{};
@@ -1973,7 +1971,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             if (use_l3_res && s.partial_buf && wo_out == s.partial_buf->data()) s.l3_partial_live = true;
             m1_launch_w60_pair(s, cfg_dev, nullptr);
         }
-        if (g_m1_prof1pd.enabled) { xpu_wait(); g_m1_prof1pd.t_wo += m1_now_ms() - _tp; }
+        if (profile.enabled) { xpu_wait(); profile.t_wo += m1_now_ms() - _tp; }
         return;
     }
     // 1. Optional Residual ADD (peer = nullptr!) + RMSNorm + Mul + Q8_0 -> act_q[0]/act_s[0]
@@ -1994,14 +1992,14 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
         check(xpu_launch_async(safe_4cl ? s.k_sum_rms_4cl.fn : s.k_sum_rms.fn));
     }
 
-    if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_attn_rms += _t - _tp; _tp = _t; }
+    if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_attn_rms += _t - _tp; _tp = _t; }
     // 2. Fused QKV GEMV (3 x 4096 x 4096) -> gate_buf[0] (+0, +16KB, +32KB)
     void * q_buf = s.gate_buf[0]->data();
     void * k_buf = (char *)q_buf + 4096 * 4;
     void * v_buf = (char *)q_buf + 8192 * 4;
     m1_gemv_launch_unlocked(s, q_buf, k_buf, v_buf, wq, wk, wv, 3, 0);
 
-    if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_qkv += _t - _tp; _tp = _t; }
+    if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_qkv += _t - _tp; _tp = _t; }
     // 3a. RoPE + KV write + Q/K/V peaks (H=32, kv_stride_elems=4096)
     auto & ls = s.layers[layer_idx];
     void * peaks_ptr = (char *)s.kv_peaks->data() + (size_t)layer_idx * 512;
@@ -2062,7 +2060,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             check(xpu_launch_async(s.k_rope_kv_h32.fn));
         }
     }
-    if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_rope += _t - _tp; _tp = _t; }
+    if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_rope += _t - _tp; _tp = _t; }
     {
         void * aq_out = s.act_q[0]->data();
         void * as_out = s.act_s[0]->data();
@@ -2105,10 +2103,10 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
         }
     }
 
-    if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_fa += _t - _tp; _tp = _t; }
+    if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_fa += _t - _tp; _tp = _t; }
     // 4. WO GEMV (4096 x 4096) -> wo_out
     m1_gemv_launch_unlocked(s, wo_out, nullptr, nullptr, wwo, nullptr, nullptr, 1, 0);
-    if (g_m1_prof1pd.enabled) { xpu_wait(); g_m1_prof1pd.t_wo += m1_now_ms() - _tp; }
+    if (profile.enabled) { xpu_wait(); profile.t_wo += m1_now_ms() - _tp; }
 }
 
 void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
@@ -2133,7 +2131,8 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
     }
     check(xpu_set_device(id));
 
-    double _tp = g_m1_prof1pd.enabled ? (xpu_wait(), m1_now_ms()) : 0.0;
+    auto & profile = m1_profiler();
+    double _tp = profile.enabled ? (xpu_wait(), m1_now_ms()) : 0.0;
     const CommonQ4Weight * w_gate_c = swap_glu ? wu : wg;
     const CommonQ4Weight * w_up_c   = swap_glu ? wg : wu;
     const bool gu4 = w_gate_c->pp_w4_ready() && w_up_c->pp_w4_ready();
@@ -2153,7 +2152,7 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
         if (!safe_4cl) {
             m1_launch_sdnn_rms_pt(s, res_out_eff, s.act_q[0]->data(), s.act_s[0]->data(), partial_eff, residual_eff, norm_w, eps);
         }
-        if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_ffn_rms += _t - _tp; _tp = _t; }
+        if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_ffn_rms += _t - _tp; _tp = _t; }
 
         {
             const uint64_t se = m1_sig_epoch[id].load(std::memory_order_relaxed);
@@ -2191,7 +2190,7 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
             check(xpu_launch_config(4, 8));
             check(xpu_launch_async(gu4 ? s.k_gu_pp4.fn : s.k_gu_swiglu_wave60.fn));
         }
-        if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_gu += _t - _tp; _tp = _t; }
+        if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_gu += _t - _tp; _tp = _t; }
 
         {
             M1Wave60CfgDev dcfg{};
@@ -2217,13 +2216,13 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
                 check(xpu_launch_argument_set(&cfg_dev, 8, 0));
                 check(xpu_launch_config(4, 8));
                 check(xpu_launch_async(s.k_down_pp4.fn));
-            } else if (m1_w60_chain_enabled() && !g_m1_prof1pd.enabled) {
+            } else if (m1_w60_chain_enabled() && !profile.enabled) {
                 s.pending_w60_cfg = cfg_dev;
             } else {
                 m1_launch_w60_pair(s, cfg_dev, nullptr);
             }
         }
-        if (g_m1_prof1pd.enabled) { xpu_wait(); g_m1_prof1pd.t_down += m1_now_ms() - _tp; }
+        if (profile.enabled) { xpu_wait(); profile.t_down += m1_now_ms() - _tp; }
         return;
     }
     // 1. Residual ADD (peer = nullptr!) + RMSNorm + Mul + Q8_0 -> act_q[0]/act_s[0]
@@ -2244,7 +2243,7 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
         check(xpu_launch_async(safe_4cl ? s.k_sum_rms_4cl.fn : s.k_sum_rms.fn));
     }
 
-    if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_ffn_rms += _t - _tp; _tp = _t; }
+    if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_ffn_rms += _t - _tp; _tp = _t; }
     // 2. Fused Gate + Up + SwiGLU + Q8_0 (n = 11008) -> act_q[1]/act_s[1]
     const CommonQ4Weight * w_gate = swap_glu ? wu : wg;
     const CommonQ4Weight * w_up   = swap_glu ? wg : wu;
@@ -2278,7 +2277,7 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
         check(xpu_launch_async(gu_wave ? s.k_gu_swiglu_wave102.fn : s.k_gu_swiglu.fn));
     }
 
-    if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_gu += _t - _tp; _tp = _t; }
+    if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_gu += _t - _tp; _tp = _t; }
     // 3. Down GEMV (4096 x 11008) -> down_out
     if (wd->v7_wave102()) {
         m1_gemv_launch_unlocked(s, down_out, nullptr, nullptr, wd, nullptr, nullptr, 1, 1);
@@ -2295,7 +2294,7 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
         check(xpu_launch_config(4, 8));
         check(xpu_launch_async(s.k_gemv_down_k11008.fn));
     }
-    if (g_m1_prof1pd.enabled) { xpu_wait(); g_m1_prof1pd.t_down += m1_now_ms() - _tp; }
+    if (profile.enabled) { xpu_wait(); profile.t_down += m1_now_ms() - _tp; }
 }
 
 void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
@@ -2325,7 +2324,8 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
     const bool ok_q4_lm = use_q4_lm && q6_ensure_q4_wave60(*w_out.impl_);
     check(xpu_set_device(id));
 
-    double _tp = g_m1_prof1pd.enabled ? (xpu_wait(), m1_now_ms()) : 0.0;
+    auto & profile = m1_profiler();
+    double _tp = profile.enabled ? (xpu_wait(), m1_now_ms()) : 0.0;
     const void * partial_eff  = m1_resolve_l3_in(s, partial);
     const void * residual_eff = m1_resolve_l3_in(s, residual);
     void * aq = s.act_q[0]->data();
@@ -2337,7 +2337,7 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
             m1_flush_pending_w60(s);
             m1_launch_sdnn_rms_pt(s, res_out, aq, as, partial_eff, residual_eff, norm_w, eps);
         }
-        if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_final_rms += _t - _tp; _tp = _t; }
+        if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_final_rms += _t - _tp; _tp = _t; }
         M1Wave60CfgDev lcfg{};
         lcfg.y[0] = (uint64_t)(uintptr_t)logits_out;
         lcfg.w[0] = (uint64_t)(uintptr_t)w_out.impl_->q4_w60_data->data();
@@ -2363,7 +2363,7 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
     } else if (wp_lf != nullptr && norm_out == nullptr) {
         m1_flush_pending_w60(s);
         m1_launch_sdnn_rms_pt(s, res_out, aq, as, partial_eff, residual_eff, norm_w, eps);
-        if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_final_rms += _t - _tp; _tp = _t; }
+        if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_final_rms += _t - _tp; _tp = _t; }
         M1LmHeadW8LfCfgDev lcfg{};
         lcfg.y = (uint64_t)(uintptr_t)logits_out;
         lcfg.w = (uint64_t)(uintptr_t)wp_lf;
@@ -2402,7 +2402,7 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
             check(xpu_launch_config(4, 16));
             check(xpu_launch_async(safe_4cl ? s.k_sum_rms_4cl.fn : s.k_sum_rms.fn));
         }
-        if (g_m1_prof1pd.enabled) { xpu_wait(); double _t = m1_now_ms(); g_m1_prof1pd.t_final_rms += _t - _tp; _tp = _t; }
+        if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_final_rms += _t - _tp; _tp = _t; }
         {
             size_t off = 0;
             for (const void * p : {(const void *)&logits_out, (const void *)&wp_sdnn, (const void *)&ws_ptr,
@@ -2414,7 +2414,7 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
             check(xpu_launch_async(s.k_lmhead_w8.fn));
         }
     }
-    if (g_m1_prof1pd.enabled) { xpu_wait(); g_m1_prof1pd.t_lmhead += m1_now_ms() - _tp; g_m1_prof1pd.tokens++; }
+    if (profile.enabled) { xpu_wait(); profile.t_lmhead += m1_now_ms() - _tp; profile.tokens++; }
 }
 
 void * m1_lm_peer_buf(M1DecodeWorkspace & ws, int id) {
@@ -2431,7 +2431,7 @@ void m1_prepare_tp_lmhead(M1DecodeWorkspace & ws, int id, const Q6KWeight & w_ou
     std::lock_guard<std::recursive_mutex> lock(mutex);
     m1_ensure_init(s, id);
     if (w_out.info().k == 4096 && (w_out.info().n % 256) == 0) {
-        static const bool use_q4_lm = []() { const char * e = execution_option("KUNLUN_TP_LMHEAD_Q4"); return e && std::strcmp(e, "0") != 0; }();
+        static const bool use_q4_lm = false;
         if (use_q4_lm) {
             const int t0 = (id == 0) ? 0 : 63;
             const int nt = (id == 0) ? 63 : 62;
@@ -2456,7 +2456,7 @@ void m1_submit_tp_final_lmhead(M1DecodeWorkspace & ws, int id,
     }
     check(xpu_set_device(id));
     const void * peer = peer_override ? peer_override : s.peer_recv->data();
-    static const bool use_q4_lm = []() { const char * e = execution_option("KUNLUN_TP_LMHEAD_Q4"); return e && std::strcmp(e, "0") != 0; }();
+    static const bool use_q4_lm = false;
     if (use_q4_lm && w_out.impl_->q4_w60_tp_data && w_out.impl_->q4_w60_tp_ws_cl &&
         w_out.impl_->q4_w60_tp_t0 == tile_start && w_out.impl_->q4_w60_tp_nt == my_tiles) {
         M1Qkv1RmsCfgDev qcfg{};

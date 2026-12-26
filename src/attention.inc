@@ -49,11 +49,7 @@ const void *attention_pack(Kernel::Impl &parent,Kernel::Impl *Kernel::Impl::*mem
     auto dense=attention_dense(layout);size_t size=tensor4_count(dense)*4;
     auto &state=attention_program(parent,member,id);
     if(state.scratch_size<size){release(id,state.scratch,state.scratch_size);state.scratch=allocate(id,size);state.scratch_size=size;require(state.scratch);}
-    const char *mode=execution_option("KUNLUN_ATTENTION_PACK");
-    if(mode && !std::strcmp(mode,"cl")) {
-        auto cfg=attention_config(dense,layout);cfg.round_b=round;
-        attention_launch(state,id,"kunlun-attention-pack",cfg,{state.scratch,x});
-    } else {
+    {
         size_t count=tensor4_count(layout),half_bytes=count*2;
         if(!state.vendor){select(id);state.vendor=xdnn::create_context();require(state.vendor);state.vendor->set_ncluster(4);}
         bool contiguous=true;int stride=tensor4_bytes(layout);
@@ -85,7 +81,7 @@ bool attention_sdnn_shape(const Matmul4Layout &p) {
 }
 const void *attention_half(Kernel::Impl &parent,Kernel::Impl *Kernel::Impl::*member,int id,const void *x,Tensor4Layout &layout,bool defer=false) {
     auto &state=attention_program(parent,member,id);size_t count=tensor4_count(layout),bytes=count*2;
-    bool prep_trace=execution_option("KUNLUN_ATTENTION_PREP_TRACE")!=nullptr;
+    bool prep_trace=(kunlun::device_config().trace >= 2);
     std::chrono::steady_clock::time_point tick;if(prep_trace)tick=std::chrono::steady_clock::now();
     bool dense=true;int stride=tensor4_bytes(layout);
     for(int d=0;d<4;++d){if(layout.ne[d]>1 && layout.nb[d]!=stride)dense=false;stride*=layout.ne[d];}
@@ -139,26 +135,24 @@ bool attention_matmul(Kernel &kernel,int id,void *y,size_t yb,const void *a,size
     std::lock_guard<std::recursive_mutex> lock(mutex);
     if(*attention_matmul_reason(p) || id<0 || id>1 || (kernel.impl_->id!=-1 && kernel.impl_->id!=id))return false;
     if(!tensor4_pointer(y,yb,p.y) || !tensor4_pointer(a,ab,p.a) || !tensor4_pointer(b,bb,p.b) || tensor4_overlap(y,p.y,a,p.a) || tensor4_overlap(y,p.y,b,p.b))return false;
-    bool timing=execution_option("KUNLUN_ATTENTION_TIMING")!=nullptr;
+    bool timing=(kunlun::device_config().trace >= 2);
     std::chrono::steady_clock::time_point begin,core_begin;
     if(timing)begin=std::chrono::steady_clock::now();
-    const char *mode=execution_option("KUNLUN_ATTENTION_MATMUL");
     // The measured long-context GQA KQ GEMV is faster on CL; KQV stays on SDNN.
-    bool force_sdnn=mode && !std::strcmp(mode,"sdnn");
+    constexpr bool force_sdnn = false;
     bool slow_kq=!force_sdnn && p.b.ne[1]==1 && p.a.ne[0]==64 && p.a.ne[1]>=1024 && p.a.ne[2]<p.b.ne[2];
-    if((!mode || force_sdnn || !std::strcmp(mode,"auto")) && !slow_kq && attention_sdnn_shape(p) && (((uintptr_t)y|(uintptr_t)a|(uintptr_t)b)&31)==0) {
-        bool prep_trace=execution_option("KUNLUN_ATTENTION_PREP_TRACE")!=nullptr;
+    if(!slow_kq && attention_sdnn_shape(p) && (((uintptr_t)y|(uintptr_t)a|(uintptr_t)b)&31)==0) {
+        bool prep_trace=(kunlun::device_config().trace >= 2);
         std::chrono::steady_clock::time_point trace_tick;if(prep_trace)trace_tick=std::chrono::steady_clock::now();
         auto trace=[&](const char *label){if(prep_trace){auto now=std::chrono::steady_clock::now();std::fprintf(stderr,"PREP_STAGE stage=%s ms=%.6f\n",label,std::chrono::duration<double,std::milli>(now-trace_tick).count());trace_tick=now;}};
         auto &state=attention_program(*kernel.impl_,&Kernel::Impl::attention_sd,id);
         size_t range_bytes=(((size_t)(p.b.ne[1]+31)/32*p.b.ne[2]*p.b.ne[3]*32+255)&~size_t(255))+256;
         if(state.correction_size<range_bytes){release(id,state.correction,state.correction_size);state.correction=allocate(id,range_bytes);state.correction_size=range_bytes;require(state.correction);}
-        const char *prep_mode=execution_option("KUNLUN_ATTENTION_PREP");
+        const char *prep_mode=kunlun::execution_option(kunlun::ExecutionOption::attention_prep);
         // These contexts and custom launches use the default stream. The final
         // preprocessing wait covers cast, gather, A findmax and B range before MAC.
         bool enabled=!prep_mode || !std::strcmp(prep_mode,"auto") || !std::strcmp(prep_mode,"dma");
         bool pipe=enabled;
-        const char *pipeline=execution_option("KUNLUN_ATTENTION_PREP_PIPELINE");if(pipeline && !std::strcmp(pipeline,"0"))pipe=false;
         // Interleaved query rows need many small DMA requests: keep their CL range.
         bool dma=enabled && (p.b.ne[1]==1 || p.b.nb[1]==p.b.ne[0]*tensor4_bytes(p.b) || (prep_mode && !std::strcmp(prep_mode,"dma")));
         for(int d=1;d<4;++d)if(p.b.ne[d]>1 && p.b.nb[d]%32)dma=false;
@@ -181,21 +175,6 @@ bool attention_matmul(Kernel &kernel,int id,void *y,size_t yb,const void *a,size
             auto &range=attention_program(*kernel.impl_,&Kernel::Impl::attention_range,id);
             auto range_config=attention_config(p.b,p.b);
             attention_launch(range,id,"kunlun-attention-range",range_config,{state.correction,b});check(xpu_wait());
-        }
-        if(execution_option("KUNLUN_ATTENTION_PREP_VERIFY")){
-            std::vector<unsigned char> original(tensor4_span(p.b)),packed(tensor4_span(pb)),left(tensor4_span(pa));
-            size_t tasks=(size_t)(p.b.ne[1]+31)/32*p.b.ne[2]*p.b.ne[3];std::vector<float> scales(tasks*8),am(8);
-            check(xpu_memcpy(original.data(),b,original.size(),XPU_DEVICE_TO_HOST));check(xpu_memcpy(packed.data(),half,packed.size(),XPU_DEVICE_TO_HOST));
-            check(xpu_memcpy(left.data(),a,left.size(),XPU_DEVICE_TO_HOST));check(xpu_memcpy(scales.data(),state.correction,scales.size()*4,XPU_DEVICE_TO_HOST));check(xpu_memcpy(am.data(),state.input_max,32,XPU_DEVICE_TO_HOST));check(xpu_wait());
-            auto read=[](const std::vector<unsigned char>&v,const Tensor4Layout &t,int k,int r,int h,int ba){size_t off=(size_t)k*t.nb[0]+(size_t)r*t.nb[1]+(size_t)h*t.nb[2]+(size_t)ba*t.nb[3];float f;if(t.type==InputType::f32)std::memcpy(&f,v.data()+off,4);else{_Float16 hf;std::memcpy(&hf,v.data()+off,2);f=hf;}return f;};
-            int errors=0,cast_errors=0,over=0,zero_cast=0,amax_errors=0,mt=(p.b.ne[1]+31)/32;
-            for(int ba=0;ba<p.b.ne[3];++ba)for(int h=0;h<p.b.ne[2];++h)for(int mi=0;mi<mt;++mi){float maximum=0;for(int r=mi*32;r<std::min(mi*32+32,p.b.ne[1]);++r)for(int z=0;z<p.b.ne[0];++z){float v=read(original,p.b,z,r,h,ba);maximum=std::max(maximum,std::fabs(v));}
-                float expected=(float)(_Float16)maximum,actual=scales[((ba*p.b.ne[2]+h)*mt+mi)*8];if(actual!=expected)++errors;
-                for(int r=mi*32;r<std::min(mi*32+32,p.b.ne[1]);++r)for(int z=0;z<p.b.ne[0];++z){float orig=read(original,p.b,z,r,h,ba),v=read(packed,pb,z,r,h,ba),gold=(float)(_Float16)orig;if(v!=gold)++cast_errors;if(std::fabs(v)>actual)++over;if(orig!=0 && v==0)++zero_cast;}
-            }
-            float amax=0;for(int ba=0;ba<pa.ne[3];++ba)for(int h=0;h<pa.ne[2];++h)for(int r=0;r<pa.ne[1];++r)for(int z=0;z<pa.ne[0];++z)amax=std::max(amax,std::fabs(read(left,pa,z,r,h,ba)));
-            float actual_am=am[0];for(int j=1;j<4;++j)actual_am=std::max(actual_am,am[j]);if(actual_am!=amax)++amax_errors;
-            std::fprintf(stderr,"PREP_VERIFY range_tasks=%zu range_errors=%d cast_errors=%d amax_errors=%d over_scale=%d cast_zero=%d amax=%.9g partials=%.9g,%.9g,%.9g,%.9g\n",tasks,errors,cast_errors,amax_errors,over,zero_cast,amax,am[0],am[1],am[2],am[3]);require(!errors&&!cast_errors&&!amax_errors&&!over);
         }
         trace("range");
         if(timing)core_begin=std::chrono::steady_clock::now();
@@ -241,7 +220,7 @@ bool attention_softmax(Kernel &kernel,int id,void *y,size_t yb,const void *x,siz
     cfg.type_b=p.has_mask && p.mask.type==InputType::f16?1:0;cfg.round_b=p.y.type==InputType::f16?1:0;
     // A complete row and the conversion tile fit the checked KL1 local stack.
     // Longer rows retain the original F32 streaming implementation.
-    const char *mode=execution_option("KUNLUN_ATTENTION_SOFTMAX");
+    const char *mode=kunlun::execution_option(kunlun::ExecutionOption::attention_softmax);
     bool fast=p.x.ne[0]<=3072 && (!mode || std::strcmp(mode,"legacy"));
     bool typed=!fast && (p.x.type==InputType::f16 || p.y.type==InputType::f16);
     auto &state=attention_program(*kernel.impl_,fast?&Kernel::Impl::attention_sm_fast:(typed?&Kernel::Impl::attention_sm_typed:&Kernel::Impl::attention_sm),id);

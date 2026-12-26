@@ -1,3 +1,4 @@
+#include "experiment.h"
 #include <kunlun/k200.h>
 #include <algorithm>
 #include <chrono>
@@ -28,7 +29,7 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char**argv){
-    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+    kunlun::OptionScope sweep(k200_experiment);
 
  if(argc!=13){fprintf(stderr,"usage: %s pd N Q heads batches input-bytes output-bytes mask-bytes pattern gap permute inplace\n",argv[0]);return 2;}
  int pd=atoi(argv[1]),n=atoi(argv[2]),q=atoi(argv[3]),heads=atoi(argv[4]),batches=atoi(argv[5]),xb=atoi(argv[6]),yb=atoi(argv[7]),mb=atoi(argv[8]),pat=atoi(argv[9]),gap=atoi(argv[10]),perm=atoi(argv[11]),alias=atoi(argv[12]);
@@ -55,7 +56,7 @@ int main(int argc,char**argv){
  std::vector<float>old;int pass=1;
  for(const char*mode:{"legacy","fast"}){
   if((xb==2||yb==2)&&strcmp(mode,"legacy")&&strcmp(mode,"fast"))continue;
-  setenv("KUNLUN_ATTENTION_SOFTMAX",mode,1);Kernel kernel;void*out=alias?x.ptr():y.ptr();size_t bytes=alias?x.bytes():y.bytes();
+  setenv("K200_TEST_ATTENTION_SOFTMAX",mode,1);Kernel kernel;void*out=alias?x.ptr():y.ptr();size_t bytes=alias?x.bytes():y.bytes();
   x.raw=original;x.upload();auto run=[&]{return attention_softmax(kernel,pd,out,bytes,x.ptr(),x.bytes(),mb?mask.ptr():nullptr,mb?mask.bytes():0,sm);};require(run());
   std::vector<double>times;for(int t=0;t<(alias?1:7);++t){if(alias){x.raw=original;x.upload();}auto start=std::chrono::steady_clock::now();require(run());times.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());}
   Tensor&z=alias?x:y;z.download();Error cpu,delta;int classes=0,oldclasses=0,changed=0;idx=0;std::vector<float>values;

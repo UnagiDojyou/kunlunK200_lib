@@ -9,7 +9,7 @@ p.add_argument('--seconds', type=float, default=60)
 p.add_argument('command', nargs=argparse.REMAINDER)
 a=p.parse_args()
 cmd=a.command[1:] if a.command and a.command[0]=='--' else a.command
-root=Path(os.environ.get('KUNLUN_LOG_DIR',str(Path.cwd()/'results'))).resolve()
+root=Path(os.environ.get('K200_TEST_LOG_DIR',str(Path.cwd()/'results'))).resolve()
 root.mkdir(parents=True,exist_ok=True)
 latch=root/'THERMAL_ABORT'
 if latch.exists():

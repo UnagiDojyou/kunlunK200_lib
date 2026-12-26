@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-bench="${K200_BENCH:-k200-bench}"
-guard="${K200_GUARD:-k200-thermal-guard}"
-export KUNLUN_LOG_DIR="${KUNLUN_LOG_DIR:-$PWD/local-results}"
-mkdir -p "$KUNLUN_LOG_DIR"
+bench="${K200_TEST_BENCH:-k200-bench}"
+guard="${K200_TEST_GUARD:-k200-thermal-guard}"
+export K200_TEST_LOG_DIR="${K200_TEST_LOG_DIR:-$PWD/local-results}"
+mkdir -p "$K200_TEST_LOG_DIR"
 run() {
     local name="$1"; shift
-    "$guard" --name "$name" --seconds 120 -- "$@" >"$KUNLUN_LOG_DIR/$name.txt" 2>&1 || { tail -30 "$KUNLUN_LOG_DIR/$name.txt"; return 1; }
-    tail -3 "$KUNLUN_LOG_DIR/$name.txt"
+    "$guard" --name "$name" --seconds 120 -- "$@" >"$K200_TEST_LOG_DIR/$name.txt" 2>&1 || { tail -30 "$K200_TEST_LOG_DIR/$name.txt"; return 1; }
+    tail -3 "$K200_TEST_LOG_DIR/$name.txt"
 }
 for pd in 0 1; do
     run "library-memory-$pd" "$bench" memory f32 "$pd"

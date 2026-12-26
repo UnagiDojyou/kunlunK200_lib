@@ -1,3 +1,4 @@
+#include "experiment.h"
 #include <kunlun/k200.h>
 #include <algorithm>
 #include <chrono>
@@ -29,7 +30,7 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(){
-    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+    kunlun::OptionScope sweep(k200_experiment);
 
  Flash4Layout p{};p.q=dense(64,33,8,2);p.k=dense(64,288,2,1,InputType::f16);p.v=p.k;p.y=dense(64,8,33,2);p.mask=dense(288,33,2,1);p.has_mask=true;p.scale=.125f;
  require(!*flash_attention_reason(p));int rejected=0;
@@ -46,7 +47,7 @@ int main(){
   std::vector<unsigned char>indices(5*ib);for(int row=0;row<5;++row){int64_t idx=target[row];memcpy(indices.data()+row*ib,&idx,ib);for(int x=0;x<width;++x){_Float16 value=(_Float16)src.get(x,row);memcpy(expected.data()+dst.off(x,target[row]),&value,2);}}
   Buffer ids(pd,indices.size());check(copy(ids.data(),indices.data(),indices.size(),host_to_device));check(wait());
   SetRowsLayout kv{};kv.width=width;kv.rows=5;kv.dim2=kv.dim3=1;for(int d=0;d<4;++d)kv.source_stride[d]=sl.nb[d];for(int d=0;d<3;++d)kv.destination_stride[d]=dl.nb[d+1];kv.index_stride[0]=ib;kv.index_stride[1]=5*ib;kv.index_stride[2]=5*ib;kv.index_extent[0]=kv.index_extent[1]=1;kv.source_bytes=sb;kv.index_bytes=ib;kv.destination_rows=8;
-  Kernel kernel;setenv("KUNLUN_FLASH_KV","1",1);require(set_rows_f16(kernel,pd,dst.ptr(),dst.bytes(),src.ptr(),src.bytes(),ids.data(),ids.size(),kv));dst.download();src.download();require(dst.raw==expected&&src.raw==original);
+  Kernel kernel;setenv("K200_TEST_FLASH_KV","1",1);require(set_rows_f16(kernel,pd,dst.ptr(),dst.bytes(),src.ptr(),src.bytes(),ids.data(),ids.size(),kv));dst.download();src.download();require(dst.raw==expected&&src.raw==original);
   printf("FLASH_KV_CONTRACT pd=%d width=%d source_bytes=%d index_bytes=%d duplicate=%d pass=1\n",pd,width,sb,ib,duplicate);++checks;
  }
  printf("FLASH_KV_CONTRACT checks=%d pass=1\n",checks);return 0;

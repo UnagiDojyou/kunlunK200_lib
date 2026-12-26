@@ -1,3 +1,4 @@
+#include "experiment.h"
 #include <kunlun/k200.h>
 #include "xpu/runtime.h"
 #include "native-q4-reference.h"
@@ -28,7 +29,7 @@ struct L3{void*p=nullptr;size_t bytes;L3(size_t n):bytes(n){kunlun::check(xpu_ma
 static std::vector<unsigned char>weights(int k,int n,uint32_t seed){int blocks=k/32;std::vector<unsigned char>b((size_t)n*blocks*18);for(int row=0;row<n;++row)for(int block=0;block<blocks;++block){auto*p=b.data()+((size_t)row*blocks+block)*18;auto h=native_q4_bench::random(seed);float d=std::ldexp((8+h%9)/1024.f,int((h>>4)%7)-3);if(h&0x80000000)d=-d;_Float16 half=(_Float16)d;std::memcpy(p,&half,2);for(int j=0;j<16;++j)p[j+2]=native_q4_bench::random(seed);}return b;}
 static void samples(const char*key,const std::vector<double>&v){std::printf(",\"%s\":[",key);for(size_t i=0;i<v.size();++i)std::printf("%s%.9f",i?",":"",v[i]);std::printf("]");}
 int main(int argc,char**argv){
-    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+    kunlun::OptionScope sweep(k200_experiment);
 try{
  ensure(argc==6,"PD K N pattern trials");int pd=std::stoi(argv[1]),k=std::stoi(argv[2]),n=std::stoi(argv[3]),pattern=std::stoi(argv[4]),trials=std::stoi(argv[5]);
  ensure(pd>=0&&pd<=1&&((k==4096&&n==11008)||(k==2048&&n==5632))&&pattern>=0&&pattern<=3&&trials>=3&&trials<=51,"arguments");
@@ -38,7 +39,7 @@ try{
  kunlun::CommonQ4Workspace workspace;kunlun::CommonQ4ActivationLease lease;uint64_t generation=0;
  auto prepare=[&](){ensure(kunlun::common_q4_prepare(workspace,pd,x,k,1,kunlun::InputType::f32,++generation,lease),"prepare");};
  auto pair=[&](){return kunlun::common_q4_matmul_pair(workspace,pd,y0,y1,w0,w1,lease,generation);};
- auto invoke=[&](int mode){setenv("GGML_KUNLUN_Q4_GATE_UP_PAIR",mode?"1":"0",1);auto start=Clock::now();prepare();
+ auto invoke=[&](int mode){setenv("K200_TEST_Q4_GATE_UP_PAIR",mode?"1":"0",1);auto start=Clock::now();prepare();
   if(mode)ensure(pair(),"pair API refused");else{ensure(kunlun::common_q4_matmul_shared(workspace,pd,y0,w0,lease,generation),"old gate");ensure(kunlun::common_q4_matmul_shared(workspace,pd,y1,w1,lease,generation),"old up");}
   return std::chrono::duration<double,std::milli>(Clock::now()-start).count();};
  for(int epoch=0;epoch<2;++epoch){std::vector<float>values(k);for(int j=0;j<k;++j){float v=3.3f*std::sin(j*.071f+epoch*.13f);if(pattern==1)v=0;if(pattern==2)v=-std::fabs(v);if(pattern==3)v=j%4==0?1e30f:j%4==1?-1e30f:j%4==2?1e-35f:-1e-35f;values[j]=v;}
@@ -52,8 +53,8 @@ try{
  for(int i=0;i<3;++i){invoke(0);invoke(1);}std::vector<double>times[2];
  for(int trial=0;trial<trials;++trial)for(int step=0;step<2;++step){int mode=trial%2?1-step:step;times[mode].push_back(invoke(mode));}
  auto before0=read(out0.data(),out0.size()),before1=read(out1.data(),out1.size());
- for(const char *flag:{"0","invalid"}){setenv("GGML_KUNLUN_Q4_GATE_UP_PAIR",flag,1);ensure(!pair(),"disabled API accepted");}
- unsetenv("GGML_KUNLUN_Q4_GATE_UP_PAIR");ensure(!pair(),"unset API accepted");setenv("GGML_KUNLUN_Q4_GATE_UP_PAIR","1",1);
+ for(const char *flag:{"0","invalid"}){setenv("K200_TEST_Q4_GATE_UP_PAIR",flag,1);ensure(!pair(),"disabled API accepted");}
+ unsetenv("K200_TEST_Q4_GATE_UP_PAIR");ensure(!pair(),"unset API accepted");setenv("K200_TEST_Q4_GATE_UP_PAIR","1",1);
  ensure(!kunlun::common_q4_matmul_pair(workspace,1-pd,y0,y1,w0,w1,lease,generation),"wrong PD accepted");
  ensure(!kunlun::common_q4_matmul_pair(workspace,pd,y0,y1,w0,w1,lease,generation-1),"wrong generation");
  ensure(!kunlun::common_q4_matmul_pair(workspace,pd,y0,y0,w0,w1,lease,generation),"output alias");

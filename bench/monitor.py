@@ -105,7 +105,7 @@ def summarize(rows: list[dict], path: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--smi", default=os.environ.get("XPU_SMI", "xpu_smi"))
+    ap.add_argument("--smi", default=os.environ.get("K200_TEST_XPU_SMI", "xpu_smi"))
     ap.add_argument("--interval", type=float, default=0.25)
     ap.add_argument("--out", required=True, help="CSV path")
     ap.add_argument("--summary", default="", help="text summary path")

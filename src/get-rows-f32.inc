@@ -16,10 +16,6 @@ bool get_rows_f32(Kernel &kernel,int id,void *output,size_t output_bytes,const v
     load_kernel(p,"kunlun-get-rows-f32",id);
     if(!p.scratch){p.scratch_size=256;p.scratch=allocate(id,p.scratch_size);require(p.scratch);}
     int chunk=rows==1?64:1024;
-    if(const char*s=execution_option("KUNLUN_GET_ROWS_F32_TILE")) {
-        if(!std::strcmp(s,"64"))chunk=64;
-        else if(!std::strcmp(s,"1024"))chunk=1024;
-    }
     void *status=p.scratch;
     native_launch(p,{native_arg(output),native_arg(input),native_arg(indices),native_arg(status),native_arg(k),native_arg(n),native_arg(rows),native_arg(chunk)},16);
     check(xpu_wait());

@@ -1,3 +1,4 @@
+#include "experiment.h"
 #include <kunlun/k200.h>
 #include <algorithm>
 #include <chrono>
@@ -30,7 +31,7 @@ static void decode(const unsigned char *b, float *weights) {
     }
 }
 int main(int argc, char **argv) {
-    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+    kunlun::OptionScope sweep(k200_experiment);
 
     using namespace kunlun;
     require(argc == 6);
@@ -82,11 +83,11 @@ int main(int argc, char **argv) {
         implementation_energy+=quantized*quantized;
     }
     require(implementation_err/implementation_energy<1e-10 && err/energy<1e-3);
-    const char *setting=std::getenv("KUNLUN_Q6_K_LEGACY");
+    const char *setting=std::getenv("K200_TEST_Q6_K_LEGACY");
     bool was_set=setting;
     std::string saved=setting?setting:"";
     std::vector<float> first=result, other(result.size());
-    setenv("KUNLUN_Q6_K_LEGACY",saved=="1"?"0":"1",1);
+    setenv("K200_TEST_Q6_K_LEGACY",saved=="1"?"0":"1",1);
     run();check(copy(other.data(),dy.data(),other.size()*4,device_to_host));
     double cross_error=0,cross_energy=0,cross_maximum=0;
     for(int j=0;j<n;++j){
@@ -96,7 +97,7 @@ int main(int argc, char **argv) {
         cross_maximum=std::max(cross_maximum,std::abs(delta));
     }
     require(cross_error/cross_energy<1e-10);
-    if(was_set)setenv("KUNLUN_Q6_K_LEGACY",saved.c_str(),1);else unsetenv("KUNLUN_Q6_K_LEGACY");
+    if(was_set)setenv("K200_TEST_Q6_K_LEGACY",saved.c_str(),1);else unsetenv("K200_TEST_Q6_K_LEGACY");
     run();check(copy(other.data(),dy.data(),other.size()*4,device_to_host));
     require(std::memcmp(first.data(),other.data(),first.size()*4)==0);
     std::printf("Q6_MODE_REUSE cross_nmse=%.12g cross_maxabs=%.12g a8_f64_maxabs=%.12g repeat_bitwise=1\n",cross_error/cross_energy,cross_maximum,implementation_maximum);

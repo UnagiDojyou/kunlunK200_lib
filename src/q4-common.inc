@@ -4,7 +4,7 @@
 bool common_q4_supported(int k, int n) { return k > 0 && k <= 16384 && n > 0 && n <= 32000; }
 static std::atomic<uint64_t> common_q4_generation_counter{0};
 static bool v7_wave60_eligible(const WeightConfig & c, int k, int n) {
-    if (!c.v7 || !c.wave60) return false;
+    if (!c.v7() || !c.wave60) return false;
     if (c.tp_wave60 &&
         ((k == 4096 && (n == 5504 || n == 2048)) ||
          ((k == 5504 || k == 2048) && n == 4096))) return true;
@@ -31,89 +31,19 @@ static int pp_w8_k_tile_for(int k) {
 static int pp_w8_k_pad_for(int k) {
     return (k == 11008) ? 11136 : k;
 }
-static int parse_blk_layer(const char * name) {
-    if (!name) return -1;
-    const char * p = std::strstr(name, "blk.");
-    if (!p) return -1;
-    p += 4;
-    if (*p < '0' || *p > '9') return -1;
-    int l = 0;
-    while (*p >= '0' && *p <= '9') { l = l * 10 + (*p - '0'); ++p; }
-    return (*p == '.') ? l : -1;
-}
-static bool is_outlier_blk_layer(int l) {
-    return l == 0 || l == 1 || l == 29 || l == 30 || l == 31;
-}
-static bool is_gu_safe_layer(int l) {
-    return l >= 2 && l <= 28;
-}
-static bool is_down_low_sens_layer(int l) {
-    return (l >= 4 && l <= 11) || (l >= 24 && l <= 28);
-}
-static char parse_proj_tag(const char * name) {
-    if (!name) return 0;
-    if (std::strstr(name, "attn_q"))      return 'q';
-    if (std::strstr(name, "attn_k"))      return 'k';
-    if (std::strstr(name, "attn_v"))      return 'v';
-    if (std::strstr(name, "attn_output")) return 'o';
-    if (std::strstr(name, "ffn_gate"))    return 'g';
-    if (std::strstr(name, "ffn_up"))      return 'u';
-    if (std::strstr(name, "ffn_down"))    return 'd';
-    return 0;
-}
+// Only canonical 7B FFN projections participate. Model-wide validation belongs
+// to the loader; unnamed or unrelated weights never acquire a W4 layout.
 static bool pp_w4_eligible(const WeightConfig & c, int k, int n, const char * name) {
-    if (!pp_w8_shape(k, n) || !c.pp_w4) return false;
-    const int layer = parse_blk_layer(name);
-    if (layer >= 0 && (layer < c.min_layer || layer > c.max_layer)) return false;
-    const char * projs = c.projections.c_str();
-    if (projs && *projs) {
-        char tag = parse_proj_tag(name);
-        return tag != 0 && std::strchr(projs, tag) != nullptr;
-    }
-    const char * m = c.mode.c_str();
-    if (m && *m) {
-        if (std::strcmp(m, "all") == 0)      return true;
-        if (std::strcmp(m, "all_mid") == 0)  return !is_outlier_blk_layer(layer);
-        if (std::strcmp(m, "attn") == 0)     return (k == 4096 && n == 4096);
-        if (std::strcmp(m, "ffn") == 0)      return !(k == 4096 && n == 4096);
-        if (std::strcmp(m, "gu") == 0)       return (k == 4096 && n == 11008);
-        if (std::strcmp(m, "gu_mid") == 0)   return (k == 4096 && n == 11008) && (layer >= 2 && layer <= 27);
-        if (std::strcmp(m, "gu_2_28") == 0)  return (k == 4096 && n == 11008) && is_gu_safe_layer(layer);
-        if (std::strcmp(m, "guo_2_28") == 0) {
-            char tag = parse_proj_tag(name);
-            return (tag == 'g' || tag == 'u' || tag == 'o') && is_gu_safe_layer(layer);
-        }
-        if (std::strcmp(m, "smart") == 0) {
-            char tag = parse_proj_tag(name);
-            if ((tag == 'g' || tag == 'u' || tag == 'o') && is_gu_safe_layer(layer)) return true;
-            if (tag == 'd' && is_down_low_sens_layer(layer)) return true;
-            return false;
-        }
-        if (std::strcmp(m, "guvo_2_28") == 0) {
-            char tag = parse_proj_tag(name);
-            return (tag == 'g' || tag == 'u' || tag == 'v' || tag == 'o') && is_gu_safe_layer(layer);
-        }
-        if (std::strcmp(m, "gud_2_28") == 0) {
-            char tag = parse_proj_tag(name);
-            return (tag == 'g' || tag == 'u' || tag == 'd') && is_gu_safe_layer(layer);
-        }
-        if (std::strcmp(m, "down") == 0)     return (k == 11008 && n == 4096);
-        if (std::strcmp(m, "down_no1") == 0) return (k == 11008 && n == 4096) && !is_outlier_blk_layer(layer);
-        if (std::strcmp(m, "no_down") == 0)  return !(k == 11008 && n == 4096);
-        if (std::strcmp(m, "ffn_mid") == 0 || std::strcmp(m, "ffn_all_mid") == 0) {
-            if (k == 4096 && n == 4096) return false;
-            return !is_outlier_blk_layer(layer);
-        }
-    }
-    if (c.ffn_only && k == 4096 && n == 4096) return false;
-    // Default (smart): sensitivity-aware W4 with coarse-to-fine + iterative LS scale refit:
-    //   - W4 on ffn_gate, ffn_up, attn_output for blk.2..28, plus ffn_down on low-sensitivity blk.4..11,24..28
-    //   - W8 on attn_q/k/v, sensitive ffn_down (blk.12..23), and boundary layers (blk.0,1,29..31)
-    // Saves ~1.74 GB weight HBM vs W8 while keeping PP512 >= W8 speed and PPL within +2.6% of W8.
-    char tag = parse_proj_tag(name);
-    if ((tag == 'g' || tag == 'u' || tag == 'o') && is_gu_safe_layer(layer)) return true;
-    if (tag == 'd' && is_down_low_sens_layer(layer)) return true;
-    return false;
+    if (!c.pp_w4() || !name || std::strncmp(name, "blk.", 4)) return false;
+    const char * p = name + 4;
+    if (*p < '1' || *p > '9') return false;
+    int layer = *p++ - '0';
+    if (*p >= '0' && *p <= '9') layer = layer * 10 + (*p++ - '0');
+    if (layer < 2 || layer > 28) return false;
+    if (k == 4096 && n == 11008)
+        return !std::strcmp(p, ".ffn_gate.weight") || !std::strcmp(p, ".ffn_up.weight");
+    return c.profile == WeightProfile::gud && k == 11008 && n == 4096 &&
+           !std::strcmp(p, ".ffn_down.weight");
 }
 static size_t pp_w8_bytes(int k, int n) {
     return (size_t)n * (size_t)pp_w8_k_pad_for(k);
@@ -131,10 +61,11 @@ size_t common_q4_size(int k, int n, const char * tensor_name) {
 }
 
 Q4Plan::Q4Plan(const WeightConfig & c, int k, int n, const char * name)
-    : k_(k), n_(n), w8_pp_(c.w8_pp && k % 32 == 0), allow_w8_(c.pp_w8 && pp_w8_shape(k,n)), threshold_(c.max_nmse) {
+    : k_(k), n_(n), w8_pp_(c.w8_pp && k % 32 == 0), allow_w8_(c.pp_w8() && pp_w8_shape(k,n)) {
     if (!common_q4_supported(k,n)) throw std::invalid_argument("Unsupported Kunlun Q4 shape");
     if (pp_w4_eligible(c, k, n, name)) {
         layout_ = Q4Layout::pp4;
+        allow_w8_ = c.allow_w8_fallback;
         // An explicitly enabled fallback must fit before the first upload.
         size_ = allow_w8_ ? pp_w8_bytes(k,n) : pp_w4_bytes(k,n);
         return;
@@ -146,17 +77,19 @@ Q4Plan::Q4Plan(const WeightConfig & c, int k, int n, const char * name)
     } else if (v7_wave60_eligible(c,k,n)) {
         layout_ = Q4Layout::wave60;
         size_ = std::max(size_, v7_wave60_bytes(k,n));
-    } else if (c.v7 && c.wave102 && n <= 16384 && n >= 256 && n % 256 == 0 && k >= 4096 && k % 32 == 0) {
+    } else if (c.v7() && c.wave102 && n <= 16384 && n >= 256 && n % 256 == 0 && k >= 4096 && k % 32 == 0) {
         layout_ = Q4Layout::wave102;
         size_ = std::max(size_, v7_wave102_bytes(k,n));
-    } else if (c.v7 && n <= 16384 && n >= 64 && n % 64 == 0 && k % 32 == 0) {
+    } else if (c.v7() && n <= 16384 && n >= 64 && n % 64 == 0 && k % 32 == 0) {
         layout_ = Q4Layout::v7;
     }
 }
 
 Q4Layout Q4Plan::resolve(double nmse) const {
     if (layout_ != Q4Layout::pp4) return layout_;
-    if (std::isfinite(nmse) && nmse <= threshold_) return layout_;
+    if (!std::isfinite(nmse) || nmse < 0.0)
+        throw std::runtime_error("Kunlun invalid W4 NMSE, expected a finite nonnegative value");
+    if (nmse <= threshold_) return layout_;
     if (allow_w8_ && size_ >= pp_w8_bytes(k_,n_)) return Q4Layout::pp8;
     char message[192];
     std::snprintf(message, sizeof(message),
@@ -165,20 +98,9 @@ Q4Layout Q4Plan::resolve(double nmse) const {
 }
 
 static bool w8_pp_enabled() { return current_weights().w8_pp; }
-static bool w8_pt_enabled() {
-    const char * s = execution_option("KUNLUN_W8_PT");
-    return !s || std::strcmp(s, "0") != 0;
-}
-static bool w8_needs_perrow(int k) {
-    const char * s = execution_option("KUNLUN_W8_PERROW");
-    if (s && std::strcmp(s, "down") == 0) return k == 5504;
-    if (s && std::strcmp(s, "none") == 0) return false;
-    return true;
-}
-static bool w8_quant_sdnn_enabled() {
-    const char * s = execution_option("KUNLUN_W8_QUANT_SDNN");
-    return !s || std::strcmp(s, "0") != 0;
-}
+static constexpr bool w8_pt_enabled() { return true; }
+static constexpr bool w8_needs_perrow(int) { return true; }
+static constexpr bool w8_quant_sdnn_enabled() { return true; }
 static inline float q4_h2f(uint16_t h) {
     int exp = (h >> 10) & 31;
     uint32_t mant = h & 1023u;
@@ -204,19 +126,9 @@ static inline uint16_t q4_f2h(float f) {
     if (r & 0x800000u) { r = 0; ++exp; if (exp >= 31) return (uint16_t)(sign | 0x7BFFu); }
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (r >> 13));
 }
-static size_t w8_scratch_target_bytes() {
-    const char * s = execution_option("KUNLUN_W8_SCRATCH_MB");
-    if (s) {
-        long mb = std::strtol(s, nullptr, 10);
-        if (mb >= 1 && mb <= 64) return (size_t)mb * 1024 * 1024;
-    }
-    return 8u * 1024u * 1024u; // 8 MiB fits in L3 alongside FlashAttention (6.06 MiB)
-}
-static bool w8_scratch_force_hbm() {
-    const char * s = execution_option("KUNLUN_W8_SCRATCH_HBM");
-    return s && std::strcmp(s, "1") == 0;
-}
-static bool v7_gemv_enabled() { return current_weights().v7; }
+static constexpr size_t w8_scratch_target_bytes() { return 8u << 20; }
+static constexpr bool w8_scratch_force_hbm() { return false; }
+static bool v7_gemv_enabled() { return current_weights().v7(); }
 template<typename Visit>
 static void visit_v7_chunks(int nt, int kb, bool super96, Visit visit) {
     int t_arr[96], k_arr[96];
@@ -995,7 +907,7 @@ struct CommonActivationStorage {
     int w8_quant_mode=1;
     CommonQ4ActivationStatistics stats{};
     CommonActivationStorage() {
-        const char * p=execution_option("KUNLUN_Q4_ACT_PROFILE"); profile=p && !std::strcmp(p,"1");
+        profile = kunlun::device_config().trace >= 2;
     }
 };
 void common_invalidate(CommonActivationStorage & s) {
@@ -1077,24 +989,21 @@ namespace {
 bool common_tp_wo_m1(const CommonQ4Workspace::Impl & s, const CommonQ4Info & a) {
     return s.tp_mode && s.submit_only && a.k==2048 && a.kp==2048 && a.n==4096 && a.np==4096;
 }
-bool common_wo_option(const char * name, bool default_value=false) {
+bool common_wo_option(ExecutionOption name, bool default_value=false) {
     const char * value=execution_option(name);
     return value ? !std::strcmp(value,"1") : default_value;
 }
 bool common_tp_wo_gemv_enabled() {
-    return common_wo_option("GGML_KUNLUN_TP_WO_GEMV",true) &&
-        common_wo_option("KUNLUN_Q4_MAC_DMA",true) &&
-        common_wo_option("KUNLUN_Q4_NMAJOR",true) &&
-        common_wo_option("KUNLUN_Q4_DMA_ADDR32",true);
+    return common_wo_option(kunlun::ExecutionOption::q4_mac_dma,true) &&
+        common_wo_option(kunlun::ExecutionOption::q4_nmajor,true) &&
+        common_wo_option(kunlun::ExecutionOption::q4_dma_addr32,true);
 }
 bool common_tp_fast(const CommonQ4Workspace::Impl & s,const CommonQ4Info & a) {
-    const char * mode=kunlun_default_on("GGML_KUNLUN_TP_FAST");
-    return s.tp_mode && mode && !std::strcmp(mode,"1") && a.k==5504 && a.kp==5632 && a.n==4096 && a.np==4096;
+    return s.tp_mode && a.k==5504 && a.kp==5632 && a.n==4096 && a.np==4096;
 }
 bool common_row_dispatch(const CommonQ4Workspace::Impl & s,const CommonQ4Info & a) {
     if(s.submit_only && common_tp_fast(s,a))return true;
-    const char * mode=kunlun_default_on("GGML_KUNLUN_ROW_DISPATCH");
-    if(!s.submit_only || (!s.tp_mode && (!mode || std::strcmp(mode,"1"))) || a.k!=a.kp)return false;
+    if(!s.submit_only || a.k!=a.kp)return false;
     return (a.k==2048 && (a.np==256 || a.np==1024 || a.np==2816)) ||
            (a.k==4096 && (a.np==2048 || a.np==5632)) ||
            (a.k==5632 && a.np==1024) || (a.k==11008 && a.np==2048);
@@ -1110,10 +1019,10 @@ bool common_stream_shape(const CommonQ4Info & a) {
     return false;
 }
 bool common_stream_enabled(CommonQ4Workspace::Impl & s,const CommonQ4Info & a) {
-    const char * mode=execution_option("KUNLUN_Q4_MAC_DMA");
+    const char * mode=kunlun::execution_option(kunlun::ExecutionOption::q4_mac_dma);
     if(mode && !std::strcmp(mode,"0"))return false;
     if(mode && std::strcmp(mode,"1")) {
-        if(!s.mac_invalid_logged)std::fprintf(stderr,"Kunlun Q4 MAC/DMA: invalid KUNLUN_Q4_MAC_DMA=%s; using stable path\n",mode);
+        if(!s.mac_invalid_logged)std::fprintf(stderr,"Kunlun Q4 MAC/DMA: invalid MAC/DMA setting %s; using stable path\n",mode);
         s.mac_invalid_logged=true;return false;
     }
     if(common_stream_shape(a) || common_row_dispatch(s,a))return true;
@@ -1122,7 +1031,7 @@ bool common_stream_enabled(CommonQ4Workspace::Impl & s,const CommonQ4Info & a) {
     s.mac_shape_logged=true;return false;
 }
 bool common_addr32_enabled(const CommonQ4Info & a, bool row=false) {
-    const char * mode=kunlun_default_on("KUNLUN_Q4_DMA_ADDR32");
+    const char * mode=kunlun_default_on(kunlun::ExecutionOption::q4_dma_addr32);
     if(!mode || std::strcmp(mode,"1"))return false;
     if(row)return true;
     if(a.k!=a.kp || a.n!=a.np)return false;
@@ -1132,7 +1041,7 @@ bool common_addr32_enabled(const CommonQ4Info & a, bool row=false) {
            (a.k==5632 && a.n==2048);
 }
 bool common_fast_sum_enabled(const CommonQ4Info & a, bool row=false) {
-    const char * mode=execution_option("KUNLUN_Q4_GEMV_SUM_FAST");
+    const char * mode=kunlun::execution_option(kunlun::ExecutionOption::q4_gemv_sum_fast);
     if(mode && std::strcmp(mode,"1"))return false;
     if(row)return true;
     if(a.k!=a.kp || a.n!=a.np)return false;
@@ -1140,7 +1049,7 @@ bool common_fast_sum_enabled(const CommonQ4Info & a, bool row=false) {
            (a.k==2048 && (a.n==256 || a.n==2048 || a.n==5632)) || (a.k==5632 && a.n==2048);
 }
 bool common_nmajor_enabled(CommonQ4Workspace::Impl & s,const CommonQ4Info & a) {
-    const char * mode=execution_option("KUNLUN_Q4_NMAJOR");
+    const char * mode=kunlun::execution_option(kunlun::ExecutionOption::q4_nmajor);
     if(mode && !std::strcmp(mode,"0"))return false;
     if(!mode || !std::strcmp(mode,"1")) {
         if(common_tp_fast(s,a) || (common_row_dispatch(s,a) && (a.k==4096 || a.k==11008)))return true;
@@ -1163,14 +1072,10 @@ void common_quant_gemv(CommonQ4Workspace::Impl & s, const void * x, int k, int d
     uint64_t begin=common_tick(s.activation->profile);
     native_reserve(s.rest,s.id,(size_t)k*4);native_reserve(s.peaks,s.id,2048);native_reserve(s.peak1,s.id,2048);
     void * r=s.rest->data(), * p0=s.peaks->data(), * p1=s.peak1->data();
-    const char *exact_mode=execution_option("KUNLUN_Q4_QUANT_EXACT");
-    const bool exact=(!exact_mode || !std::strcmp(exact_mode,"1")) && dtype==0 &&
+    const bool exact=dtype==0 &&
         (k==2048 || k==4096 || k==5632 || k==11008);
-    const char *pack_mode=execution_option("KUNLUN_Q4_QUANT_PACK");
-    const char *ext_mode=execution_option("KUNLUN_Q4_QUANT_PACK_EXT");
-    const bool extended=(k==5632 || k==11008) && (!ext_mode || !std::strcmp(ext_mode,"1") ||
-        (k==5632 && !std::strcmp(ext_mode,"5632")) || (k==11008 && !std::strcmp(ext_mode,"11008")));
-    const bool pack=exact && (k==2048 || extended) && (!pack_mode || !std::strcmp(pack_mode,"1"));
+    const bool extended = k == 5632 || k == 11008;
+    const bool pack=exact && (k==2048 || extended);
     native_launch(common_program(s,exact?34:0,exact?"kunlun-common-max-exact":"kunlun-common-max"),{native_arg(p0),native_arg(x),native_arg(k),native_arg(dtype)},16);
     native_launch(common_program(s,pack?37:(exact?35:1),pack?"kunlun-common-main-pack":(exact?"kunlun-common-main-exact":"kunlun-common-main")),{native_arg(q),native_arg(r),native_arg(p1),native_arg(x),native_arg(p0),native_arg(k),native_arg(dtype)},16);
     native_launch(common_program(s,pack?38:(exact?36:2),pack?"kunlun-common-residual-pack":(exact?"kunlun-common-residual-exact":"kunlun-common-residual")),{native_arg(q),native_arg(params),native_arg(r),native_arg(p0),native_arg(p1),native_arg(k)},16);
@@ -1223,8 +1128,7 @@ bool common_gemv(CommonQ4Workspace::Impl & s, void * y, const CommonQ4Info & a, 
     if(addr32 && !s.programs[gemv_program].fn)std::fprintf(stderr,"Kunlun Q4 DMA address32 PD%d: %s K=%d N=%d ABI=1 fence/order unchanged\n",s.id,gemv_name,a.k,a.n);
     if(nmajor && !s.programs[gemv_program].fn)std::fprintf(stderr,"Kunlun Q4 N-major PD%d: shape-selected, ABI=1, unchanged partial order\n",s.id);
     if(stream && !nmajor && !s.programs[gemv_program].fn)std::fprintf(stderr,"Kunlun Q4 MAC/DMA stream PD%d: ABI=1 K=%d N=%d resident_L1D<=524288; original MAC order\n",s.id,a.k,a.n);
-    const bool wo_fast_sum=wo && common_wo_option("GGML_KUNLUN_TP_WO_SUM_FAST",true) &&
-        common_wo_option("KUNLUN_Q4_GEMV_SUM_FAST",true);
+    const bool wo_fast_sum=wo && common_wo_option(kunlun::ExecutionOption::q4_gemv_sum_fast,true);
     const bool fast_sum=wo_fast_sum || (stream && common_fast_sum_enabled(a,common_row_dispatch(s,a)));
     auto & sum=common_program(s,fast_sum?23:4,fast_sum?"kunlun-common-sum-fast":"kunlun-common-sum");
     auto finish=[&,y,partial,scales,k,n,batch,first,mode]() {
@@ -1240,23 +1144,19 @@ bool common_gemv(CommonQ4Workspace::Impl & s, void * y, const CommonQ4Info & a, 
     return true;
 }
 bool common_gemm_owners_enabled(CommonQ4Workspace::Impl & s,int m,int mt,int k,int n,bool tiny_eligible) {
-    const char * mode=execution_option("KUNLUN_Q4_GEMM_OWNERS");
+    const char * mode=kunlun::execution_option(kunlun::ExecutionOption::q4_gemm_owners);
     if(mode && !std::strcmp(mode,"0"))return false;
     if(mode && std::strcmp(mode,"1")) {
         if(!s.gemm_owners_invalid_logged)std::fprintf(stderr,"Kunlun Q4 GEMM owners: invalid setting; existing GEMM selected\n");
         s.gemm_owners_invalid_logged=true;return false;
     }
-    const char * row=kunlun_default_on("GGML_KUNLUN_ROW_DISPATCH");
-    const char * fast=kunlun_default_on("GGML_KUNLUN_TP_FAST");
-    if(s.tp_mode && fast && !std::strcmp(fast,"1") && m==128 && mt==128 && k==5632 && n==4096)return true;
-    if(s.submit_only && (s.tp_mode || (row && !std::strcmp(row,"1"))) && m==128 && mt==128 &&
+    if(s.tp_mode && m==128 && mt==128 && k==5632 && n==4096)return true;
+    if(s.submit_only && m==128 && mt==128 &&
        ((k==2048 && (n==256 || n==1024 || n==2816)) || (k==4096 && (n==2048 || n==5632)) ||
         (k==5632 && n==1024) || (k==11008 && n==2048)))return true;
     if(m==128 && mt==128 && ((k==4096 && (n==4096 || n==11008)) || (k==11008 && n==4096)))return true;
     if(tiny_eligible && m==128 && mt==128) {
-        const char * tiny=kunlun_default_on("KUNLUN_Q4_GEMM_TINY_OWNERS");
-        if(tiny && !std::strcmp(tiny,"1") &&
-           ((k==2048 && (n==256 || n==2048 || n==5632)) || (k==5632 && n==2048)))return true;
+        if(((k==2048 && (n==256 || n==2048 || n==5632)) || (k==5632 && n==2048)))return true;
     }
     if(!s.gemm_owners_shape_logged)std::fprintf(stderr,"Kunlun Q4 GEMM owners: M=%d tileM=%d Kp=%d Np=%d; existing GEMM selected\n",m,mt,k,n);
     s.gemm_owners_shape_logged=true;return false;
@@ -1667,8 +1567,7 @@ bool common_q4_tp_submit(CommonQ4Workspace & work,int id,void * y,const CommonQ4
                          const CommonQ4ActivationLease & lease,uint64_t generation) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     auto & s=*work.impl_;auto a=weight.info();
-    const char * attn=kunlun_default_on("GGML_KUNLUN_TP_ATTENTION");
-    bool attention=attn && !std::strcmp(attn,"1") && ((a.k==4096 && a.n==2048) || (a.k==2048 && a.n==4096));
+    bool attention=((a.k==4096 && a.n==2048) || (a.k==2048 && a.n==4096));
     if (!attention && !((a.k==4096 && a.n==5504) || (a.k==5504 && a.n==4096))) return false;
     s.tp_mode=true;bool ok=common_q4_submit_shared(work,id,y,weight,lease,generation);s.tp_mode=false;return ok;
 }

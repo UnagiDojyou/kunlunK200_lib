@@ -12,20 +12,19 @@ static double ms(Clock::time_point t){return std::chrono::duration<double,std::m
 int main(int argc,char ** argv){
     // PP W8 has a separate LLM validation path and no diagnostic activation view.
     auto config = kunlun::default_weights();
-    config.pp_w8 = false;
     require(argc==9);int pd=std::stoi(argv[1]),k=std::stoi(argv[2]),n=std::stoi(argv[3]),m=std::stoi(argv[4]);
     bool f16=std::string(argv[5])=="f16";int pattern=std::stoi(argv[6]),trials=std::stoi(argv[7]);std::string mode=argv[8];
     require(mode=="common");
     require(pd>=0&&pd<2&&kunlun::common_q4_supported(k,n)&&m>0&&m<=1024&&trials>0&&trials<=31);
     const int blocks=(k+31)/32;
     std::vector<unsigned char> raw((size_t)n*blocks*18);uint32_t rng=0x7340d123;
-    if(const char * file=std::getenv("KUNLUN_Q4_WEIGHT_FILE")){std::ifstream in(file,std::ios::binary|std::ios::ate);require(in.good()&&(size_t)in.tellg()==raw.size());in.seekg(0);in.read((char*)raw.data(),raw.size());require(in.good());}
+    if(const char * file=std::getenv("K200_TEST_Q4_WEIGHT_FILE")){std::ifstream in(file,std::ios::binary|std::ios::ate);require(in.good()&&(size_t)in.tellg()==raw.size());in.seekg(0);in.read((char*)raw.data(),raw.size());require(in.good());}
     else for(int r=0;r<n;++r)for(int b=0;b<blocks;++b){auto p=raw.data()+((size_t)r*blocks+b)*18;uint32_t h=random(rng);float d=std::ldexp((8+h%9)/1024.f,int((h>>4)%7)-3);if(h&0x80000000)d=-d;if((r*13+b)%257==0)d=0;_Float16 hd=(_Float16)d;std::memcpy(p,&hd,2);for(int j=0;j<16;++j)p[2+j]=random(rng);}
     auto x=input(k,m,pattern);
-    if(const char * file=std::getenv("KUNLUN_Q4_ACTIVATION_FILE")){std::ifstream in(file,std::ios::binary);in.read((char*)x.data(),x.size()*4);require(in.good());}
+    if(const char * file=std::getenv("K200_TEST_Q4_ACTIVATION_FILE")){std::ifstream in(file,std::ios::binary);in.read((char*)x.data(),x.size()*4);require(in.good());}
     std::vector<_Float16> hx(x.size());
     if(f16)for(size_t i=0;i<x.size();++i){hx[i]=(_Float16)x[i];x[i]=(float)hx[i];}
-    setenv("K200_PROFILE_PHASE","load",1);
+    setenv("K200_TEST_PROFILE_PHASE","load",1);
     kunlun::Buffer dx(pd,x.size()*(f16?2:4)),dy(pd,((size_t)m*n+128)*4);
     kunlun::select(pd);kunlun::check(kunlun::copy(dx.data(),f16?(const void*)hx.data():x.data(),dx.size(),kunlun::host_to_device));kunlun::check(kunlun::wait());
     std::vector<float> poison(dy.size()/4,-1234567.f);kunlun::check(kunlun::copy(dy.data(),poison.data(),dy.size(),kunlun::host_to_device));
@@ -33,15 +32,14 @@ int main(int argc,char ** argv){
     auto setup=Clock::now();kunlun::CommonQ4Weight weight(pd,kunlun::Q4Plan(config,k,n,nullptr));weight.upload(raw.data(),raw.size());double setup_ms=ms(setup);
     kunlun::CommonQ4Workspace workspace;
     auto invoke=[&](){kunlun::common_q4_matmul(workspace,pd,out,weight,dx.data(),m,f16?kunlun::InputType::f16:kunlun::InputType::f32);};
-    setenv("K200_PROFILE_PHASE","warmup",1);
+    setenv("K200_TEST_PROFILE_PHASE","warmup",1);
     auto t=Clock::now();invoke();double cold=ms(t);invoke();
     std::vector<float> values(poison.size());kunlun::check(kunlun::copy(values.data(),dy.data(),dy.size(),kunlun::device_to_host));kunlun::check(kunlun::wait());
     auto stable=values;std::vector<double> samples;
-    for(int i=0;i<trials;++i){setenv("K200_PROFILE_PHASE","steady",1);t=Clock::now();invoke();samples.push_back(ms(t));setenv("K200_PROFILE_PHASE","validation",1);kunlun::check(kunlun::copy(values.data(),dy.data(),dy.size(),kunlun::device_to_host));require(values==stable);}
+    for(int i=0;i<trials;++i){setenv("K200_TEST_PROFILE_PHASE","steady",1);t=Clock::now();invoke();samples.push_back(ms(t));setenv("K200_TEST_PROFILE_PHASE","validation",1);kunlun::check(kunlun::copy(values.data(),dy.data(),dy.size(),kunlun::device_to_host));require(values==stable);}
     for(int i=0;i<64;++i)require(values[i]==-1234567.f&&values[values.size()-1-i]==-1234567.f);
     auto info=weight.info();auto view=workspace.quantization();int kp=info.kp;
-    const char *w8env=std::getenv("KUNLUN_W8_PP");
-    const bool w8_pp_on=!w8env || std::strcmp(w8env,"0")!=0;
+    const bool w8_pp_on = config.w8_pp;
     const bool w8_pp_view=view.components==2 && (m>1 || weight.v7_wave60()) && w8_pp_on && !f16;
     const bool v7_m1_view=view.components==1 && m==1;
     const bool legacy_multi_view=view.components==1 && m>1;

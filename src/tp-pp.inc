@@ -1,8 +1,4 @@
 // One instance per PD in the two-device graph executor.
-static bool tp_pp_default_on(const char *name) {
-    const char *v = execution_option(name);
-    return !v || std::strcmp(v, "0") != 0;
-}
 struct TPV7Prefill::Impl {
     int id=-1;
     Kernel::Impl gemm{}, gu{}, quant{}, dq{};
@@ -136,13 +132,11 @@ struct TPV7Prefill::Impl {
             std::unique_ptr<Buffer> p(new Buffer(d,bytes));
             check(xpu_memcpy(p->data(),v,bytes,XPU_HOST_TO_DEVICE));return p;
         };
-        if(tp_pp_default_on("KUNLUN_TP_LOOKAHEAD")){
-            ensure_pair_dq();
+        ensure_pair_dq();
+        check(xpu_stream_create(&stream_cdnn));
+        for(int j=0;j<2 && pp_same_queue(d);++j){
+            check(xpu_stream_destroy(stream_cdnn));
             check(xpu_stream_create(&stream_cdnn));
-            for(int j=0;j<2 && pp_same_queue(d);++j){
-                check(xpu_stream_destroy(stream_cdnn));
-                check(xpu_stream_create(&stream_cdnn));
-            }
         }
         scales.reset(new Buffer(d,64*8192));
         std::vector<float> c(512*64),sn(512*64),a(8192),bexp(8192),diag(256);
@@ -256,7 +250,7 @@ void TPV7Prefill::run(int d,void *y,const void *x,int m,const CommonQ4Weight &w,
     void *w0=base, *w1=base+(22<<20);
     void *aq=base+(44<<20), *as=base+(47<<20)-4096, *nil=nullptr;
     const float eps=0;
-    const int tail = (s.stream_cdnn && tp_pp_default_on("KUNLUN_TP_HYBRID")) ? (up?12:k==5504?6:0) : 0;
+    const int tail = (s.stream_cdnn) ? (up?12:k==5504?6:0) : 0;
     auto unpack=[&](void *dst,const CommonQ4Weight &a,int end=0) {
         native_launch(s.dq,{native_arg(dst),native_arg(a.data()),native_arg(s.eye->data()),
             native_arg(nk),native_arg(tk),native_arg(end)},8);
@@ -314,7 +308,7 @@ void TPV7Prefill::attention(int d,void *out,const void *x,int m,const CommonQ4We
     native_launch(s.quant,{native_arg(aq),native_arg(as),native_arg(nil),native_arg(nil),native_arg(x),
             native_arg(nil),native_arg(nil),native_arg(nil),native_arg(nil),native_arg(nil),
             native_arg(m),native_arg(k),native_arg(k),native_arg(k),native_arg(k),native_arg(eps),native_arg(zero)},8);
-    const int part=(s.stream_cdnn && tp_pp_default_on("KUNLUN_TP_HYBRID")) ? 11 : 0;
+    const int part=(s.stream_cdnn) ? 11 : 0;
     if(part) {
         const int start=part<<16,nk=(32<<16)|256,tk=(64<<16)|2;
         void *dst=(void*)addr(16);
@@ -378,20 +372,12 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
         require(ws[d]->l3->reserve(14ULL << 20));
     }
 
-    const bool dn256 = (M > 256) && !(execution_option("KUNLUN_TP_PP_DN256") && std::strcmp(execution_option("KUNLUN_TP_PP_DN256"), "0") == 0);
-    auto env_int = [](const char * nm, int def, int hi) {
-        const char * e = execution_option(nm);
-        return e ? std::max(0, std::min(hi, std::atoi(e))) : def;
-    };
-    const int cd_q  = env_int("KUNLUN_TP_PP_CD_Q",  18, 18);
-    const int cd_k  = env_int("KUNLUN_TP_PP_CD_K",   3, 18);
-    const int cd_wo = env_int("KUNLUN_TP_PP_CD_WO", 16, 18);
-    const int cd_g  = env_int("KUNLUN_TP_PP_CD_G",  23, 47);
-    const int cd_dn = env_int("KUNLUN_TP_PP_CD_DN", 18, 46);
-    const bool ovl_p2p  = !(execution_option("KUNLUN_TP_PP_OVL_P2P") && std::strcmp(execution_option("KUNLUN_TP_PP_OVL_P2P"), "0") == 0);
-    const bool fp16_p2p = !(execution_option("KUNLUN_TP_PP_FP16_P2P") && std::strcmp(execution_option("KUNLUN_TP_PP_FP16_P2P"), "0") == 0);
-    const bool dn_k2    = (M > 256) && fp16_p2p && !(execution_option("KUNLUN_TP_PP_DNK2") && std::strcmp(execution_option("KUNLUN_TP_PP_DNK2"), "0") == 0);
-    const bool prof = execution_option("KUNLUN_TP_PP_PROF") && std::strcmp(execution_option("KUNLUN_TP_PP_PROF"), "0") != 0;
+    const bool dn256 = (M > 256);
+    constexpr int cd_q = 18, cd_k = 3, cd_wo = 16, cd_g = 23, cd_dn = 18;
+    const bool ovl_p2p  = true;
+    const bool fp16_p2p = true;
+    const bool dn_k2    = (M > 256) && fp16_p2p;
+    const bool prof = (kunlun::device_config().trace >= 2);
 
     // Fast signature check avoids rebuilding & memcmp-ing 131 KB of descriptors on steady-state calls!
     const unsigned desc_flags = (dn256 ? 1u : 0u) | (fp16_p2p ? 2u : 0u) | (dn_k2 ? 4u : 0u);

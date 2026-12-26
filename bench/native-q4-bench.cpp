@@ -16,7 +16,7 @@ int main(int argc,char **argv) {
     require(mode=="native" || mode=="direct" || mode=="cdnn" || mode=="cpu");
     require(kunlun::native_q4_layout_supported(k,n) && batch>=1 && batch<=256 && trials>=1 && trials<=50 && (dtype=="f32" || dtype=="f16"));
     auto begin=Clock::now(); Weights w(k,n); auto x=input(k,batch,pattern);
-    if(const char * file=std::getenv("KUNLUN_Q4_ACTIVATION_FILE")){std::ifstream in(file,std::ios::binary);in.read((char*)x.data(),x.size()*4);require(in.good());}
+    if(const char * file=std::getenv("K200_TEST_Q4_ACTIVATION_FILE")){std::ifstream in(file,std::ios::binary);in.read((char*)x.data(),x.size()*4);require(in.good());}
     std::vector<unsigned short> hx(x.size());
     if (dtype=="f16") for (size_t j=0;j<x.size();++j) { _Float16 h=(_Float16)x[j];std::memcpy(&hx[j],&h,2);x[j]=(float)h; }
     auto t=Clock::now(); auto gold=reference(w.decoded,x,k,n,batch); double cpu_ms=ms(t),fixture_ms=ms(begin);
@@ -27,7 +27,7 @@ int main(int argc,char **argv) {
         for(auto v:times)var+=(v-mean)*(v-mean);
         std::printf("RESULT mode=cpu pd=%d k=%d n=%d batch=%d dtype=%s trials=%d median_ms=%.9f min_ms=%.9f max_ms=%.9f stddev_ms=%.9f weight_bytes=%zu\n",pd,k,n,batch,dtype.c_str(),trials,times[times.size()/2],times.front(),times.back(),std::sqrt(var/times.size()),w.decoded.size()*4);return 0;
     }
-    setenv("K200_PROFILE_PHASE","setup",1);
+    setenv("K200_TEST_PROFILE_PHASE","setup",1);
     kunlun::select(pd); kunlun::check(kunlun::wait()); size_t before=kunlun::allocated_bytes(pd);
     kunlun::Buffer dx(pd,x.size()*(mode=="native" && dtype=="f16"?2:4)),dy(pd,(size_t)n*batch*4);
     kunlun::check(kunlun::copy(dx.data(),mode=="native" && dtype=="f16"?(void *)hx.data():(void *)x.data(),dx.size(),kunlun::host_to_device));kunlun::check(kunlun::wait());
@@ -59,12 +59,12 @@ int main(int argc,char **argv) {
         if(mode!="native") { kunlun::select(pd);kunlun::check(kunlun::wait()); }
     };
     t=Clock::now(); run();double cold_ms=ms(t);
-    int warmup=std::getenv("KUNLUN_Q4_WARMUP")?std::atoi(std::getenv("KUNLUN_Q4_WARMUP")):3;require(warmup>=0 && warmup<=10);
+    int warmup=std::getenv("K200_TEST_Q4_WARMUP")?std::atoi(std::getenv("K200_TEST_Q4_WARMUP")):3;require(warmup>=0 && warmup<=10);
     for(int i=0;i<warmup;++i)run();
-    setenv("K200_PROFILE_PHASE","steady",1);
+    setenv("K200_TEST_PROFILE_PHASE","steady",1);
     std::vector<double> times;
     for(int i=0;i<trials;++i){t=Clock::now();run();double elapsed=ms(t);times.push_back(elapsed);std::printf("TRIAL index=%d ms=%.9f\n",i,elapsed);}
-    setenv("K200_PROFILE_PHASE","validation",1);
+    setenv("K200_TEST_PROFILE_PHASE","validation",1);
     std::vector<float> actual((size_t)n*batch);kunlun::check(kunlun::copy(actual.data(),dy.data(),actual.size()*4,kunlun::device_to_host));kunlun::check(kunlun::wait());
     auto e=error(gold,actual); std::sort(times.begin(),times.end());double mean=std::accumulate(times.begin(),times.end(),0.)/times.size(),var=0;
     for(auto v:times)var+=(v-mean)*(v-mean);

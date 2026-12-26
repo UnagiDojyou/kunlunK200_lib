@@ -132,23 +132,17 @@ bool common_q4_tp_prepare_global(CommonQ4Workspace & work0,CommonQ4Workspace & w
         return true;
     }
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    const char * attn=kunlun_default_on("GGML_KUNLUN_TP_ATTENTION");
-    bool wo=attn && !std::strcmp(attn,"1") && k==2048;
+    bool wo=k==2048;
     if(&work0==&work1 || &lease0==&lease1 || !generation || (k!=5504 && !wo) || (m!=1 && m!=128) ||
        !input0 || !input1 || (uintptr_t)input0%4 || (uintptr_t)input1%4)return false;
     CommonQ4Workspace::Impl * states[2]={work0.impl_,work1.impl_};
-    const char * opt=kunlun_default_on("GGML_KUNLUN_TP_QUANT_PREP");
-    const bool optimize=opt && !std::strcmp(opt,"1");
-    const char * max_opt=kunlun_default_on("GGML_KUNLUN_TP_MAX_FUSED");
-    const bool fused_max=m==1 && parallel && max_opt && !std::strcmp(max_opt,"1");
+    constexpr bool optimize = true;
+    const bool fused_max=m==1 && parallel;
     const auto input_addresses=reinterpret_cast<uintptr_t>(input0)|reinterpret_cast<uintptr_t>(input1);
-    const bool wo_share=wo && fused_max && optimize && (input_addresses&255)==0 &&
-        common_wo_option("GGML_KUNLUN_TP_WO_INPUT_SHARE",true);
-    const bool packed=wo_share && common_wo_option("GGML_KUNLUN_TP_WO_PACK_ARGS");
-    const bool synchronous=wo_share && common_wo_option("GGML_KUNLUN_TP_WO_SYNC_COPY") && tp_wo_synchronous_copy();
+    const bool wo_share=wo && fused_max && optimize && (input_addresses&255)==0;
+    constexpr bool packed = false, synchronous = false;
     const bool checked=packed || synchronous;
-    const char * down_opt=kunlun_default_on("GGML_KUNLUN_TP_DOWN_DIRECT_M1");
-    const bool direct_down=m==1 && k==5504 && down_opt && !std::strcmp(down_opt,"1");
+    const bool direct_down=m==1 && k==5504;
     const void * input[2]={};
     bool direct[2]={};
     CommonQ4ActivationLease * leases[2]={&lease0,&lease1};const void * inputs[2]={input0,input1};

@@ -1,3 +1,4 @@
+#include "experiment.h"
 #include <kunlun/k200.h>
 #include <algorithm>
 #include <chrono>
@@ -40,10 +41,10 @@ static void flash_test(int pd,int d,int m,int s,int h,int hk,bool padded,bool ma
  for(int b=0;b<batch;++b)for(int j=0;j<mask.p.ne[2];++j)for(int t=0;t<m;++t)for(int z=0;z<s;++z)mask.put(z>s-m+t||(padded&&t==0)?-INFINITY:-.002f*(z%7)*(j+1),z,t,j,b);
  auto qr=q.raw,kr=k.raw,vr=v.raw,mr=mask.raw;q.upload();k.upload();v.upload();mask.upload();out.upload();manual.upload();
  Flash4Layout p{};p.q=q.p;p.k=k.p;p.v=v.p;p.y=out.p;p.mask=mask.p;p.has_mask=true;p.scale=1.f/sqrtf(d);p.max_bias=padded?8:0;
- setenv("KUNLUN_LARGE_PP","0",1);if(m>256)require(*flash_attention_reason(p));
- setenv("KUNLUN_LARGE_PP","1",1);require(!*flash_attention_reason(p));auto bad=p;bad.q.ne[0]=96;require(*flash_attention_reason(bad));bad=p;bad.scale=NAN;require(*flash_attention_reason(bad));
+ setenv("K200_TEST_LARGE_PP","0",1);if(m>256)require(*flash_attention_reason(p));
+ setenv("K200_TEST_LARGE_PP","1",1);require(!*flash_attention_reason(p));auto bad=p;bad.q.ne[0]=96;require(*flash_attention_reason(bad));bad=p;bad.scale=NAN;require(*flash_attention_reason(bad));
  Kernel full,reference;require(flash_attention(full,pd,out.ptr(),out.bytes(),q.ptr(),q.bytes(),k.ptr(),k.bytes(),v.ptr(),v.bytes(),mask.ptr(),mask.bytes(),p));
- setenv("KUNLUN_LARGE_PP","0",1);
+ setenv("K200_TEST_LARGE_PP","0",1);
  for(int first=0;first<m;first+=128){int n=std::min(128,m-first);auto part=p;part.q.ne[1]=n;part.y.ne[2]=n;part.mask.ne[1]=n;
   size_t qo=first*(size_t)qp.nb[1],yo=first*(size_t)p.y.nb[2],mo=first*(size_t)p.mask.nb[1];
   require(flash_attention(reference,pd,(char*)manual.ptr()+yo,manual.bytes()-yo,(char*)q.ptr()+qo,q.bytes()-qo,k.ptr(),k.bytes(),v.ptr(),v.bytes(),(char*)mask.ptr()+mo,mask.bytes()-mo,part));
@@ -85,7 +86,7 @@ static void kv_test(int pd,int source_bytes,int index_bytes) {
  KVMaxCache kc(pd,key.ptr(),bytes,features,rows,"large-K"),vc(pd,value.ptr(),bytes,features,rows,"large-V");kv_max_zero(pd,key.ptr(),bytes);kv_max_zero(pd,value.ptr(),bytes);
  std::vector<int64_t>index(count),targets(count);for(int t=0;t<count;++t){index[t]=32+(t*7)%count;targets[t]=32+t;}std::vector<unsigned char> raw_ids(count*index_bytes);for(int t=0;t<count;++t)memcpy(raw_ids.data()+t*index_bytes,&index[t],index_bytes);Buffer ids(pd,raw_ids.size());check(copy(ids.data(),raw_ids.data(),raw_ids.size(),host_to_device));check(wait());
  SetRowsLayout p{};p.width=features;p.rows=count;p.dim2=p.dim3=1;std::copy(source.p.nb,source.p.nb+4,p.source_stride);p.destination_stride[0]=features*2;p.destination_stride[1]=p.destination_stride[2]=features*rows*2;p.index_stride[0]=index_bytes;p.index_stride[1]=p.index_stride[2]=count*index_bytes;p.index_extent[0]=p.index_extent[1]=1;p.source_bytes=source_bytes;p.index_bytes=index_bytes;p.destination_rows=rows;
- Kernel writer;setenv("KUNLUN_FLASH_KV_MAX","verify",1);setenv("KUNLUN_FLASH_KV_MAX_PREFILL","fused",1);setenv("KUNLUN_LARGE_PP","0",1);require(!kv_max_set_rows(writer,pd,key.ptr(),bytes,source.ptr(),source.bytes(),ids.data(),ids.size(),p,targets.data(),count));setenv("KUNLUN_LARGE_PP","1",1);
+ Kernel writer;setenv("K200_TEST_FLASH_KV_MAX","verify",1);setenv("K200_TEST_FLASH_KV_MAX_PREFILL","fused",1);setenv("K200_TEST_LARGE_PP","0",1);require(!kv_max_set_rows(writer,pd,key.ptr(),bytes,source.ptr(),source.bytes(),ids.data(),ids.size(),p,targets.data(),count));setenv("K200_TEST_LARGE_PP","1",1);
  auto write=[&](Tensor &dst){require(kv_max_set_rows(writer,pd,dst.ptr(),bytes,source.ptr(),source.bytes(),ids.data(),ids.size(),p,targets.data(),count));};write(key);write(value);key.download();value.download();
  for(int t=0;t<count;++t)for(int x=0;x<features;++x)require(key.get(x%64,index[t],x/64)==(float)(_Float16)source.get(x,t));require(!key.guards()&&!value.guards());
  Tensor q(pd,dense(64,1,32,1)),out(pd,dense(64,32,1,1));for(int h=0;h<32;++h)for(int x=0;x<64;++x)q.put(sample(x+h),x,0,h);q.upload();out.upload();Flash4Layout f{};f.q=q.p;f.k=key.p;f.v=value.p;f.y=out.p;f.scale=.125f;Kernel flash;
@@ -95,7 +96,7 @@ static void kv_test(int pd,int source_bytes,int index_bytes) {
  printf("LARGE_KV pd=%d rows=513 source_bytes=%d index_bytes=%d shuffled=1 copy_bitwise=1 verify_mismatch=0 poisoned_then_repaired_fallback=pass\n",pd,source_bytes,index_bytes);
 }
 int main(int argc,char **argv){
-    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+    kunlun::OptionScope sweep(k200_experiment);
 try{
  setvbuf(stdout,nullptr,_IONBF,0);int pd=argc>1?std::stoi(argv[1]):0;require(pd==0||pd==1);
  if(argc>2){flash_test(pd,64,8,64,8,2,false,false);puts("SMALL_PASS");return 0;}

@@ -25,7 +25,7 @@ struct Weights {
     Weights(int width,int rows):k(width),n(rows),q4((size_t)n*k/32*18),native(((size_t)n+31)/32*32*k/2),
         scales((size_t)n*k/32),decoded((size_t)n*k),row_scales(n),row_inverse(n){
         require(k>0 && k<=16384 && k%32==0 && n>0 && n>0);
-        const char *fixture=std::getenv("KUNLUN_Q4_WEIGHT_FILE");
+        const char *fixture=std::getenv("K200_TEST_Q4_WEIGHT_FILE");
         if(fixture){std::ifstream f(fixture,std::ios::binary|std::ios::ate);require(f.good() && (size_t)f.tellg()==q4.size());f.seekg(0);f.read((char *)q4.data(),q4.size());require(f.good());}
         uint32_t state=0x7340d123;
         for(int row=0;row<n;++row){

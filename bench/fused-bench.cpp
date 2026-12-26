@@ -1,3 +1,4 @@
+#include "experiment.h"
 #include <kunlun/k200.h>
 #include <algorithm>
 #include <chrono>
@@ -8,7 +9,7 @@
 #include <vector>
 
 int main(int argc,char **argv) {
-    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+    kunlun::OptionScope sweep(k200_experiment);
 
     int pd=argc>1?std::atoi(argv[1]):0,k=argc>2?std::atoi(argv[2]):4096,n=argc>3?std::atoi(argv[3]):4096,batch=argc>4?std::atoi(argv[4]):1;
     kunlun::require(pd>=0 && pd<2 && k>0 && k<=16384 && k%32==0 && n>=16 && n<=32768 && batch>0 && batch<=32);
@@ -29,7 +30,7 @@ int main(int argc,char **argv) {
     kunlun::check(kunlun::copy(dx.data(),x.data(),x.size()*4,kunlun::host_to_device));kunlun::check(kunlun::wait());
     kunlun::upload_i8_rows(pd,iw.data(),k,n,0,n,w.data());
     for(int mode=0;mode<3;++mode) {
-        setenv("KUNLUN_GEMV",mode==2?"fused":"legacy",1);
+        setenv("K200_TEST_GEMV",mode==2?"fused":"legacy",1);
         auto run=[&]{
             kunlun::matmul(mode?fast:direct,pd,dy.data(),mode?iw.data():qw.data(),dx.data(),k,n,batch,
                 mode?kunlun::WeightType::rowwise_i8:kunlun::WeightType::q4_0,

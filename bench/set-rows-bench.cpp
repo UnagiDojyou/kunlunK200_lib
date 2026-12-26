@@ -31,7 +31,7 @@ int main(int argc,char **argv) {
     p.index_stride[0]=index_bytes*(gapped?2:1);p.index_stride[1]=rows*p.index_stride[0];p.index_stride[2]=p.index_stride[1];
     p.index_extent[0]=p.index_extent[1]=1;
     int features=argc>9?std::atoi(argv[9]):0;
-    const char *start_env=std::getenv("KUNLUN_SET_ROWS_START");
+    const char *start_env=std::getenv("K200_TEST_SET_ROWS_START");
     int cache_start=start_env?std::atoi(start_env):3;
     if(features) {
         kunlun::require(width==1 && !gapped && rows%features==0 && capacity%features==0);
@@ -64,7 +64,7 @@ int main(int argc,char **argv) {
         }
     }
     // Use the same transposed-cache indices when comparing the generic path.
-    bool generic=std::getenv("KUNLUN_SET_ROWS_GENERIC") != nullptr;
+    bool generic=std::getenv("K200_TEST_SET_ROWS_GENERIC") != nullptr;
     if(generic)p.cache_features=p.cache_tokens=p.cache_stride=0;
     kunlun::Buffer ds(pd,src.size()),di(pd,idx.size()),dy(pd,initial.size());kunlun::Kernel kernel;
     kunlun::select(pd);

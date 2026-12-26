@@ -11,7 +11,7 @@ int main(int argc,char **argv) {
     int pd=argc>1?std::atoi(argv[1]):0,width=argc>2?std::atoi(argv[2]):4096,rows=argc>3?std::atoi(argv[3]):1;
     kunlun::require(pd>=0 && pd<2 && width>=256 && width<=16384 && width%32==0 && rows>0 && rows<=32);
     int count=width*rows;float epsilon=1e-5f;
-    const char *mode=std::getenv("KUNLUN_RMS_NORM");bool legacy=mode && std::strcmp(mode,"legacy")==0;
+    const char *mode=std::getenv("K200_TEST_RMS_NORM");bool legacy=mode && std::strcmp(mode,"legacy")==0;
     double tolerance=legacy?1e-4:1e-5;
     std::vector<float>input(count),actual(count),gold(count);kunlun::Buffer x(pd,count*4),y(pd,count*4);kunlun::Kernel kernel;
     double max_abs=0,max_rel=0,error=0,energy=0;

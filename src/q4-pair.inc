@@ -12,11 +12,10 @@ bool common_q4_matmul_pair(CommonQ4Workspace & work,int id,void * y0,void * y1,
     std::lock_guard<std::recursive_mutex> lock(mutex);
     auto & s=*work.impl_;const auto & l=*lease.impl_;
     const auto & w0=*weight0.impl_;const auto & w1=*weight1.impl_;auto a=w0.info,b=w1.info;
-    const char * row_mode=execution_option("GGML_KUNLUN_ROW_PAIR");
-    const bool row=s.submit_only && (s.tp_mode || (!row_mode || !std::strcmp(row_mode,"1")));
+    const bool row=s.submit_only;
     if(s.pending || s.preparing || s.post_pending || s.crop_pending || s.crop_running)return false;
     auto reject=[&](CommonQ4PairStatus reason=CommonQ4PairStatus::InvalidInput){++s.pair_stats.declined;s.pair_status=reason;return false;};
-    const char *flag=execution_option("GGML_KUNLUN_Q4_GATE_UP_PAIR");
+    const char *flag=kunlun::execution_option(kunlun::ExecutionOption::q4_gate_up_pair);
     if(flag && std::strcmp(flag,"auto") && std::strcmp(flag,"1"))return reject(CommonQ4PairStatus::Disabled);
     const int gate=s.tp_pair_glu_gate;
     const bool glu=gate>=0;
@@ -26,11 +25,11 @@ bool common_q4_matmul_pair(CommonQ4Workspace & work,int id,void * y0,void * y1,
          (row && ((a.k==4096 && a.n==5504 && a.np==5632) || (a.k==2048 && a.n==2816)))))return reject();
     if(l.storage!=s.activation || l.m!=1 || l.type!=InputType::f32 ||
        !lease.matches(id,a.k,1,InputType::f32,generation) || l.chunks.size()!=1)return reject(CommonQ4PairStatus::Lease);
-    for(const char *name:{"KUNLUN_Q4_MAC_DMA","KUNLUN_Q4_DMA_ADDR32"}){
+    for(auto name:{ExecutionOption::q4_mac_dma,ExecutionOption::q4_dma_addr32}){
         const char *value=execution_option(name);if(value && std::strcmp(value,"1"))return reject(CommonQ4PairStatus::Configuration);
     }
     if(w0.v7_ready || w1.v7_ready || w0.pp_w8_ready || w1.pp_w8_ready)return reject(CommonQ4PairStatus::WeightAbi);
-    if(a.k==4096){const char *value=execution_option("KUNLUN_Q4_NMAJOR");if(value && std::strcmp(value,"1"))return reject(CommonQ4PairStatus::Configuration);}
+    if(a.k==4096){const char *value=kunlun::execution_option(kunlun::ExecutionOption::q4_nmajor);if(value && std::strcmp(value,"1"))return reject(CommonQ4PairStatus::Configuration);}
     auto expected=common_q4::describe(a.k,a.n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor);
     for(const auto &v:{a,b})if(v.abi_version!=1 || v.quant_type!=2 || v.layout!=1 || v.scale_order!=1 ||
         v.k!=v.kp || (!row && v.n!=v.np) || v.kp!=expected.kp || v.np!=expected.np ||
@@ -62,18 +61,15 @@ bool common_q4_matmul_pair(CommonQ4Workspace & work,int id,void * y0,void * y1,
     const void *q=chunk.values,*params=chunk.scales,*w=w0.storage,*u=w1.storage;
     const void *scale0=(const char*)w+a.scale_offset,*scale1=(const char*)u+b.scale_offset;
     float zero=0,one=1;bool nmajor=k==4096;
-    const char *preaddr_mode=execution_option("KUNLUN_Q4_PAIR_PREADDR");
-    const bool preaddr=(!preaddr_mode || !std::strcmp(preaddr_mode,"1"));
-    const char *dma_mode=execution_option("KUNLUN_Q4_PAIR_DMA_CONST");
-    const bool dma_const=(!dma_mode || !std::strcmp(dma_mode,"1"));
+    const bool preaddr=true;
+    const bool dma_const=true;
     const int program=row?(k==4096?39:40):dma_const?(preaddr?(nmajor?31:32):(nmajor?29:30)):(preaddr?(nmajor?27:28):(nmajor?24:25));
     const char *name=row?(k==4096?"kunlun-row-pair-7b":"kunlun-row-pair-tiny"):dma_const?
         (preaddr?(nmajor?"kunlun-common-gemv-pair-dma-const-preaddr-nmajor":"kunlun-common-gemv-pair-dma-const-preaddr-stream"):
                  (nmajor?"kunlun-common-gemv-pair-dma-const-nmajor":"kunlun-common-gemv-pair-dma-const-stream")):
         (preaddr?(nmajor?"kunlun-common-gemv-pair-preaddr-nmajor":"kunlun-common-gemv-pair-preaddr-stream"):
                  (nmajor?"kunlun-common-gemv-pair-nmajor":"kunlun-common-gemv-pair-stream"));
-    const char *sum_mode=execution_option("KUNLUN_Q4_PAIR_SUM_FAST");
-    const bool sum_fast=(!sum_mode || !std::strcmp(sum_mode,"1"));
+    const bool sum_fast=true;
     auto & sum=glu ? common_program(s,51,"kunlun-tp-pair-sum-glu") :
             common_program(s,sum_fast?33:26,sum_fast?"kunlun-common-sum-pair-fast":"kunlun-common-sum-pair");
     auto finish=[&,y0,p0,scale0,k,n,batch,first,mode,y1,p1,gate]() {

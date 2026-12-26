@@ -1,3 +1,4 @@
+#include "experiment.h"
 #include <kunlun/k200.h>
 #include <xpu/runtime.h>
 #include <algorithm>
@@ -30,11 +31,11 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char **argv){
-    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+    kunlun::OptionScope sweep(k200_experiment);
 
  if(argc<7)return 2;
  int pd=atoi(argv[1]),d=atoi(argv[2]),s=atoi(argv[3]),m=atoi(argv[4]),hk=atoi(argv[5]),h=atoi(argv[6]),pattern=argc>7?atoi(argv[7]):0,batch=argc>8?atoi(argv[8]):1;
- void *reserved_l3=nullptr;if(auto hold=getenv("KUNLUN_FLASH_DECODE_BENCH_RESERVE_L3_MB")){int mb=atoi(hold);if(mb<1||mb>14)return 2;check(xpu_set_device(pd));check(xpu_malloc(&reserved_l3,(size_t)mb*1024*1024,XPU_MEM_L3));}
+ void *reserved_l3=nullptr;if(auto hold=getenv("K200_TEST_FLASH_DECODE_BENCH_RESERVE_L3_MB")){int mb=atoi(hold);if(mb<1||mb>14)return 2;check(xpu_set_device(pd));check(xpu_malloc(&reserved_l3,(size_t)mb*1024*1024,XPU_MEM_L3));}
  auto qp=dense(d,m,h,batch);auto kp=dense(d,s,hk,1);kp.type=InputType::f16;for(int z=0;z<4;++z)kp.nb[z]/=2;
  if(pattern==18){kp.ne[3]=2;}
  auto vp=kp;auto out=dense(d,h,m,batch);auto maskp=dense(s,m,pattern==13?2:1,pattern==13?batch:1);
@@ -61,18 +62,18 @@ int main(int argc,char **argv){
  Flash4Layout p{};p.q=qp;p.k=kp;p.v=vp;p.y=out;p.mask=maskp;p.has_mask=true;p.scale=1.f/sqrtf(d);if(pattern==20){p.has_mask=false;memset(&p.mask,0x5a,sizeof(p.mask));}if(pattern==21)p.scale=0;if(pattern==22)p.scale=-p.scale;if(pattern==7||pattern==24||pattern==25)p.max_bias=8;
  if(*flash_attention_reason(p)){printf("REJECT %s\n",flash_attention_reason(p));return 3;}
 
- const char *candidate=getenv("KV_DMA_CANDIDATE")?getenv("KV_DMA_CANDIDATE"):"coalesced";
+ const char *candidate=getenv("K200_TEST_KV_DMA_CANDIDATE")?getenv("K200_TEST_KV_DMA_CANDIDATE"):"coalesced";
  Kernel flash;
  auto run=[&]{require(flash_attention(flash,pd,y.ptr(),y.bytes(),q.ptr(),q.bytes(),k.ptr(),k.bytes(),v.ptr(),v.bytes(),mask.ptr(),mask.bytes(),p));};
  std::vector<double> times[2];std::vector<unsigned char> reference;
  for(int trial=-8;trial<48;++trial){
   int mode=(trial+8)%4;mode=(mode==0||mode==3)?0:1;
-  setenv("KUNLUN_FLASH_KV_DMA",mode?candidate:"legacy",1);
+  setenv("K200_TEST_FLASH_KV_DMA",mode?candidate:"legacy",1);
   auto t=std::chrono::steady_clock::now();run();double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
   if(trial>=0)times[mode].push_back(ms);
   y.download();if(reference.empty())reference=y.raw;else require(y.raw==reference);
  }
  y.download();require(y.raw==reference);
- for(int mode=0;mode<2;++mode){std::sort(times[mode].begin(),times[mode].end());double sum=0;for(double x:times[mode])sum+=x;printf("KV_DMA_API pd=%d D=%d S=%d M=%d HK=%d H=%d mode=%s buffer=%s median_ms=%.9f min_ms=%.9f mean_ms=%.9f count=%zu exact=1\n",pd,d,s,m,hk,h,mode?candidate:"legacy",getenv("KUNLUN_FLASH_PIPELINE_BUFFER")?getenv("KUNLUN_FLASH_PIPELINE_BUFFER"):"auto",times[mode][times[mode].size()/2],times[mode][0],sum/times[mode].size(),times[mode].size());}
+ for(int mode=0;mode<2;++mode){std::sort(times[mode].begin(),times[mode].end());double sum=0;for(double x:times[mode])sum+=x;printf("KV_DMA_API pd=%d D=%d S=%d M=%d HK=%d H=%d mode=%s buffer=%s median_ms=%.9f min_ms=%.9f mean_ms=%.9f count=%zu exact=1\n",pd,d,s,m,hk,h,mode?candidate:"legacy",getenv("K200_TEST_FLASH_PIPELINE_BUFFER")?getenv("K200_TEST_FLASH_PIPELINE_BUFFER"):"auto",times[mode][times[mode].size()/2],times[mode][0],sum/times[mode].size(),times[mode].size());}
  return 0;
 }

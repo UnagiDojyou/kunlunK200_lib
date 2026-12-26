@@ -61,7 +61,7 @@ int main(int argc,char **argv){
  std::vector<float>ref(bytes/4),got(bytes/4);invoke(false,1);check(wait());check(copy(ref.data(),out,bytes,device_to_host));check(wait());Error cpu;
  for(int b=0;b<batch;++b)for(int j=0;j<h;++j)for(int r=0;r<m;++r){if(m>4&&r!=0&&r!=m/3&&r!=2*m/3&&r!=m-1)continue;for(int x=0;x<(pv?d:block);++x){double gold=0;for(int z=0;z<(pv?block:d);++z)gold+=pv?(double)q.get(z,r,j,b)*k.get(x,s0+z,j/(h/hk),b):(double)q.get(z,r,j,b)*k.get(z,s0+x,j/(h/hk),b);if(!pv&&m==1&&h>hk)gold/=range[(b*h+j)*mt*8];cpu.add(ref[((b*h+j)*m+r)*(pv?d:block)+x],gold);}}
  int failure=cpu.bad;std::vector<int>gs={1};if(layout==1)for(int g:{2,4,8})if(hk%g==0&&(size_t)block*d*g*2<=2*1024*1024)gs.push_back(g);
- if(getenv("KV_GROUP")){gs={atoi(getenv("KV_GROUP"))};require(gs[0]>=1&&hk%gs[0]==0);}
+ if(getenv("K200_TEST_KV_GROUP")){gs={atoi(getenv("K200_TEST_KV_GROUP"))};require(gs[0]>=1&&hk%gs[0]==0);}
  for(int g:gs){std::vector<double>times[2],enq[2];int bits=0,badguard=0;Error diff;
   for(int rep=-4;rep<24;++rep){int idx=(rep%4+4)%4;bool newer=idx==1||idx==2;auto t=std::chrono::steady_clock::now();invoke(newer,g);double en=elapsed(t);check(wait());double ms=elapsed(t);if(rep>=0){times[newer].push_back(ms);enq[newer].push_back(en);}check(copy(got.data(),out,bytes,device_to_host));check(wait());for(size_t i=0;i<got.size();++i){if(memcmp(&got[i],&ref[i],4))++bits;diff.add(got[i],ref[i]);}}
   std::vector<unsigned char>guard(256);check(copy(guard.data(),(char*)out+bytes,256,device_to_host));check(wait());for(auto v:guard)badguard+=v!=0xa5;q.download();k.download();bool same=q.raw==qr&&k.raw==kr;bool pass=!bits&&!diff.bad&&!badguard&&same&&!cpu.bad;failure+=!pass;

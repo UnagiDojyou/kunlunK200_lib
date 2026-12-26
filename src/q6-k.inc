@@ -490,7 +490,7 @@ void q6_k_matmul(Q6KWorkspace &workspace, int id, void *y, const Q6KWeight &weig
     require(s.id==id);select(id);
     native_reserve(s.quant,id,(size_t)(a.k/16)*1024);
     native_reserve(s.scales,id,(a.k/16)*4);
-    const char *legacy_flag=execution_option("KUNLUN_Q6_K_LEGACY");
+    const char *legacy_flag=kunlun::execution_option(kunlun::ExecutionOption::q6_k_legacy);
     bool legacy=legacy_flag && std::strcmp(legacy_flag,"1")==0;
     if(legacy)native_reserve(s.partial,id,(size_t)(a.k/16)*a.n*4);
     else s.partial.reset();
@@ -535,7 +535,7 @@ int q6_k_matmul_pair(Q6KWorkspace & ws0, Q6KWorkspace & ws1, void * y,
     constexpr int dtype = 0;
     constexpr size_t bytes = half*sizeof(float);
     constexpr size_t xb = k*sizeof(float);
-    const char * legacy = execution_option("KUNLUN_Q6_K_LEGACY");
+    const char * legacy = kunlun::execution_option(kunlun::ExecutionOption::q6_k_legacy);
     if (&ws0 == &ws1 || !y || !x0 || !x1 || (uintptr_t)y%256 ||
             (uintptr_t)x0%4 || (uintptr_t)x1%4 || (legacy && std::strcmp(legacy,"1") == 0)) return 0;
     Q6KWorkspace::Impl * work[2] = {ws0.impl_, ws1.impl_};

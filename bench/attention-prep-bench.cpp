@@ -1,3 +1,4 @@
+#include "experiment.h"
 #include <kunlun/k200.h>
 #include <algorithm>
 #include <chrono>
@@ -29,7 +30,7 @@ static Tensor4Layout dense(int x,int y,int h,int b,InputType type=InputType::f32
 static float sample(int i){return ((i*37%1009)-504)/503.f;}
 struct Error {double sq=0,en=0,max=0;int bad=0;void add(float a,double b){if(!std::isfinite(a)||!std::isfinite(b)){++bad;return;}double d=a-b;sq+=d*d;en+=b*b;max=std::max(max,std::abs(d));}double nmse()const{return sq/std::max(en,1e-30);}};
 int main(int argc,char**argv){
-    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+    kunlun::OptionScope sweep(k200_experiment);
 
  if(argc!=13){fprintf(stderr,"usage: %s pd op D S M HK HQ B-bytes pattern gap batches layout\n",argv[0]);return 2;}int pd=atoi(argv[1]),op=atoi(argv[2]),d=atoi(argv[3]),s=atoi(argv[4]),m=atoi(argv[5]),hk=atoi(argv[6]),hq=atoi(argv[7]),xb=atoi(argv[8]),pattern=atoi(argv[9]),gap=atoi(argv[10]),batch=atoi(argv[11]),layout=atoi(argv[12]);
  int k=op?s:d,n=op?d:s;auto bt=xb==2?InputType::f16:InputType::f32;
@@ -43,14 +44,14 @@ int main(int argc,char**argv){
  std::vector<float>old,old_updated,old_view;double olderror=0;int pass=1;
  for(const char*mode:{"legacy","auto","dma"}){
   a.raw=ar;b.raw=br;a.upload();b.upload();
-  if(std::getenv("KUNLUN_PREP_AUDIT"))setenv("K200_PROFILE_PHASE",(std::string("warmup.")+mode).c_str(),1);
-  setenv("KUNLUN_ATTENTION_PREP",mode,1);Kernel kernel;auto run=[&]{return attention_matmul(kernel,pd,y.ptr(),y.bytes(),a.ptr(),a.bytes(),b.ptr(),b.bytes(),mm);};require(run());if(std::getenv("KUNLUN_PREP_AUDIT"))setenv("K200_PROFILE_PHASE",mode,1);std::vector<double>times;
+  if(std::getenv("K200_TEST_PREP_AUDIT"))setenv("K200_TEST_PROFILE_PHASE",(std::string("warmup.")+mode).c_str(),1);
+  setenv("K200_TEST_ATTENTION_PREP",mode,1);Kernel kernel;auto run=[&]{return attention_matmul(kernel,pd,y.ptr(),y.bytes(),a.ptr(),a.bytes(),b.ptr(),b.bytes(),mm);};require(run());if(std::getenv("K200_TEST_PREP_AUDIT"))setenv("K200_TEST_PROFILE_PHASE",mode,1);std::vector<double>times;
   for(int t=0;t<7;++t){auto start=std::chrono::steady_clock::now();require(run());times.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());}
   y.download();Error cpu,delta;std::vector<float>value;int changed=0;idx=0;
   for(int ba=0;ba<batch;++ba)for(int h=0;h<hq;++h)for(int j=0;j<m;++j)for(int z=0;z<n;++z){float v=y.get(z,j,h,ba);value.push_back(v);cpu.add(v,ref[idx]);if(!old.empty()){delta.add(v,old[idx]);if(memcmp(&v,&old[idx],4))++changed;}++idx;}
   if(old.empty()){old=value;olderror=cpu.nmse();}a.download();b.download();int guards=y.guards()+(a.raw!=ar)+(b.raw!=br);std::sort(times.begin(),times.end());auto st=attention_statistics(kernel);int ok=!cpu.bad&&!delta.bad&&!guards&&delta.nmse()<1e-10&&cpu.nmse()<=std::max(2e-6,olderror*1.001);pass&=ok;
   printf("MATMUL_UNIT pd=%d op=%s D=%d S=%d M=%d HK=%d HQ=%d xb=%d pattern=%d gap=%d batch=%d layout=%d prep=%s ms=%.6f cpu_nmse=%.12g cpu_max=%.12g old_nmse=%.12g old_max=%.12g changed=%d guards=%d hbm=%zu pack=%zu pass=%d\n",pd,op?"KQV":"KQ",d,s,m,hk,hq,xb,pattern,gap,batch,layout,mode,times[3],cpu.nmse(),cpu.max,delta.nmse(),delta.max,changed,guards,st.hbm_workspace_bytes,st.pack_calls,ok);fflush(stdout);
-  if(std::getenv("KUNLUN_PREP_MUTATE")){
+  if(std::getenv("K200_TEST_PREP_MUTATE")){
    a.put(32.f,k-1,n-1,hk-1);b.put(-16.f,k-1,m-1,hq-1,batch-1);auto updated_a=a.raw,updated_b=b.raw;a.upload();b.upload();require(run());y.download();std::vector<float>updated;Error de;int changes=0;idx=0;
    for(int ba=0;ba<batch;++ba)for(int h=0;h<hq;++h)for(int j=0;j<m;++j)for(int z=0;z<n;++z){float v=y.get(z,j,h,ba);updated.push_back(v);if(!old_updated.empty()){de.add(v,old_updated[idx]);if(memcmp(&v,&old_updated[idx],4))++changes;}++idx;}
    if(old_updated.empty())old_updated=updated;require(!de.bad&&de.nmse()==0&&changes==0);

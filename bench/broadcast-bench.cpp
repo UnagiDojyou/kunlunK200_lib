@@ -1,3 +1,4 @@
+#include "experiment.h"
 #include <kunlun/k200.h>
 #include <algorithm>
 #include <chrono>
@@ -8,7 +9,7 @@
 #include <vector>
 using Clock=std::chrono::steady_clock;
 int main(int argc,char** argv){
-    kunlun::OptionScope sweep([](const char * key) -> const char * { return std::getenv(key); });
+    kunlun::OptionScope sweep(k200_experiment);
 
     kunlun::require(argc==4);int pd=std::atoi(argv[1]),width=std::atoi(argv[2]),rows=std::atoi(argv[3]);
     kunlun::require(pd>=0&&pd<2&&width>0&&width<=16384&&rows>0&&rows<=256);
@@ -19,7 +20,7 @@ int main(int argc,char** argv){
     for(int op:{0,1})for(int alias:{0,1,2}){
         for(int i=0;i<n;++i)reference[i]=op?av[i]*bv[i%width]:av[i]+bv[i%width];
         for(int vector:{0,1}){
-            setenv("KUNLUN_BROADCAST_VECTOR",vector?"1":"0",1);
+            setenv("K200_TEST_BROADCAST_VECTOR",vector?"1":"0",1);
             auto run=[&](){
                 kunlun::select(pd);kunlun::check(kunlun::copy(a.data(),av.data(),(size_t)n*4,kunlun::host_to_device));kunlun::check(kunlun::copy(b.data(),bv.data(),(size_t)n*4,kunlun::host_to_device));kunlun::check(kunlun::wait());
                 void* out=alias==1?a.data():alias==2?b.data():y.data();

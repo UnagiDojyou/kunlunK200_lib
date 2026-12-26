@@ -147,8 +147,6 @@ struct PPPrefillWorkspace::Impl {
     void try_init_persist(int n_layers) {
         if (persist_tried) return;
         persist_tried = true;
-        const char * env = execution_option("KUNLUN_PP_FA");
-        if (env && std::strcmp(env, "0") == 0) return;
         if (n_layers > kPersistMaxLayers) return;
         select(id);
         const size_t total_bytes = (size_t)kPersistMaxLayers * kFaLayerBytes;
@@ -478,7 +476,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
     if (!any_v7) ws.try_init_persist(spec.n_layers);
     require(ws.l3->reserve(14ULL * 1024ULL * 1024ULL));
 
-    const bool prof = (execution_option("KUNLUN_PP_STEP_PROFILE") && std::strcmp(execution_option("KUNLUN_PP_STEP_PROFILE"), "0") != 0);
+    const bool prof = ((kunlun::device_config().trace >= 2));
     double t_setup=0, t_epi=0, t_rms=0, t_dq=0, t_qkv=0, t_norm=0, t_rope=0, t_unpk=0, t_kq=0, t_mask=0, t_sm=0, t_pv=0, t_aout=0, t_wo=0, t_gu=0, t_q11=0, t_dn=0;
     auto t_prof_prev = std::chrono::steady_clock::now();
     auto mark = [&](double & acc) {
@@ -497,7 +495,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
     char * l3c = (char *)ws.l3->pointer;
     void * l3_as  = l3c + 13ULL * 1024 * 1024 + 768ULL * 1024;
     void * l3_ss  = (char *)l3_as + 2048;
-    const bool allow_m512 = !(execution_option("KUNLUN_PP_M512") && std::strcmp(execution_option("KUNLUN_PP_M512"), "0") == 0);
+    const bool allow_m512 = true;
 
     reset_mark();
     for (int m_off = 0; m_off < spec.M; ) {
@@ -540,8 +538,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         void * aout_hmd_ptr = ws.attn_out_hmd->data();
 
         // Check On-Chip SDNN Flash-Attention eligibility for this chunk!
-        const char * fa_env = execution_option("KUNLUN_PP_FA");
-        const bool fa_enabled = !(fa_env && std::strcmp(fa_env, "0") == 0);
+        const bool fa_enabled = true;
         bool use_persist_fa = !any_v7 && ws.persist_ready && ((mc & 63) == 0) && ((pos0 & 63) == 0) &&
                               (S <= PPPrefillWorkspace::Impl::kPersistSCap) &&
                               (slot0 == pos0) && (spec.n_layers <= PPPrefillWorkspace::Impl::kPersistMaxLayers);
@@ -617,8 +614,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         void * scr1_base = any_v7 ? ws.w8_scr_1->data() : nullptr;
         void * scr_cd_q  = any_v7 ? ws.w8_scr_cd_q->data() : nullptr;
         void * scr_cd_k  = any_v7 ? ws.w8_scr_cd_k->data() : nullptr;
-        const char * cd_dq_env = execution_option("KUNLUN_PP_CDNN_DQ");
-        const bool use_cdnn_dq = any_v7 && (ws.stream_cdnn != nullptr) && !(cd_dq_env && std::strcmp(cd_dq_env, "0") == 0);
+        const bool use_cdnn_dq = any_v7 && (ws.stream_cdnn != nullptr);
         // Q for layer l+1 overlaps the QKV GEMM for l. With WO prefetch,
         // the three live matrices during this GEMM are Q[l], Q[l+1] and
         // WO[l]. After RoPE fences the main stream, Q[l] can hold WO[l+1].
@@ -635,9 +631,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             return slot == 1 ? ws.w8_q_alt->data() : ws.w8_wo_alt->data();
         };
         auto wo_slot = [&](int layer) { return early_wo && layer > 0 ? q_slot(layer + 2) : scr0_base; };
-        const char * cd_kc_env = execution_option("KUNLUN_PP_CDNN_KC");
-        const bool use_cdnn_kc = (ws.stream_cdnn != nullptr) && !(cd_kc_env && std::strcmp(cd_kc_env, "0") == 0);
-        const char * cd_wv_env = execution_option("KUNLUN_PP_CDNN_WV");
+        const bool use_cdnn_kc = (ws.stream_cdnn != nullptr);
         // K and V each have ceil(16 * 128 / 60) = 35 waves. W4 FFN
         // skips two large dequantizations, shortening the prefetch window.
         // Split K as well, using disjoint prefix/suffix ranges in scr_cd_k.
@@ -648,7 +642,6 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             return P.wd && P.wd->pp_w4_ready() ? 0 : 12;
         };
         auto cd_v_count = [&](int prev) {
-            if (cd_wv_env) return std::max(0, std::min(35, std::atoi(cd_wv_env)));
             if (early_q) {
                 if (!use_fa && mc >= 512) return 35;
                 if (!early_wo) return mc <= 128 ? 30 : 32;
