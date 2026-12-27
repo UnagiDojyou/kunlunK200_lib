@@ -1,28 +1,4 @@
-#include <thread>
-#if defined(__linux__)
-#include <unistd.h>
-#endif
-#include <kunlun/k200.h>
-#include <xpu/runtime.h>
-#include <xpu/xdnn.h>
-#include <algorithm>
-#include <atomic>
-#include <climits>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <string>
-#include <vector>
-#include <dlfcn.h>
-#include <limits.h>
-#include <memory>
-#include <chrono>
-#include <map>
-#include <deque>
-#include <stdexcept>
-#include <functional>
+#include "k200-internal.h"
 
 namespace kunlun {
 
@@ -72,8 +48,7 @@ WeightScope::WeightScope(const WeightConfig & config) : previous_(active_weights
 WeightScope::~WeightScope() { active_weights = previous_; }
 const WeightConfig & current_weights() { return active_weights ? *active_weights : default_weights(); }
 
-namespace xdnn = baidu::xpu::api;
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 std::recursive_mutex mutex;
 bool kv_tracking_any();bool kv_tracked_rows();void kv_copy_notice(void *,size_t);void kv_retire(int,void *,size_t);
 std::atomic<size_t> allocated[2];
@@ -102,16 +77,13 @@ void diagnostic_tensor(const char * name, const int64_t * dimensions) {
     diagnostic_name=name;for(int i=0;i<4;++i)diagnostic_shape[i]=dimensions?dimensions[i]:0;
 }
 
-void check(int rc) {
+void (check)(int rc) {
     if (rc) { diagnostic_print(); std::fprintf(stderr, "Kunlun runtime error %d\n", rc); std::fflush(stderr); std::abort(); }
 }
 void require(bool ok) {
     if (!ok) { diagnostic_print(); std::fprintf(stderr, "Kunlun invalid argument or unavailable resource\n"); std::fflush(stderr); std::abort(); }
 }
-static inline void check_at(int status,const char *file,int line,const char *api) {
-    if(status){std::fprintf(stderr,"Kunlun failure: api=%s file=%s line=%d status=%d\n",api,file,line,status);check(status);}
-}
-#define check(...) check_at((__VA_ARGS__),__FILE__,__LINE__,#__VA_ARGS__)
+
 int device_count(int * n) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     return xpu_device_count(n);
@@ -199,48 +171,8 @@ void upload_i8_rows(int id, void * weights, int k, int n, int first, int count, 
     check(xpu_memcpy(packed_i8_maxima(weights,k,n),maximum,sizeof(maximum),XPU_HOST_TO_DEVICE));
     check(xpu_wait());
 }
-struct Kernel::Impl {
-    bool tp_rope_pending=false;
-    std::shared_ptr<void> flash;
-    bool submit_glu=false;
-    Impl * elementwise = nullptr;
-    Impl * tp_sum = nullptr;
-    Impl * tp_wo_sum = nullptr;
-    Impl * broadcast = nullptr;
-    Impl * swiglu = nullptr;
-    Impl * attention_pack_a=nullptr,*attention_pack_b=nullptr;
-    Impl * attention_range_dma=nullptr;
-    Impl * attention_range=nullptr,*attention_sd=nullptr;
-    Impl * attention_sm_fast=nullptr,*attention_sm_typed=nullptr;
-    Impl * attention_mm=nullptr,*attention_sm=nullptr,*attention_cp=nullptr,*attention_phase=nullptr,*attention_rope=nullptr;
-    std::vector<int32_t> rope_pos_cache;
-    int rope_dims_cache = 0;
-    float rope_fb_cache = 0.0f, rope_fs_cache = 0.0f, rope_af_cache = 0.0f;
-    size_t attention_calls[4]={};
-    size_t attention_host_trig=0,attention_pack_calls=0;
-    std::vector<unsigned char> attention_config_cache;
-    Impl * get_rows = nullptr;
-    Impl * get_rows_f32 = nullptr;
-    Impl * copy_rows = nullptr;
-    Impl * row_join = nullptr;
-    Impl * set_rows = nullptr;
-    Impl * flash_set_rows = nullptr;
-    Impl * rms_partial = nullptr;
-    Impl * rms_output = nullptr;
-    Impl * combine = nullptr;
-    void * scratch = nullptr;
-    size_t scratch_size = 0;
-    int id = -1;
-    void * alias_input = nullptr;
-    size_t alias_input_size = 0;
-    void * code = nullptr;
-    XPUFunc fn = nullptr;
-    std::string symbol;
-    xdnn::Context * vendor = nullptr;
-    void * quant = nullptr, * correction = nullptr, * input_max = nullptr;
-    size_t quant_size = 0, correction_size = 0;
-};
-void load_kernel(Kernel::Impl & k, const char * name, int id, bool sd = false) {
+
+void load_kernel(Kernel::Impl & k, const char * name, int id, bool sd) {
     if (k.fn) return;
     select(id); k.id = id;
     std::string path = kernel_directory() + "/" + name;
@@ -248,6 +180,15 @@ void load_kernel(Kernel::Impl & k, const char * name, int id, bool sd = false) {
     std::vector<char> bytes((std::istreambuf_iterator<char>(bin)), std::istreambuf_iterator<char>());
     std::getline(entry, k.symbol);
     require(!bytes.empty() && !k.symbol.empty());
+    if (device_config().trace >= 2) {
+        Dl_info info{};
+        char so[PATH_MAX], image[PATH_MAX], symbol[PATH_MAX];
+        if (dladdr(reinterpret_cast<void *>(&library_anchor), &info) &&
+            realpath(info.dli_fname, so) && realpath((path + ".bin").c_str(), image) &&
+            realpath((path + ".entry").c_str(), symbol)) {
+            std::fprintf(stderr, "K200_LOAD pd=%d library=%s image=%s entry=%s\n", id, so, image, symbol);
+        }
+    }
     // Keep the final return away from the instruction fetch boundary.
     bytes.resize(((bytes.size() + 255) & ~size_t(255)) + 256, 0);
     require(bytes.size() <= 16384);
@@ -365,7 +306,7 @@ void matmul(Kernel & kernel, int id, void * y, const void * w, const void * x,
 }
 int rms_norm_impl(Kernel &, int, void *, const void *, int, int, float, bool, ElementwiseSubmitOptions);
 
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 bool ew_exact_or_disjoint(const void * y, size_t y_bytes, const void * x, size_t x_bytes) {
     const uintptr_t dst = (uintptr_t)y, src = (uintptr_t)x;
     if (dst == src) return y_bytes == x_bytes;
@@ -599,13 +540,6 @@ void copy_rows(Kernel & kernel, int id, void * dst, const void * src,
     }
     check(xpu_launch_config(4,8)); check(xpu_launch_async(fn.fn));
 }
-struct KVRowsPending {
-    void * status = nullptr;
-    size_t status_bytes = sizeof(int);
-    int launch_error = 0;
-    std::function<void(bool)> commit;
-    bool wait_only = false;
-};
 
 bool set_rows_f16_impl(Kernel & kernel, int id, void * dst, size_t dst_bytes,
                        const void * src, size_t src_bytes, const void * indices, size_t index_bytes,
@@ -720,7 +654,7 @@ void rms_norm(Kernel & kernel, int id, void * y, const void * input, int width, 
     rms_norm_impl(kernel,id,y,input,width,rows,epsilon,false,{});
 }
 
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 size_t l3_used[2] = {};
 bool reserve_l3(int id, void ** ptr, size_t bytes) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -735,26 +669,9 @@ bool reserve_l3(int id, void ** ptr, size_t bytes) {
     l3_used[id] += bytes;
     return true;
 }
-struct NativeL3 {
-    int id;
-    void * pointer = nullptr;
-    size_t bytes = 0;
-    explicit NativeL3(int device): id(device) {}
-    ~NativeL3() {
-        std::lock_guard<std::recursive_mutex> lock(mutex);
-        if (pointer) { select(id); check(xpu_wait()); check(xpu_free(pointer)); l3_used[id] -= bytes; }
-    }
-    bool reserve(size_t size) {
-        if (bytes >= size) return true;
-        select(id); check(xpu_wait());
-        if (pointer) { check(xpu_free(pointer)); l3_used[id] -= bytes; pointer=nullptr; bytes=0; }
-        if (!reserve_l3(id, &pointer, size)) return false;
-        require(pointer && ((uintptr_t)pointer&255) == 0); bytes=size; return true;
-    }
-};
+
 std::weak_ptr<NativeL3> native_l3[2];
-struct NativeArgument { const void * value; size_t size; };
-template<class T> NativeArgument native_arg(const T & value) { return {&value,sizeof(T)}; }
+
 int native_launch_status(Kernel::Impl & program, std::initializer_list<NativeArgument> args, int cores) {
     size_t offset=0;
     for (auto arg : args) { check(xpu_launch_argument_set(arg.value,arg.size,offset)); offset+=arg.size; }
@@ -763,7 +680,7 @@ int native_launch_status(Kernel::Impl & program, std::initializer_list<NativeArg
 void native_launch(Kernel::Impl & program, std::initializer_list<NativeArgument> args, int cores) {
     check(native_launch_status(program,args,cores));
 }
-void native_launch_stream(Kernel::Impl & program, std::initializer_list<NativeArgument> args, int cores, XPUStream stream, const void *timeline=nullptr, int slot=0) {
+void native_launch_stream(Kernel::Impl & program, std::initializer_list<NativeArgument> args, int cores, XPUStream stream, const void *timeline, int slot) {
     size_t offset=0;
     for (auto arg : args) { check(xpu_launch_argument_set(arg.value,arg.size,offset)); offset+=arg.size; }
     if(timeline){check(xpu_launch_argument_set(&timeline,8,offset));offset+=8;check(xpu_launch_argument_set(&slot,4,offset));}
@@ -773,7 +690,7 @@ void native_reserve(std::unique_ptr<Buffer> & buffer, int id, size_t size) {
     if (!buffer || buffer->size() < size) { check(xpu_wait()); buffer.reset(new Buffer(id,size)); }
 }
 }
-struct NativeQ4Workspace::Impl {
+struct __attribute__((visibility("hidden"))) NativeQ4Workspace::Impl {
     int id = -1;
     Kernel::Impl maximum, main, residual, compute, compute_n32, sum, fallback;
     std::unique_ptr<Buffer> quant, rest, peaks0, peaks1, parameters, hbm_partial;
@@ -883,17 +800,6 @@ void row_pair_join(Kernel & kernel,int id,void * y0,void * y1,const void * local
     native_launch(fn,{native_arg(y0),native_arg(y1),native_arg(local),native_arg(remote),native_arg(nl),native_arg(nr),native_arg(pl),native_arg(pr),native_arg(main)},8);
     check(xpu_wait());
 }
-namespace { void m1_note_kv_invalidation(int id);
-void m1_note_sdnn_clobber(int id); }
-#include "q4-common.inc"
-#include "get-rows.inc"
-#include "get-rows-f32.inc"
-#include "q6-k.inc"
-#include "attention.inc"
-#include "kv-max.inc"
-#include "flash.inc"
-#include "m1-decode.inc"
-#include "pp-prefill.inc"
 
 Statistics statistics() { return {{matmuls[0].load(),matmuls[1].load()},peer_copies.load(),peer_bytes.load()}; }
 const char * version() { return "0.7.24"; }

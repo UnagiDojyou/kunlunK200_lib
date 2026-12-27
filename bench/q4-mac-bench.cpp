@@ -1,5 +1,5 @@
 #include <kunlun/k200.h>
-#include "native-q4-reference.h"
+#include "../tests/native-q4-reference.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>

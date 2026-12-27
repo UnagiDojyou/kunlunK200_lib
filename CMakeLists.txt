@@ -58,7 +58,26 @@ endforeach()
 # TP-only CL MAX kernel; all existing validated images remain prebuilt.
 
 add_custom_target(kunlun-kernels DEPENDS ${kernel_files})
-add_library(kunlunk200 SHARED src/k200.cpp src/q4-layout.cpp)
+add_library(kunlunk200 SHARED
+    src/k200.cpp
+    src/q4-common.cpp
+    src/q4-activation.cpp
+    src/q4-pair.cpp
+    src/q4-tp.cpp
+    src/q4-tp-pair.cpp
+    src/get-rows.cpp
+    src/get-rows-f32.cpp
+    src/q6-k.cpp
+    src/attention.cpp
+    src/kv-max.cpp
+    src/flash.cpp
+    src/flash-profile.cpp
+    src/flash-decode.cpp
+    src/llama7b-m1-decode.cpp
+    src/llama7b-pp-prefill.cpp
+    src/tp-pp.cpp
+    src/q4-layout.cpp
+)
 add_library(KunlunK200::kunlunk200 ALIAS kunlunk200)
 add_dependencies(kunlunk200 kunlun-kernels)
 target_compile_features(kunlunk200 PUBLIC cxx_std_14)
@@ -69,27 +88,16 @@ target_link_libraries(kunlunk200 PRIVATE "${KUNLUN_XPUAPI}" "${KUNLUN_XPURT}" Th
 target_compile_options(kunlunk200 PRIVATE -Wall -Wextra)
 set_target_properties(kunlunk200 PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION 0
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}")
+option(KUNLUN_BUILD_TESTS "Build standalone validation programs" ${PROJECT_IS_TOP_LEVEL})
+if(KUNLUN_BUILD_TESTS)
+    add_subdirectory(tests)
+endif()
+
 if(KUNLUN_BUILD_BENCHMARKS)
-    add_executable(k200-get-rows-f32-test bench/get-rows-f32-test.cpp)
-    target_link_libraries(k200-get-rows-f32-test PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-get-rows-test bench/get-rows-test.cpp)
-    target_link_libraries(k200-get-rows-test PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-q6-test bench/q6-k-test.cpp)
-    target_link_libraries(k200-q6-test PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-q6-reupload-test bench/q6-reupload-test.cpp)
-    target_link_libraries(k200-q6-reupload-test PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-p100-bounds-test bench/p100-bounds-test.cpp)
-    target_link_libraries(k200-p100-bounds-test PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-kv-max-alias bench/kv-max-alias.cpp)
-    target_include_directories(k200-kv-max-alias PRIVATE "${KUNLUN_RUNTIME_INCLUDE}")
-    target_link_libraries(k200-kv-max-alias PRIVATE KunlunK200::kunlunk200)
 
     add_executable(k200-kv-max-bench bench/kv-max-bench.cpp)
     target_include_directories(k200-kv-max-bench PRIVATE "${KUNLUN_RUNTIME_INCLUDE}")
     target_link_libraries(k200-kv-max-bench PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-kv-max-contract bench/kv-max-contract.cpp)
-    target_include_directories(k200-kv-max-contract PRIVATE "${KUNLUN_RUNTIME_INCLUDE}")
-    target_link_libraries(k200-kv-max-contract PRIVATE KunlunK200::kunlunk200 "${KUNLUN_XPURT}")
 
     add_executable(k200-flash-online-bench bench/flash-online-bench.cpp)
     target_compile_features(k200-flash-online-bench PRIVATE cxx_std_17)
@@ -102,11 +110,9 @@ if(KUNLUN_BUILD_BENCHMARKS)
     add_executable(k200-flash-decode-bench bench/flash-decode-bench.cpp)
     target_include_directories(k200-flash-decode-bench PRIVATE "${KUNLUN_RUNTIME_INCLUDE}")
     target_link_libraries(k200-flash-decode-bench PRIVATE KunlunK200::kunlunk200 "${KUNLUN_XPURT}")
-    foreach(target flash-pipeline-perf flash-pipeline-race)
-        add_executable(k200-${target} bench/${target}.cpp)
-        target_include_directories(k200-${target} PRIVATE "${KUNLUN_RUNTIME_INCLUDE}")
-        target_link_libraries(k200-${target} PRIVATE KunlunK200::kunlunk200 "${KUNLUN_XPURT}")
-    endforeach()
+    add_executable(k200-flash-pipeline-perf bench/flash-pipeline-perf.cpp)
+    target_include_directories(k200-flash-pipeline-perf PRIVATE "${KUNLUN_RUNTIME_INCLUDE}")
+    target_link_libraries(k200-flash-pipeline-perf PRIVATE KunlunK200::kunlunk200 "${KUNLUN_XPURT}")
     add_executable(k200-flash-pipeline-bench bench/flash-pipeline-bench.cpp)
     target_include_directories(k200-flash-pipeline-bench PRIVATE "${KUNLUN_RUNTIME_INCLUDE}")
     target_link_libraries(k200-flash-pipeline-bench PRIVATE KunlunK200::kunlunk200 "${KUNLUN_XPURT}")
@@ -114,20 +120,14 @@ if(KUNLUN_BUILD_BENCHMARKS)
     target_link_libraries(k200-flash-kq-api-bench PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-flash-online-api-bench bench/flash-online-api-bench.cpp)
     target_link_libraries(k200-flash-online-api-bench PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-flash-contract bench/flash-contract.cpp)
-    target_link_libraries(k200-flash-contract PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-flash-bench bench/flash-bench.cpp)
     target_link_libraries(k200-flash-bench PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-attention-contract bench/attention-contract.cpp)
-    target_link_libraries(k200-attention-contract PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-attention-prep-bench bench/attention-prep-bench.cpp)
     target_link_libraries(k200-attention-prep-bench PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-softmax-bench bench/softmax-bench.cpp)
     target_link_libraries(k200-softmax-bench PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-attention-bench bench/attention-bench.cpp)
     target_link_libraries(k200-attention-bench PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-swiglu-contract bench/swiglu-contract.cpp)
-    target_link_libraries(k200-swiglu-contract PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-swiglu-bench bench/swiglu-bench.cpp)
     target_link_libraries(k200-swiglu-bench PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-q4-mac-bench bench/q4-mac-bench.cpp)
@@ -136,21 +136,11 @@ if(KUNLUN_BUILD_BENCHMARKS)
     add_executable(k200-q4-activation-bench bench/q4-activation-bench.cpp)
     target_link_libraries(k200-q4-activation-bench PRIVATE KunlunK200::kunlunk200 Threads::Threads)
     install(TARGETS k200-q4-activation-bench RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    add_executable(k200-common-q4-contract bench/common-q4-contract.cpp)
-    target_link_libraries(k200-common-q4-contract PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-broadcast-bench bench/broadcast-bench.cpp)
     target_link_libraries(k200-broadcast-bench PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-common-q4-layout bench/common-q4-layout.cpp)
-    target_compile_features(k200-common-q4-layout PRIVATE cxx_std_14)
-    add_executable(k200-common-q4-state-bench bench/common-q4-state-bench.cpp)
-    target_link_libraries(k200-common-q4-state-bench PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-common-q4-bench bench/common-q4-bench.cpp)
     target_link_libraries(k200-common-q4-bench PRIVATE KunlunK200::kunlunk200 ${CMAKE_DL_LIBS})
     install(TARGETS k200-common-q4-bench RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    add_executable(k200-native-q4-mixed-bench bench/native-q4-mixed-bench.cpp)
-    target_link_libraries(k200-native-q4-mixed-bench PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-native-q4-state-bench bench/native-q4-state-bench.cpp)
-    target_link_libraries(k200-native-q4-state-bench PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-native-q4-bench bench/native-q4-bench.cpp)
     target_link_libraries(k200-native-q4-bench PRIVATE KunlunK200::kunlunk200 ${CMAKE_DL_LIBS})
     find_package(OpenMP)
@@ -165,14 +155,8 @@ if(KUNLUN_BUILD_BENCHMARKS)
     target_link_libraries(k200-rms-bench PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-q4-dma-addr32-bench bench/q4-dma-addr32-bench.cpp)
     target_link_libraries(k200-q4-dma-addr32-bench PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-q4-defaults-test bench/q4-defaults-test.cpp)
-    target_link_libraries(k200-q4-defaults-test PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-large-pp-test bench/large-pp-test.cpp)
-    target_link_libraries(k200-large-pp-test PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-set-rows-bench bench/set-rows-bench.cpp)
     target_link_libraries(k200-set-rows-bench PRIVATE KunlunK200::kunlunk200)
-    add_executable(k200-alias-bench bench/alias-bench.cpp)
-    target_link_libraries(k200-alias-bench PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-data-bench bench/data-bench.cpp)
     target_link_libraries(k200-data-bench PRIVATE KunlunK200::kunlunk200)
     add_executable(k200-bench bench/library-bench.cpp)

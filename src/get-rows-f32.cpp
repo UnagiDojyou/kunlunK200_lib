@@ -1,3 +1,7 @@
+#include "k200-internal.h"
+
+namespace kunlun {
+
 bool get_rows_f32(Kernel &kernel,int id,void *output,size_t output_bytes,const void *input,size_t input_bytes,const int32_t *indices,size_t index_bytes,int k,int n,int rows) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     if(id<0 || id>1 || k<16 || k>1048576 || k%16 || n<1 || rows<1 || rows>512)return false;
@@ -23,3 +27,5 @@ bool get_rows_f32(Kernel &kernel,int id,void *output,size_t output_bytes,const v
     for(int flag:flags)if(flag)return false;
     return true;
 }
+
+} // namespace kunlun

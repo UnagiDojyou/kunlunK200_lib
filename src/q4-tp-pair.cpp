@@ -1,3 +1,7 @@
+#include "q4-internal.h"
+
+namespace kunlun {
+
 bool common_q4_tp_submit_pair_glu(CommonQ4Workspace & work,int id,void * y,size_t y_bytes,bool swap,
         const CommonQ4Weight & w0,const CommonQ4Weight & w1,const CommonQ4ActivationLease & lease,uint64_t generation) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -51,3 +55,5 @@ bool common_q4_tp_submit_pair(CommonQ4Workspace & work,int id,void * y0,void * y
     };
     return true;
 }
+
+} // namespace kunlun

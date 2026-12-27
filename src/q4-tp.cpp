@@ -1,7 +1,11 @@
+#include "q4-internal.h"
+
+namespace kunlun {
+
 CommonQ4TPStatistics CommonQ4Workspace::tp_statistics() const {
     std::lock_guard<std::recursive_mutex> lock(mutex);return impl_->tp_stats;
 }
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 uint64_t tp_tick() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 void tp_quant_wait(CommonQ4Workspace::Impl & s) {
     select(s.id);uint64_t begin=tp_tick();check(xpu_wait());s.tp_stats.wait_ns+=tp_tick()-begin;
@@ -258,3 +262,5 @@ bool common_q4_tp_prepare_global(CommonQ4Workspace & work0,CommonQ4Workspace & w
     }
     return true;
 }
+
+} // namespace kunlun

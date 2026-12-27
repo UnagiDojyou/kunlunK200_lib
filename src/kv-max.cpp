@@ -1,21 +1,17 @@
+#include "kv-diag.h"
+#include "k200-internal.h"
+
+namespace kunlun {
+
 // Exact maxima of tracked physical F16 rows, not logical/active KV cells.
-extern "C" int k200_kv_max_diag_enabled() __attribute__((weak));
-extern "C" void k200_kv_max_diag(const char *,int,uint64_t,uint64_t,uint64_t) __attribute__((weak));
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 uint64_t kv_diag_clock() {
  return std::chrono::duration_cast<std::chrono::nanoseconds>(
      std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-struct KVDiag {
- const char *name;
- int id;
- uint64_t bytes;
- uint64_t start=k200_kv_max_diag_enabled&&k200_kv_max_diag&&k200_kv_max_diag_enabled()?kv_diag_clock():0;
- void result(const char *tag){name=tag;}
- ~KVDiag(){if(start)k200_kv_max_diag(name,id,start,kv_diag_clock(),bytes);}
-};
+
 }
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 struct KVMaxEngine {
  int id;Kernel::Impl writer,prefill_writer,build,reduce;std::unique_ptr<Buffer> descriptor,jobs,reference;xdnn::Context *vendor=nullptr;
  int writer_config[24]={};
@@ -28,7 +24,7 @@ bool kv_rows_notice_suppressed=false;
 int kv_mode(){const char *p=kunlun::execution_option(kunlun::ExecutionOption::flash_kv_max);return !p||!std::strcmp(p,"auto")?1:!std::strcmp(p,"verify")?2:0;}
 int kv_min_s(int features){return features>=1024?512:features>=256?8192:INT_MAX;}
 }
-struct KVMaxCache::Impl {
+struct __attribute__((visibility("hidden"))) KVMaxCache::Impl {
  int id,features,rows,last_s=0;void *data;size_t bytes;std::string name;uint64_t generation,revision=0;bool active=true,poison=false;
  bool ever_seeded=false;
  bool extent_invalidated=false;
@@ -48,14 +44,14 @@ struct KVMaxCache::Impl {
  void ensure_engine(){if(!engine){engine=kv_engines[id].lock();if(!engine){engine=std::make_shared<KVMaxEngine>(id);kv_engines[id]=engine;}}}
  void ensure(){ensure_engine();if(!maxima){maxima.reset(new Buffer(id,(size_t)rows*4));global.reset(new Buffer(id,256));std::vector<unsigned int>zero(rows);select(id);check(xpu_memcpy(maxima->data(),zero.data(),rows*4,XPU_HOST_TO_DEVICE));check(xpu_wait());kv_stats[id].metadata_bytes+=rows*4+256;}}
 };
-namespace {
-using KVKey=std::pair<int,uintptr_t>;
+namespace detail __attribute__((visibility("hidden"))) {
+
 std::map<KVKey,KVMaxCache::Impl*> &kv_registry(){static auto *p=new std::map<KVKey,KVMaxCache::Impl*>;return *p;}
-bool kv_tracking_any(){return !kv_registry().empty();}
-bool kv_tracked_rows(){return kv_rows_notice_suppressed;}
+bool kv_tracking_any() {return !kv_registry().empty();}
+bool kv_tracked_rows() {return kv_rows_notice_suppressed;}
 KVMaxCache::Impl *kv_find(int id,const void *data,size_t span){auto &m=kv_registry();uintptr_t p=(uintptr_t)data;auto it=m.upper_bound({id,p});if(it==m.begin())return nullptr;--it;auto *r=it->second;if(r->id!=id||!r->active||p<(uintptr_t)r->data||span>r->bytes||p-(uintptr_t)r->data>r->bytes-span)return nullptr;return r;}
-void kv_retire(int id,void *ptr,size_t bytes){auto &m=kv_registry();uintptr_t p=(uintptr_t)ptr;for(auto it=m.begin();it!=m.end();){auto *r=it->second;if(r->id==id&&p<(uintptr_t)r->data+r->bytes&&(uintptr_t)r->data<p+bytes){r->active=false;++kv_stats[id].retired;it=m.erase(it);}else ++it;}}
-void kv_copy_notice(void *dst,size_t n){if(!n||!kv_tracking_any())return;int id=-1;check(xpu_current_device(&id));if(id>=0&&id<2)kv_max_invalidate(id,dst,n);}
+void kv_retire(int id,void *ptr,size_t bytes) {auto &m=kv_registry();uintptr_t p=(uintptr_t)ptr;for(auto it=m.begin();it!=m.end();){auto *r=it->second;if(r->id==id&&p<(uintptr_t)r->data+r->bytes&&(uintptr_t)r->data<p+bytes){r->active=false;++kv_stats[id].retired;it=m.erase(it);}else ++it;}}
+void kv_copy_notice(void *dst,size_t n) {if(!n||!kv_tracking_any())return;int id=-1;check(xpu_current_device(&id));if(id>=0&&id<2)kv_max_invalidate(id,dst,n);}
 }
 KVMaxCache::KVMaxCache(int id,void *data,size_t bytes,int features,int rows,const char *name):impl_(nullptr){
  std::lock_guard<std::recursive_mutex>lock(mutex);require(id>=0&&id<2&&data&&features>=64&&features%64==0&&features<=16384&&rows>0&&rows<=65536&&bytes==(size_t)features*rows*2);
@@ -263,7 +259,7 @@ bool kv_set_rows_pair(const KVRowUpdate (&jobs)[2],const int64_t *targets,size_t
  }
  return ok;
 }
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 bool kv_view(KVMaxCache::Impl *r,const void *data,const Tensor4Layout &p,int &start){
  if(!r||p.type!=InputType::f16||p.ne[3]!=1||p.ne[0]*p.ne[2]!=r->features||tensor4_span(p)!=tensor4_count(p)*2)return false;
  size_t off=(uintptr_t)data-(uintptr_t)r->data;size_t rowbytes=r->features*2;if(off%rowbytes)return false;start=off/rowbytes;return start+p.ne[1]<=r->rows;
@@ -317,7 +313,7 @@ void kv_max_emit(int id,KVMaxCache::Impl *kr,KVMaxCache::Impl *vr,int ks,int vs,
  kr->ever_seeded=vr->ever_seeded=true;kr->extent_invalidated=vr->extent_invalidated=false;kr->cached_start=ks;vr->cached_start=vs;kr->cached_count=vr->cached_count=count;
  kv_stats[id].meta_read_bytes+=(kold==-2?32:(size_t)(2*count-std::max(kold,0)-std::max(vold,0))*4+8)+(krow>=0?132:0)+(vrow>=0?132:0);
 }
-bool kv_max_prepare(int id,const void *k,const Tensor4Layout &pk,const void *v,const Tensor4Layout &pv,int queries,void *peaks,xdnn::Context *vendor,bool tensor_parallel){
+bool kv_max_prepare(int id,const void *k,const Tensor4Layout &pk,const void *v,const Tensor4Layout &pv,int queries,void *peaks,xdnn::Context *vendor,bool tensor_parallel) {
  KVDiag diag{"lookup",id,size_t(pk.ne[1])|(uint64_t(queries)<<32)};
  auto *kr=kv_find(id,k,tensor4_span(pk)),*vr=kv_find(id,v,tensor4_span(pv));int ks=0,vs=0;bool owned=kv_view(kr,k,pk,ks)&&kv_view(vr,v,pv,vs)&&kr!=vr;
  const int mode=kv_mode();
@@ -365,7 +361,7 @@ bool kv_max_prepare(int id,const void *k,const Tensor4Layout &pk,const void *v,c
  }
  return true;
 }
-void kv_max_finish(int id,const void *k,const Tensor4Layout &pk,const void *v,const Tensor4Layout &pv,void *peaks){
+void kv_max_finish(int id,const void *k,const Tensor4Layout &pk,const void *v,const Tensor4Layout &pv,void *peaks) {
  KVDiag diag{"seed-check",id,size_t(pk.ne[1])};
  auto *kr=kv_find(id,k,tensor4_span(pk)),*vr=kv_find(id,v,tensor4_span(pv));int ks=0,vs=0;
  if(!kv_view(kr,k,pk,ks)||!kv_view(vr,v,pv,vs)||kr==vr||!kr->seed_requested||!vr->seed_requested)return;
@@ -375,3 +371,5 @@ void kv_max_finish(int id,const void *k,const Tensor4Layout &pk,const void *v,co
 }
 KVMaxStatistics kv_max_statistics(int id){std::lock_guard<std::recursive_mutex>lock(mutex);require(id>=0&&id<2);return kv_stats[id];}
 void kv_max_log_statistics(){std::lock_guard<std::recursive_mutex>lock(mutex);for(int id=0;id<2;++id){auto &s=kv_stats[id];if(!s.lookups)continue;std::fprintf(stderr,"KV_MAX pd=%d lookups=%zu hits=%zu seeds=%zu full=%zu verify=%zu mismatch=%zu rebuilds=%zu rows=%zu writer_calls=%zu writer_rows=%zu invalidations=%zu retired=%zu metadata=%zu scan_bytes=%zu meta_read=%zu fallback_legacy=%zu pp=%zu short=%zu unowned=%zu poison=%zu unverified=%zu\n",id,s.lookups,s.hits,s.seeds,s.full_calls,s.verify_calls,s.verify_mismatches,s.rebuilds,s.rebuild_rows,s.writer_calls,s.writer_rows,s.invalidations,s.retired,s.metadata_bytes,s.scan_bytes,s.meta_read_bytes,s.fallback_legacy,s.fallback_pp,s.fallback_short,s.fallback_unowned,s.fallback_poison,s.fallback_unverified);}}
+
+} // namespace kunlun

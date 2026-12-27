@@ -1,3 +1,7 @@
+#include "q4-internal.h"
+
+namespace kunlun {
+
 CommonQ4PairStatus common_q4_pair_last_status(const CommonQ4Workspace & work) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     return work.impl_->pair_status;
@@ -102,3 +106,5 @@ bool common_q4_submit_pair_shared(CommonQ4Workspace & work,int id,void * y0,void
     s.submit_only=true;bool ok=common_q4_matmul_pair(work,id,y0,y1,w0,w1,lease,generation);s.submit_only=false;
     require(!ok || bool(s.pending));return ok;
 }
+
+} // namespace kunlun

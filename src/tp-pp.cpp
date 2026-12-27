@@ -1,5 +1,10 @@
+#include "q4-internal.h"
+#include "llama7b-internal.h"
+
+namespace kunlun {
+
 // One instance per PD in the two-device graph executor.
-struct TPV7Prefill::Impl {
+struct __attribute__((visibility("hidden"))) TPV7Prefill::Impl {
     int id=-1;
     Kernel::Impl gemm{}, gu{}, quant{}, dq{};
     std::unique_ptr<Buffer> buf, eye, tags, kt, bt, desc;
@@ -821,3 +826,5 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
             pt[0], pt[1], pt[2], pt[3], pt[4], pt[14], pt[5], pt[6], pt[7], pt[8], pt[9], pt[10], pt[11], pt[15], pt[12], pt[13]);
     }
 }
+
+} // namespace kunlun

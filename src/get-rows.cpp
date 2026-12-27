@@ -1,3 +1,8 @@
+#include "q4-internal.h"
+#include "k200-internal.h"
+
+namespace kunlun {
+
 static bool common_q4_get_rows_prepare(
     Kernel::Impl &parent, const CommonQ4Weight &weight, const CommonQ4Weight::Impl &wimpl,
     int id, void *output, size_t output_bytes, const int32_t *indices, size_t index_bytes, int rows,
@@ -58,3 +63,4 @@ bool common_q4_get_rows_async(Kernel &kernel,int id,void *output,size_t output_b
     return true;
 }
 
+} // namespace kunlun

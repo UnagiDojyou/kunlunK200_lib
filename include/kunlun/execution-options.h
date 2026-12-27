@@ -1,3 +1,10 @@
+#pragma once
+
+#include <map>
+#include <string>
+
+namespace kunlun {
+
 // Numerical tests explicitly bind values in the calling thread. The only
 // callback supplies diagnostic phase names. It cannot select a kernel.
 enum class ExecutionOption {
@@ -36,3 +43,5 @@ public:
     static void set(ExecutionOption key, const char * value);
 };
 const char * execution_option(ExecutionOption key);
+
+} // namespace kunlun

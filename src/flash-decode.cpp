@@ -1,6 +1,9 @@
-#include "../kernels/flash-decode-config.h"
-namespace {
-bool flash_decode(FlashState &s,int id,void *y,const void *q,const void *k,const void *v,const void *mask,const KunlunFlashConfig &base){
+#include "flash-internal.h"
+
+namespace kunlun {
+
+namespace detail __attribute__((visibility("hidden"))) {
+bool flash_decode(FlashState &s,int id,void *y,const void *q,const void *k,const void *v,const void *mask,const KunlunFlashConfig &base) {
  if(base.m!=1)return false;
  const char *mode=kunlun::execution_option(kunlun::ExecutionOption::flash_decoding);bool automatic=!mode||!std::strcmp(mode,"auto"),forced=mode&&!std::strcmp(mode,"on");
  if(!automatic&&!forced)return false;
@@ -49,3 +52,5 @@ bool flash_decode(FlashState &s,int id,void *y,const void *q,const void *k,const
  return true;
 }
 }
+
+} // namespace kunlun

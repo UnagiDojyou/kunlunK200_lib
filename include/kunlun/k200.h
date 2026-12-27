@@ -1,9 +1,10 @@
 #pragma once
 
+#include "execution-options.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <mutex>
 #include <string>
 
@@ -29,8 +30,6 @@ struct WeightConfig {
     bool pp_w8() const { return profile == WeightProfile::w8; }
 };
 const WeightConfig & default_weights();
-
-#include "execution-options.inc"
 
 // Bind activation preparation and Q6 allocation to the same model as Q4.
 class WeightScope {

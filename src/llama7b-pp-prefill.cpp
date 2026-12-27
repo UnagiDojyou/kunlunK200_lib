@@ -1,4 +1,9 @@
-namespace {
+#include "q4-internal.h"
+#include "llama7b-internal.h"
+
+namespace kunlun {
+
+namespace detail __attribute__((visibility("hidden"))) {
 
 // KL1 xpu_sched_bind_sess maps unbound session IDs modulo eight. Other
 // clients (even device monitors) may open sessions between model load
@@ -6,7 +11,7 @@ namespace {
 // The previous context may still own a retiring stream when llama-bench
 // starts the next shape. Compare the newly created session with both
 // existing ones in that case. Never change a stream after submission.
-static bool pp_same_queue(int device) {
+bool pp_same_queue(int device) {
 #if defined(__linux__)
     std::ifstream sessions("/proc/xpu/dev" + std::to_string(device) + "/sessions");
     std::string line;
@@ -32,370 +37,18 @@ static bool pp_same_queue(int device) {
     return false;
 }
 
-struct W8PPGemmDescHost {
-    uint64_t Y[3];
-    uint64_t X;
-    uint64_t W[3];
-    uint64_t act_s;
-    uint64_t ws[3];
-    uint64_t tags;
-    int32_t  M;
-    int32_t  N;
-    int32_t  K_sub;
-    int32_t  k_tile;
-    int32_t  k_off;
-    int32_t  k_stride_x;
-    int32_t  kt_start;
-    int32_t  w_tile_stride_kt;
-    int32_t  ldy;
-    int32_t  nmat;
-};
-
-struct W8PPGuDescHost {
-    uint64_t Y;
-    uint64_t X;
-    uint64_t W_g;
-    uint64_t W_u;
-    uint64_t act_s;
-    uint64_t ws_g;
-    uint64_t ws_u;
-    uint64_t sig_ktbl;
-    uint64_t sig_btbl;
-    uint64_t tags;
-    int32_t  M;
-    int32_t  N;
-    int32_t  K;
-    int32_t  ldy;
-    int32_t  load_lut;
-};
-
-struct PPRopeKVDescHost {
-    uint64_t Q_in, K_in, V_in, cos_tab, sin_tab;
-    uint64_t Q_hmd, K_hsd, V_hsd, K_cache, V_cache;
-    int32_t  M, S, pos0, slot0, ld_qkv;
-};
-
-struct PPChunkSMDescHost {
-    uint64_t S[4];
-    uint64_t exp_ktbl;
-    uint64_t exp_btbl;
-    uint64_t diag_mask;
-    int32_t  H;
-    int32_t  M;
-    int32_t  nc;
-    float    scale;
-};
-
-struct PPRopeKVF16DescHost {
-    uint64_t Q_in, K_in, V_in, cos_tab, sin_tab;
-    uint64_t Q_hmd, K_hsd, V_htd, K_cache, V_cache;
-    int32_t  M, S_cap, pos0, slot0, ld_qkv;
-};
-
-struct PPFlashAttnDescHost {
-    uint64_t Q_hmd, K_hsd, V_htd, O_out, P_scratch, exp_ktbl, exp_btbl, diag_mask, ones_i16;
-    int32_t  H, M, pos0, S_cap;
-    float    attn_scale;
-};
-
 } // namespace
-
-struct PPPrefillWorkspace::Impl {
-    int id = -1;
-    bool initialized = false;
-    Kernel::Impl k_gemm{}, k_gu{}, k_gemm_w4{}, k_gu_w4{}, k_rms{}, k_rope{}, k_unpk{}, k_mask{}, k_aout{}, k_chunk_sm{}, k_fa{}, k_rope_f16{};
-    Kernel::Impl k_dq_ppw8{}, k_dq_ppw8_cdnn{}, k_dq_pair{}, k_deint_qk{}, k_neox2norm{};
-    XPUStream stream_cdnn = nullptr;
-    int cos_cache_mc = -1, cos_cache_pos0 = -1;
-    float cos_cache_base = 0.0f, cos_cache_scale = 0.0f;
-    xdnn::Context * vendor = nullptr;
-    std::shared_ptr<NativeL3> l3;
-    std::unique_ptr<Buffer> q_hmd, attn_out_hmd, res_buf, ffn_q8_gm, m512_scratch;
-    std::unique_ptr<Buffer> w8_scr_0, w8_scr_1, w8_scr_cd_q, w8_scr_cd_k, w8_q_alt, w8_wo_alt, w8_i32, w8_cdnn_lut, w8_pair_lut;
-    struct NeoxScaleEntry { const void * src; uint64_t generation; std::unique_ptr<Buffer> buf; };
-    std::vector<NeoxScaleEntry> neox_scales_cache;
-    std::unique_ptr<Buffer> cos_tab, sin_tab, tags, sig_ktbl, sig_btbl, exp_ktbl, exp_btbl, diag_mask, diag_mask_16, ones_i16, desc_ring;
-    std::unique_ptr<Buffer> k_hsd, v_hsd, scores, mask_tab;
-    std::unique_ptr<Buffer> fallback_x_f32;
-    int s_cap = 0;
-
-    // Persistent FP16 Flash-Attention KV shadow [32 layers][32 heads][512 tokens][128 dims] (128 MiB K + 128 MiB V = 256 MiB!)
-    static constexpr int kPersistMaxLayers = 32;
-    static constexpr int kPersistSCap = 512;
-    static constexpr size_t kFaLayerBytes = 32ULL * kPersistSCap * 128ULL * 2ULL; // 4 MiB per layer
-    void * persist_k_raw = nullptr;
-    void * persist_v_raw = nullptr;
-    bool persist_tried = false;
-    bool persist_ready = false;
-    const void * persist_kc_ptr[kPersistMaxLayers] = {};
-    int persist_valid_end[kPersistMaxLayers] = {};
-
-    ~Impl() {
-        std::lock_guard<std::recursive_mutex> lock(mutex);
-        if (id >= 0) {
-            select(id); xpu_wait();
-            if (stream_cdnn) { xpu_wait(stream_cdnn); xpu_stream_destroy(stream_cdnn); stream_cdnn = nullptr; }
-            for (auto * k : {&k_gemm, &k_gu, &k_gemm_w4, &k_gu_w4, &k_rms, &k_rope, &k_unpk, &k_mask, &k_aout, &k_chunk_sm, &k_fa, &k_rope_f16, &k_dq_ppw8, &k_dq_ppw8_cdnn, &k_dq_pair, &k_deint_qk, &k_neox2norm}) {
-                if (k->code) { xpu_free(k->code); k->code = nullptr; }
-            }
-            if (persist_k_raw) { xpu_free(persist_k_raw); persist_k_raw = nullptr; }
-            if (persist_v_raw) { xpu_free(persist_v_raw); persist_v_raw = nullptr; }
-        }
-        if (vendor) { xdnn::destroy_context(vendor); vendor = nullptr; }
-    }
-
-    void try_init_persist(int n_layers) {
-        if (persist_tried) return;
-        persist_tried = true;
-        if (n_layers > kPersistMaxLayers) return;
-        select(id);
-        const size_t total_bytes = (size_t)kPersistMaxLayers * kFaLayerBytes;
-        void * pk = nullptr, * pv = nullptr;
-        if (xpu_malloc(&pk, total_bytes) == 0 && pk != nullptr) {
-            if (xpu_malloc(&pv, total_bytes) == 0 && pv != nullptr) {
-                persist_k_raw = pk;
-                persist_v_raw = pv;
-                persist_ready = true;
-                return;
-            }
-            xpu_free(pk);
-        }
-    }
-
-    void * fa_k_layer(int l) const { return (char *)persist_k_raw + (size_t)l * kFaLayerBytes; }
-    void * fa_v_layer(int l) const { return (char *)persist_v_raw + (size_t)l * kFaLayerBytes; }
-
-    void init(int device) {
-        require(id == -1 || id == device);
-        if (initialized) return;
-        select(device);
-        id = device;
-        load_kernel(k_gemm, "kunlun-w8-pp-gemm",        device, true);
-        load_kernel(k_gu,   "kunlun-w8-pp-gu-swiglu",   device, true);
-        load_kernel(k_gemm_w4, "kunlun-w4-pp-gemm",     device, true);
-        load_kernel(k_gu_w4,   "kunlun-w4-pp-gu-swiglu",device, true);
-        load_kernel(k_rms,  "kunlun-pp-rms-quant",      device, true);
-        load_kernel(k_rope, "kunlun-pp-rope-kv",        device, true);
-        load_kernel(k_unpk, "kunlun-pp-kv-unpack",      device, true);
-        load_kernel(k_mask, "kunlun-pp-causal-mask",    device, true);
-        load_kernel(k_aout, "kunlun-pp-attn-out-quant", device, true);
-        load_kernel(k_chunk_sm, "kunlun-pp-chunk-softmax", device, true);
-        load_kernel(k_fa,       "kunlun-pp-flash-attn",    device, true);
-        load_kernel(k_rope_f16, "kunlun-pp-rope-kv-f16",   device, true);
-        load_kernel(k_dq_ppw8,  "kunlun-v7-wave60-dequant-ppw8", device, true);
-        load_kernel(k_dq_ppw8_cdnn, "kunlun-v7-wave60-dequant-ppw8-cdnn", device, false);
-        load_kernel(k_deint_qk, "kunlun-pp-deinterleave-qk",     device, false);
-        load_kernel(k_neox2norm,"kunlun-pp-neox-to-norm-f16",    device, false);
-        check(xpu_stream_create(&stream_cdnn));
-        for (int retry = 0; retry < 2 && pp_same_queue(device); ++retry) {
-            check(xpu_stream_destroy(stream_cdnn));
-            stream_cdnn = nullptr;
-            check(xpu_stream_create(&stream_cdnn));
-        }
-        if (!vendor) {
-            vendor = xdnn::create_context();
-            require(vendor);
-            vendor->set_ncluster(4);
-        }
-        l3 = native_l3[device].lock();
-        if (!l3) {
-            l3 = std::make_shared<NativeL3>(device);
-            native_l3[device] = l3;
-        }
-        require(l3->reserve(14ULL * 1024ULL * 1024ULL));
-
-        q_hmd.reset(new Buffer(device, 32ULL * 512 * 128 * 4));
-        attn_out_hmd.reset(new Buffer(device, 32ULL * 512 * 128 * 4));
-        res_buf.reset(new Buffer(device, 512ULL * 4096 * 4));
-        ffn_q8_gm.reset(new Buffer(device, 256ULL * 11136));
-        cos_tab.reset(new Buffer(device, 512ULL * 64 * 4));
-        sin_tab.reset(new Buffer(device, 512ULL * 64 * 4));
-        tags.reset(new Buffer(device, 2048ULL * 16 * 4));
-        sig_ktbl.reset(new Buffer(device, 512ULL * 16 * 4));
-        sig_btbl.reset(new Buffer(device, 512ULL * 16 * 4));
-        exp_ktbl.reset(new Buffer(device, 512ULL * 16 * 4));
-        exp_btbl.reset(new Buffer(device, 512ULL * 16 * 4));
-        diag_mask.reset(new Buffer(device, 8ULL * 128 * 16 * 4));
-        diag_mask_16.reset(new Buffer(device, 16ULL * 16 * 4));
-        ones_i16.reset(new Buffer(device, 512ULL * 16 * 2));
-        desc_ring.reset(new Buffer(device, 64ULL * 9 * 256));
-
-        std::vector<float> htags(2048 * 16);
-        for (int i = 0; i < 2048; ++i)
-            for (int j = 0; j < 16; ++j) htags[i * 16 + j] = (float)i;
-        check(xpu_memcpy(tags->data(), htags.data(), htags.size() * 4, XPU_HOST_TO_DEVICE));
-
-        std::vector<float> hkt(512 * 16), hbt(512 * 16);
-        for (int i = 0; i < 512; ++i) {
-            double x0 = (double)i * (16.0 / 512.0), x1 = (double)(i + 1) * (16.0 / 512.0);
-            double y0 = std::tanh(x0), y1 = std::tanh(x1);
-            float k = (float)((y1 - y0) / (x1 - x0)), b = (float)(y0 - k * x0);
-            for (int j = 0; j < 16; ++j) { hkt[i * 16 + j] = k; hbt[i * 16 + j] = b; }
-        }
-        check(xpu_memcpy(sig_ktbl->data(), hkt.data(), 32768, XPU_HOST_TO_DEVICE));
-        check(xpu_memcpy(sig_btbl->data(), hbt.data(), 32768, XPU_HOST_TO_DEVICE));
-
-        // Build EW_TABLE_NEGATIVE_SIDE exp(x) LUT (accuracy 1/32, i=0..510 -> [-(i+1)/32, -i/32], i=511 -> 0)
-        std::vector<float> hekt(512 * 16, 0.0f), hebt(512 * 16, 0.0f);
-        for (int i = 0; i < 511; ++i) {
-            double x0 = -(double)i / 32.0, x1 = -(double)(i + 1) / 32.0;
-            double y0 = std::exp(x0), y1 = std::exp(x1);
-            float k = (float)((y1 - y0) / (x1 - x0)), b = (float)(y0 - k * x0);
-            for (int j = 0; j < 16; ++j) { hekt[i * 16 + j] = k; hebt[i * 16 + j] = b; }
-        }
-        std::vector<float> hdmask(8 * 128 * 16);
-        for (int rb = 0; rb < 8; ++rb)
-            for (int col = 0; col < 128; ++col)
-                for (int ri = 0; ri < 16; ++ri)
-                    hdmask[(rb * 128 + col) * 16 + ri] = (col <= rb * 16 + ri) ? 0.0f : -1e9f;
-        check(xpu_memcpy(exp_ktbl->data(), hekt.data(), 32768, XPU_HOST_TO_DEVICE));
-        check(xpu_memcpy(exp_btbl->data(), hebt.data(), 32768, XPU_HOST_TO_DEVICE));
-        std::vector<float> hdmask16(16 * 16);
-        for (int col = 0; col < 16; ++col)
-            for (int row = 0; row < 16; ++row)
-                hdmask16[col * 16 + row] = (col <= row) ? 0.0f : -1e9f;
-        check(xpu_memcpy(diag_mask->data(), hdmask.data(), 65536, XPU_HOST_TO_DEVICE));
-        check(xpu_memcpy(diag_mask_16->data(), hdmask16.data(), 1024, XPU_HOST_TO_DEVICE));
-        std::vector<int16_t> hones(512 * 16, 32767);
-        check(xpu_memcpy(ones_i16->data(), hones.data(), hones.size() * 2, XPU_HOST_TO_DEVICE));
-        check(xpu_wait());
-
-        initialized = true;
-    }
-
-    void ensure_v7_dq() {
-        if (w8_scr_0 && w8_scr_1 && w8_scr_cd_q && w8_scr_cd_k && w8_i32 && w8_cdnn_lut) return;
-        select(id);
-        // Reusable on-the-fly pp_w8 dequant scratch: 43.5 MiB + 43.0 MiB + 2x16 MiB (CDNN async Q/K)
-        constexpr size_t kScr0Bytes = 4096ULL * 11136ULL; // 45,613,056 B (covers wd, wg, or wq+wk)
-        constexpr size_t kScr1Bytes = 11008ULL * 4096ULL; // 45,088,768 B (covers wu or wv)
-        constexpr size_t kScr4kBytes = 4096ULL * 4096ULL; // 16,777,216 B (dedicated CDNN async Q/K)
-        w8_scr_0.reset(new Buffer(id, kScr0Bytes));
-        w8_scr_1.reset(new Buffer(id, kScr1Bytes));
-        w8_scr_cd_q.reset(new Buffer(id, kScr4kBytes));
-        w8_scr_cd_k.reset(new Buffer(id, kScr4kBytes));
-        w8_i32.reset(new Buffer(id, 17408));
-        w8_cdnn_lut.reset(new Buffer(id, 4096));
-        // Zero-init scr_0 once so K=11008..11135 tail for wd is always zero.
-        std::vector<int8_t> zeros(kScr0Bytes, 0);
-        check(xpu_memcpy(w8_scr_0->data(), zeros.data(), kScr0Bytes, XPU_HOST_TO_DEVICE));
-        std::vector<int8_t> eye(17408, 0);
-        for (int i = 0; i < 32; ++i) eye[i * 32 + i] = 1;
-        for (int bk = 0; bk < 32; ++bk)
-            for (int r = 0; r < 16; ++r)
-                eye[1024 + bk * 512 + r * 32 + bk] = 1;
-        check(xpu_memcpy(w8_i32->data(), eye.data(), eye.size(), XPU_HOST_TO_DEVICE));
-        std::vector<uint32_t> tbl32(256 * 4);
-        for (int idx = 0; idx < 256; ++idx) {
-            const int si = (idx < 128) ? idx : (idx - 256);
-            const int sm = si >> 31;
-            const int as = (si ^ sm) - sm;
-            uint32_t v[16];
-            v[0] = 0;
-            int ns = -si;
-            if (ns > 127) ns = 127;
-            v[8] = (uint32_t)(uint8_t)(int8_t)ns;
-            int a = as;
-            for (int q = 1; q < 8; ++q) {
-                int r = (a + 3 + ((a >> 3) & 1)) >> 3;
-                int sv = (r ^ sm) - sm;
-                v[q] = (uint32_t)(uint8_t)(int8_t)sv;
-                v[16 - q] = (uint32_t)(uint8_t)(int8_t)(-sv);
-                a += as;
-            }
-            tbl32[idx * 4 + 0] = v[0]  | (v[1]  << 8) | (v[2]  << 16) | (v[3]  << 24);
-            tbl32[idx * 4 + 1] = v[4]  | (v[5]  << 8) | (v[6]  << 16) | (v[7]  << 24);
-            tbl32[idx * 4 + 2] = v[8]  | (v[9]  << 8) | (v[10] << 16) | (v[11] << 24);
-            tbl32[idx * 4 + 3] = v[12] | (v[13] << 8) | (v[14] << 16) | (v[15] << 24);
-        }
-        check(xpu_memcpy(w8_cdnn_lut->data(), tbl32.data(), 4096, XPU_HOST_TO_DEVICE));
-        check(xpu_wait());
-    }
-
-    void ensure_pair_dq() {
-        if (w8_pair_lut) return;
-        if (!k_dq_pair.code) load_kernel(k_dq_pair, "kunlun-v7-wave60-dequant-ppw8-pair", id, false);
-        std::unique_ptr<Buffer> lut(new Buffer(id, 9 * 256 * sizeof(uint32_t)));
-        // Signed Q4 pairs. Each entry contains the two slopes (upper
-        // halfword) and the rounded intercepts with a low-byte bias.
-        std::vector<uint32_t> table(9 * 256);
-        for (int row = 0; row < 9; ++row) {
-            const int r = row == 8 ? 12 : row;
-            auto rounded = [r](int q) {
-                const int a = std::abs(q * r);
-                const int v = (a + 3 + ((a >> 3) & 1)) >> 3;
-                return q < 0 ? -v : v;
-            };
-            for (int x = 0; x < 256; ++x) {
-                const int lo = ((x & 15) ^ 8) - 8, hi = ((x >> 4) ^ 8) - 8;
-                const uint32_t slope = uint32_t(lo + hi * 256);
-                const uint32_t bias = uint32_t(128 + rounded(lo) + 256 * rounded(hi));
-                table[row * 256 + x] = (slope << 16) | (bias & 65535u);
-            }
-        }
-        check(xpu_memcpy(lut->data(), table.data(), table.size() * sizeof(uint32_t), XPU_HOST_TO_DEVICE));
-        check(xpu_wait());
-        w8_pair_lut = std::move(lut);
-    }
-
-    const void * get_neox_scales(const CommonQ4Weight * w) {
-        const void * src = w->w8_scales_data();
-        require(src);
-        const uint64_t generation = w->generation();
-        NeoxScaleEntry * entry = nullptr;
-        for (auto & e : neox_scales_cache) {
-            if (e.src == src) { entry = &e; break; }
-        }
-        if (entry && entry->generation == generation) return entry->buf->data();
-        select(id);
-        check(xpu_wait());
-        std::vector<float> h(4096), p(4096);
-        check(xpu_memcpy(h.data(), src, 4096 * sizeof(float), XPU_DEVICE_TO_HOST));
-        for (int head = 0; head < 32; ++head) {
-            const int off = head * 128;
-            for (int j = 0; j < 64; ++j) {
-                p[off + j]      = h[off + 2 * j];
-                p[off + 64 + j] = h[off + 2 * j + 1];
-            }
-        }
-        if (entry) {
-            check(xpu_memcpy(entry->buf->data(), p.data(), 4096 * sizeof(float), XPU_HOST_TO_DEVICE));
-            check(xpu_wait());
-            entry->generation = generation;
-            return entry->buf->data();
-        }
-        std::unique_ptr<Buffer> buf(new Buffer(id, 4096 * sizeof(float)));
-        check(xpu_memcpy(buf->data(), p.data(), 4096 * sizeof(float), XPU_HOST_TO_DEVICE));
-        check(xpu_wait());
-        const void * ret = buf->data();
-        neox_scales_cache.push_back({src, generation, std::move(buf)});
-        return ret;
-    }
-
-    void ensure_s(int S) {
-        int need_stride = ((S & 255) == 0) ? (S + 16) : S;
-        if (need_stride <= s_cap) return;
-        int new_cap = std::max(528, ((need_stride + 255) & ~255) + 16);
-        select(id);
-        check(xpu_wait());
-        k_hsd.reset(new Buffer(id, 32ULL * new_cap * 128 * 4));
-        v_hsd.reset(new Buffer(id, 32ULL * new_cap * 128 * 4));
-        scores.reset(new Buffer(id, 32ULL * 512 * new_cap * 4));
-        mask_tab.reset(new Buffer(id, 512ULL * new_cap * 4));
-        s_cap = new_cap;
-    }
-};
 
 PPPrefillWorkspace::PPPrefillWorkspace() : impl_(new Impl{}) {}
 PPPrefillWorkspace::~PPPrefillWorkspace() { delete impl_; }
 
-static void common_q4_release_pp(CommonQ4Workspace::Impl & s) {
+void common_q4_release_pp(CommonQ4Workspace::Impl & s) {
     if (!s.pp_fallback) return;
     delete static_cast<PPPrefillWorkspace::Impl *>(s.pp_fallback);
     s.pp_fallback = nullptr;
 }
 
-static void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type) {
+void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type) {
     auto * ws = static_cast<PPPrefillWorkspace::Impl *>(s.pp_fallback);
     if (!ws) { ws = new PPPrefillWorkspace::Impl{}; s.pp_fallback = ws; }
     ws->init(id);
@@ -1196,4 +849,4 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
     m1_note_sdnn_clobber(spec.device);
 }
 
-#include "tp-pp.inc"
+} // namespace kunlun

@@ -1,226 +1,20 @@
+#include "q4-internal.h"
+#include "llama7b-internal.h"
+
+namespace kunlun {
+
 // Fast M=1 Decode workspace and async submit API for Kunlun K200 (KL1)
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 
 static std::atomic<uint64_t> m1_kv_inval_epoch[2]{};
 static std::atomic<uint64_t> m1_sig_epoch[2]{1, 1};
 void m1_note_sdnn_clobber(int id) { if (id >= 0 && id < 2) m1_sig_epoch[id].fetch_add(1, std::memory_order_relaxed); }
 
-
-
 void m1_note_kv_invalidation(int id) {
     if (id >= 0 && id < 2) m1_kv_inval_epoch[id].fetch_add(1, std::memory_order_relaxed);
 }
 
-struct M1RopeKvCfgDevice {
-    unsigned long long q_f16;
-    unsigned long long q_ranges;
-    unsigned long long k_cache;
-    unsigned long long v_cache;
-    unsigned long long peaks;
-    unsigned long long q_in;
-    unsigned long long k_in;
-    unsigned long long v_in;
-    unsigned long long cos_sin_tab;
-    unsigned long long pos_ptr;
-    int pos_arg;
-    int kv_stride_elems;
-    int reset_peaks;
-    int pad;
-};
-
-struct M1L3Buf {
-    int id = -1;
-    void * ptr = nullptr;
-    size_t sz = 0;
-    bool l3 = false;
-    M1L3Buf(int dev, size_t bytes) : id(dev), sz(aligned(bytes)) {
-        select(id);
-        l3 = reserve_l3(id, &ptr, sz);
-        if (!l3) {
-            check(xpu_malloc(&ptr, sz, XPU_MEM_MAIN));
-        }
-    }
-    ~M1L3Buf() {
-        std::lock_guard<std::recursive_mutex> lock(mutex);
-        if (ptr) { select(id); xpu_free(ptr); if (l3) l3_used[id] -= sz; }
-    }
-    void * data() const { return ptr; }
-};
-
-struct M1Wave60CfgDev {
-    uint64_t y[3], w[3], ws[3];
-    uint64_t act_q, act_s4, i16_ident, tags;
-    uint64_t res_out, partial, residual, norm_w, rms_scratch;
-    float    eps;
-    int32_t  n_per_mat, k_val, nmat, act_s_groups, rms_enable;
-};
-struct M1GuWave60CfgDev {
-    uint64_t act_q_out, act_s_out;
-    uint64_t w_gate, w_up, ws_gate, ws_up;
-    uint64_t act_q_in, act_s_in;
-    uint64_t sig_ktbl, sig_btbl;
-    uint64_t i16_ident, tags;
-    uint64_t res_out, partial, residual, norm_w, rms_scratch;
-    float    eps;
-    int32_t  n_per_mat, k_val, rms_enable, pad;
-};
-struct M1GuDownWave60CfgDev {
-    uint64_t down_out;
-    uint64_t act_q_tmp, act_s_tmp;
-    uint64_t w_gate, w_up, ws_gate, ws_up;
-    uint64_t w_down, ws_down;
-    uint64_t sig_ktbl, sig_btbl;
-    uint64_t i16_ident, tags;
-    uint64_t res_out, partial, peer, residual, norm_w, rms_scratch;
-    float    eps;
-    int32_t  n_gu, k_gu, n_down, k_down, global_scale, n_gu_real;
-};
-struct M1Qkv1RmsCfgDev {
-    uint64_t y_qkv;
-    uint64_t w_qkv, ws_qkv;
-    uint64_t i16_ident, tags;
-    uint64_t res_out, partial, peer, residual, norm_w, rms_scratch;
-    float    eps;
-    int32_t  n_val, k_val, pad0, pad1;
-};
-struct M1RopeFaWoCfgDev {
-    uint64_t act_q, q_f32, q_in, k_in, v_in;
-    uint64_t k_cache, v_cache, peaks, cos_sin_tab, mask_row, scratch;
-    uint64_t sig_ktbl, sig_btbl, pos_ptr;
-    uint64_t wo_out, w_wo, ws_wo, i16_ident, tags;
-    int32_t  kv_stride_elems;
-    float    scale;
-};
-struct M1FusedRopeFaCfgDev {
-    uint64_t act_q, act_s, q_f32, q_in, k_in, v_in;
-    uint64_t k_cache, v_cache, peaks, cos_sin_tab, mask_row, scratch;
-    uint64_t sig_ktbl, sig_btbl, pos_ptr;
-    int32_t  pos_arg, s_aligned, kv_stride_elems, reset_peaks;
-    float    scale;
-    int32_t  out_f16, pad0;
-};
-struct M1LmHeadW8LfCfgDev {
-    uint64_t y, w, ws, act_q, act_s, tags;
-    int32_t  my_tiles, pad;
-    uint64_t partial, peer, residual, norm_w, rms_scratch;
-    float    eps;
-    int32_t  pad2;
-};
-struct M1LayerState {
-    void * k_cache = nullptr;
-    void * v_cache = nullptr;
-    uint64_t seeded_epoch = 0;
-    bool seeded = false;
-    M1RopeKvCfgDevice last_cfg{};     bool cfg_valid = false;
-    M1Wave60CfgDev last_qkv_cfg{};    bool qkv_valid = false;
-    M1Wave60CfgDev last_wo_cfg{};     bool wo_valid = false;
-    M1FusedRopeFaCfgDev last_rfa_cfg{}; bool rfa_valid = false;
-    M1GuWave60CfgDev last_gu_cfg{};   bool gu_valid = false;
-    M1Wave60CfgDev last_down_cfg{};   bool down_valid = false;
-    M1Qkv1RmsCfgDev last_qkv1_cfg{};  bool qkv1_cfg_valid = false;
-    M1RopeFaWoCfgDev last_rfw_cfg{};  bool rfw_cfg_valid = false;
-    M1GuDownWave60CfgDev last_gd_cfg{}; bool gd_cfg_valid = false;
-    std::unique_ptr<Buffer> qkv1_w;
-    std::unique_ptr<Buffer> qkv1_ws_cl;
-    uint64_t qkv1_generation[3] = {0, 0, 0};
-};
-
 } // anonymous namespace
-
-struct M1DecodeWorkspace::Impl {
-    int id = -1;
-    Kernel::Impl k_gemv_s96;
-    Kernel::Impl k_gemv_gen;
-    Kernel::Impl k_sum_rms;
-    Kernel::Impl k_sum_rms_4cl;
-    Kernel::Impl k_swiglu;
-    Kernel::Impl k_gu_swiglu;
-    Kernel::Impl k_quant;
-    Kernel::Impl k_rope_kv;
-    Kernel::Impl k_softmax;
-    Kernel::Impl k_flash_kq;
-    Kernel::Impl k_flash_pv;
-    Kernel::Impl k_flash_attn_fused;
-    Kernel::Impl k_gemv_down_u86;
-    Kernel::Impl k_gemv_wo_u64;
-    Kernel::Impl k_rope_kv_h32;
-    Kernel::Impl k_flash_attn_fused_h32;
-    Kernel::Impl k_gemv_down_k11008;
-    Kernel::Impl k_lmhead_w8;
-    Kernel::Impl k_gemv_wave102;
-    Kernel::Impl k_gu_swiglu_wave102;
-    Kernel::Impl k_rope_flash_attn_h32;
-    Kernel::Impl k_gemv_wave60, k_tp_gemv, k_tp_gu;
-    std::unique_ptr<M1L3Buf> tp_cfgs;
-    struct TpCfg { unsigned char bytes[256]; };
-    std::vector<TpCfg> tp_host;
-    template<class T> void *tp_desc(const T &cfg) {
-        static_assert(sizeof(T)<=256,"TP descriptor overflow");
-        size_t i=0;
-        for (;i<tp_host.size();i++) if (!std::memcmp(tp_host[i].bytes,&cfg,sizeof(cfg))) break;
-        if (i==tp_host.size()) {
-            if (i==320) { check(xpu_wait()); tp_host.clear(); i=0; }
-            tp_host.emplace_back();
-            std::memcpy(tp_host.back().bytes,&cfg,sizeof(cfg));
-            check(xpu_memcpy((char*)tp_cfgs->data()+i*256,&cfg,sizeof(cfg),XPU_HOST_TO_DEVICE));
-        }
-        return (char*)tp_cfgs->data()+i*256;
-    }
-    Kernel::Impl k_gu_swiglu_wave60, k_gu_down_wave60, k_gu_pp4, k_down_pp4;
-    Kernel::Impl k_qkv1_rms_wave60, k_rope_fa_wo_h16;
-    Kernel::Impl k_fused_rope_fa_h32;
-    Kernel::Impl k_fused_rope_fa_h16;
-    Kernel::Impl k_pack_qkv1_tp;
-    Kernel::Impl k_sdnn_rms_pt;
-    Kernel::Impl k_lmhead_w8_lf, k_pack_lf, k_pack_qkv1;
-    xdnn::Context * vendor = nullptr;
-    std::unique_ptr<M1L3Buf> act_q[2];
-    std::unique_ptr<M1L3Buf> act_s[2];
-    std::unique_ptr<Buffer> peer_recv;
-    std::unique_ptr<Buffer> partial_buf;
-    std::unique_ptr<Buffer> lm_peer_buf;
-    std::unique_ptr<M1L3Buf> sig_ktbl, sig_btbl, i16_ident;
-    std::unique_ptr<M1L3Buf> attn_mask_tab;
-    uint64_t sig_loaded_epoch = 0;
-    bool sig_loaded = false;
-    std::unique_ptr<M1L3Buf> gate_buf[2];
-    std::unique_ptr<M1L3Buf> q_f16;
-    std::unique_ptr<M1L3Buf> q_ranges;
-    std::unique_ptr<M1L3Buf> attn_scores;
-    std::unique_ptr<M1L3Buf> rope_cfgs;   // 64 * 128 B
-    std::unique_ptr<M1L3Buf> kv_peaks;    // 64 * 512 B
-    std::unique_ptr<M1L3Buf> cos_sin_tab; // 4096 * 128 * 4 B = 2 MiB
-    std::unique_ptr<M1L3Buf> cos_sin_split; // 128 * 128 * 4 B = 64 KiB ([cos64, sin64] for vec RoPE)
-    std::unique_ptr<Buffer>  w60_tags;    // HBM (proven -2ms vs L3!)
-    std::unique_ptr<M1L3Buf> rms_scratch; // 256 + 4 * 4096 B
-    std::unique_ptr<M1L3Buf> w60_cfgs;    // 328 * 256 B
-    std::unique_ptr<M1L3Buf> w60_bar;     // 256 B (4 clusters x 64 B)
-    std::unique_ptr<M1L3Buf> rfa_bar;
-    std::unique_ptr<M1L3Buf> gu_bar;     // 512 B (256 B bar + 256 B max)
-    std::unique_ptr<M1L3Buf> l3_partial;  // 16384 B (4096 fp32)
-    std::unique_ptr<M1L3Buf> l3_res[2];   // 2 x 16384 B residual ping-pong
-    std::unique_ptr<M1L3Buf> l3_norm_w;   // 65 x 16384 B norm_w cache in L3!
-    const void * l3_norm_w_src[65] = {};
-    const void * l3_res_hbm[2] = {nullptr, nullptr};
-    int l3_res_next = 0;
-    bool l3_partial_live = false;
-    void * pending_w60_cfg = nullptr;
-    M1LmHeadW8LfCfgDev last_lmw8_cfg{}; bool lmw8_valid = false;
-    M1Wave60CfgDev last_lmq4_cfg{};     bool lmq4_valid = false;
-    M1Qkv1RmsCfgDev last_lmq4_tp_cfg{}; bool lmq4_tp_valid = false;
-    float cos_sin_freq_base = 0.0f;
-    float cos_sin_freq_scale = 0.0f;
-    int cos_sin_max_s = 0;
-    M1LayerState layers[64];
-
-    ~Impl() {
-        if (vendor) xdnn::destroy_context(vendor);
-        for (auto * k : {&k_gemv_s96, &k_gemv_gen, &k_sum_rms, &k_sum_rms_4cl, &k_swiglu, &k_gu_swiglu, &k_quant,
-                         &k_rope_kv, &k_softmax, &k_flash_kq, &k_flash_pv, &k_flash_attn_fused, &k_gemv_down_u86, &k_gemv_wo_u64, &k_rope_kv_h32, &k_flash_attn_fused_h32, &k_gemv_down_k11008, &k_lmhead_w8, &k_gemv_wave102, &k_gu_swiglu_wave102, &k_rope_flash_attn_h32, &k_gemv_wave60, &k_tp_gemv, &k_tp_gu, &k_gu_swiglu_wave60, &k_gu_down_wave60, &k_qkv1_rms_wave60, &k_rope_fa_wo_h16, &k_gu_pp4, &k_down_pp4, &k_fused_rope_fa_h32, &k_fused_rope_fa_h16, &k_sdnn_rms_pt, &k_lmhead_w8_lf, &k_pack_lf, &k_pack_qkv1, &k_pack_qkv1_tp}) {
-            if (k->code) xpu_free(k->code);
-        }
-    }
-};
 
 M1DecodeWorkspace::M1DecodeWorkspace() : impl_(new Impl{}) {}
 M1DecodeWorkspace::~M1DecodeWorkspace() {
@@ -802,7 +596,6 @@ static inline void m1_gemv_launch_unlocked(
     check(xpu_launch_async(use_s96 ? s.k_gemv_s96.fn : s.k_gemv_gen.fn));
 }
 
-
 static void m1_ensure_qkv1_tp_wave60(
     Kernel::Impl & kernel, M1LayerState & ls, int id,
     const CommonQ4Weight & wq, const CommonQ4Weight & wk, const CommonQ4Weight & wv)
@@ -824,7 +617,6 @@ static void m1_ensure_qkv1_tp_wave60(
     ls.qkv1_generation[0] = g0; ls.qkv1_generation[1] = g1; ls.qkv1_generation[2] = g2;
     ls.qkv_valid = false;
 }
-
 
 void m1_prepare_qkv1_tp(M1DecodeWorkspace & ws, int id, int layer_idx,
                         const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv) {
@@ -1543,46 +1335,8 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     m1_gemv_launch_unlocked(s, down_out, nullptr, nullptr, wd, nullptr, nullptr, 1, 1);
 }
 
+namespace detail __attribute__((visibility("hidden"))) {
 
-namespace {
-struct M1Prof1PD {
-    bool enabled = false;
-    double t_attn_rms = 0, t_qkv = 0, t_rope = 0, t_fa = 0, t_wo = 0;
-    double t_ffn_rms = 0, t_gu = 0, t_down = 0, t_final_rms = 0, t_lmhead = 0;
-    long long tokens = 0;
-    M1Prof1PD() {
-        enabled = kunlun::device_config().trace >= 2;
-    }
-    ~M1Prof1PD() {
-        if (!enabled || tokens == 0) return;
-        double d = (double)tokens;
-        double tot = (t_attn_rms + t_qkv + t_rope + t_fa + t_wo + t_ffn_rms + t_gu + t_down + t_final_rms + t_lmhead) / d;
-        std::fprintf(stderr,
-            "=== 1PD M1 PROFILE (%lld tokens, avg ms/tok) ===\n"
-            "  attn_rms (x32)  : %6.3f ms\n"
-            "  qkv      (x32)  : %6.3f ms (%6.2f GB/s)\n"
-            "  rope_kv  (x32)  : %6.3f ms\n"
-            "  flash_a  (x32)  : %6.3f ms\n"
-            "  wo       (x32)  : %6.3f ms (%6.2f GB/s)\n"
-            "  ffn_rms  (x32)  : %6.3f ms\n"
-            "  gu_glu   (x32)  : %6.3f ms (%6.2f GB/s)\n"
-            "  down     (x32)  : %6.3f ms (%6.2f GB/s)\n"
-            "  fin_rms  (x1)   : %6.3f ms\n"
-            "  lm_head  (x1)   : %6.3f ms (%6.2f GB/s)\n"
-            "  SUM             : %6.3f ms (%.2f tok/s)\n",
-            tokens,
-            t_attn_rms/d,
-            t_qkv/d, (32.0*3.0*4096*4096*0.5625)/(t_qkv/d)/1e6,
-            t_rope/d, t_fa/d,
-            t_wo/d, (32.0*4096*4096*0.5625)/(t_wo/d)/1e6,
-            t_ffn_rms/d,
-            t_gu/d, (32.0*2.0*11008*4096*0.5625)/(t_gu/d)/1e6,
-            t_down/d, (32.0*4096*11008*0.5625)/(t_down/d)/1e6,
-            t_final_rms/d,
-            t_lmhead/d, (32000.0*4096.0)/(t_lmhead/d)/1e6,
-            tot, 1000.0/tot);
-    }
-};
 // Do not freeze DeviceConfig at shared library load time. The backend
 // supplies its trace level when registering the device.
 static M1Prof1PD & m1_profiler() {
@@ -2541,3 +2295,5 @@ const void * m1_cache_norm_w(M1DecodeWorkspace & ws, int id, int slot, const voi
     }
     return dst;
 }
+
+} // namespace kunlun

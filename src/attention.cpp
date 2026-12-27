@@ -1,7 +1,10 @@
-#include <chrono>
-#include "../kernels/attention-config.h"
+#include "k200-internal.h"
 
-namespace {
+namespace kunlun {
+
+#include <chrono>
+
+namespace detail __attribute__((visibility("hidden"))) {
 static_assert(sizeof(KunlunAttentionConfig)==160,"Attention launch ABI");
 int tensor4_bytes(const Tensor4Layout &p) { return p.type==InputType::f16?2:4; }
 size_t tensor4_span(const Tensor4Layout &p) {
@@ -31,7 +34,7 @@ Kernel::Impl & attention_program(Kernel::Impl &parent,Kernel::Impl *Kernel::Impl
     return *(parent.*member);
 }
 void attention_launch(Kernel::Impl &state,int id,const char *name,const KunlunAttentionConfig &p,
-                      std::initializer_list<const void*> pointers,bool sd=false) {
+                      std::initializer_list<const void*> pointers,bool sd) {
     select(id);load_kernel(state,name,id,sd);size_t off=0;
     for(const void *ptr:pointers){check(xpu_launch_argument_set(&ptr,8,off));off+=8;}
     if(state.attention_config_cache.size()!=sizeof(p) || std::memcmp(state.attention_config_cache.data(),&p,sizeof(p))) {
@@ -295,3 +298,5 @@ void attention_rope_complete(Kernel &kernel,int id) {
     std::lock_guard<std::recursive_mutex> lock(mutex);require(id>=0 && id<2 && kernel.impl_->id==id);
     if(kernel.impl_->tp_rope_pending){select(id);check(xpu_wait());kernel.impl_->tp_rope_pending=false;}
 }
+
+} // namespace kunlun

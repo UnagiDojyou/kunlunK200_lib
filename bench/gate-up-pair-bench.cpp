@@ -1,6 +1,6 @@
 #include <kunlun/k200.h>
 #include "xpu/runtime.h"
-#include "native-q4-reference.h"
+#include "../tests/native-q4-reference.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>

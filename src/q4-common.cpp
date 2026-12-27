@@ -1,5 +1,8 @@
+#include "q4-internal.h"
+
+namespace kunlun {
+
 // Private implementation shares the existing Program, allocation and L3 runtime.
-#include "q4-common-pack.h"
 
 bool common_q4_supported(int k, int n) { return k > 0 && k <= 16384 && n > 0 && n <= 32000; }
 static std::atomic<uint64_t> common_q4_generation_counter{0};
@@ -51,7 +54,7 @@ static size_t pp_w8_bytes(int k, int n) {
 static size_t pp_w4_bytes(int k, int n) {
     return (size_t)n * (size_t)(pp_w8_k_pad_for(k) / 2);
 }
-static void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type);
+void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type);
 
 size_t common_q4_size(int k, int n) {
     return common_q4_size(k, n, nullptr);
@@ -97,9 +100,8 @@ Q4Layout Q4Plan::resolve(double nmse) const {
     throw std::runtime_error(message);
 }
 
-static bool w8_pp_enabled() { return current_weights().w8_pp; }
-static constexpr bool w8_pt_enabled() { return true; }
-static constexpr bool w8_needs_perrow(int) { return true; }
+bool w8_pp_enabled() { return current_weights().w8_pp; }
+
 static constexpr bool w8_quant_sdnn_enabled() { return true; }
 static inline float q4_h2f(uint16_t h) {
     int exp = (h >> 10) & 31;
@@ -128,58 +130,8 @@ static inline uint16_t q4_f2h(float f) {
 }
 static constexpr size_t w8_scratch_target_bytes() { return 8u << 20; }
 static constexpr bool w8_scratch_force_hbm() { return false; }
-static bool v7_gemv_enabled() { return current_weights().v7(); }
-template<typename Visit>
-static void visit_v7_chunks(int nt, int kb, bool super96, Visit visit) {
-    int t_arr[96], k_arr[96];
-    if (super96) {
-        for (int pair = 0; pair < nt / 2; ++pair) {
-            int tA = pair * 2, tB = tA + 1;
-            size_t base_blk = (size_t)tA * 128;
-            for (int b = 0; b < 96; ++b) { t_arr[b] = tA; k_arr[b] = b; }
-            for (int port = 0; port < 2; ++port) visit(port, base_blk + 0, 96, t_arr, k_arr);
-            for (int b = 0; b < 32; ++b) { t_arr[b] = tA; k_arr[b] = 96 + b; }
-            for (int b = 0; b < 64; ++b) { t_arr[32 + b] = tB; k_arr[32 + b] = b; }
-            for (int port = 0; port < 2; ++port) visit(port, base_blk + 96, 96, t_arr, k_arr);
-            for (int b = 0; b < 64; ++b) { t_arr[b] = tB; k_arr[b] = 64 + b; }
-            for (int port = 0; port < 2; ++port) visit(port, base_blk + 192, 64, t_arr, k_arr);
-        }
-    } else {
-        int cb = (kb <= 96) ? kb : ((kb + 1) / 2);
-        if (cb > 96) cb = 96;
-        for (int gtile = 0; gtile < nt; ++gtile) {
-            for (int kb0 = 0; kb0 < kb; kb0 += cb) {
-                int cnt = std::min(cb, kb - kb0);
-                for (int b = 0; b < cnt; ++b) { t_arr[b] = gtile; k_arr[b] = kb0 + b; }
-                size_t blk_off = (size_t)gtile * kb + kb0;
-                for (int port = 0; port < 2; ++port) visit(port, blk_off, cnt, t_arr, k_arr);
-            }
-        }
-    }
-}
+bool v7_gemv_enabled() { return current_weights().v7(); }
 
-struct CommonQ4Weight::Impl {
-    CommonQ4Info info;
-    std::unique_ptr<Buffer> owned;
-    void * storage;
-    bool ready = false;
-    std::unique_ptr<Buffer> w8_data, w8_scales;
-    bool w8_ready = false, w8_on_the_fly = false;
-    bool pp_w8_ready = false, pp_w4_ready = false, pp_w8_neox = false;
-    int pp_w8_k_tile = 0, pp_w8_k_pad = 0;
-    bool v7_ready = false;
-    bool v7_super96 = false;
-    bool v7_wave102 = false;
-    bool v7_wave60 = false;
-    bool v7_wave60_contig_cl = false;
-    explicit Impl(const Q4Plan & p) : plan(p) {}
-    const Q4Plan plan;
-    uint64_t generation = 0;
-    std::unique_ptr<Buffer> v7_ws_cl;
-    bool v7_scales_prescaled = false;
-    mutable std::unique_ptr<Buffer> legacy_layout;
-    CommonQ4WeightStatistics stats{};
-};
 CommonQ4Weight::CommonQ4Weight(int id, int k, int n, void * storage, size_t bytes)
     : CommonQ4Weight(id, k, n, storage, bytes, nullptr) {}
 CommonQ4Weight::CommonQ4Weight(int id, int k, int n, void * storage, size_t bytes, const char * tensor_name)
@@ -247,7 +199,7 @@ int CommonQ4Weight::pp_w8_k_tile() const { return impl_ ? impl_->pp_w8_k_tile : 
 int CommonQ4Weight::pp_w8_k_pad() const { return impl_ ? impl_->pp_w8_k_pad : 0; }
 // The fast path retains one W4 payload. Recover the original GGUF bytes
 // and cache the common layout only when an older kernel needs it.
-static const void * common_legacy_storage(const CommonQ4Weight::Impl & w) {
+const void * common_legacy_storage(const CommonQ4Weight::Impl & w) {
     if (!w.v7_ready) return w.storage;
     if (w.legacy_layout) return w.legacy_layout->data();
 
@@ -899,17 +851,8 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
     }
 }
 
-namespace {
-struct CommonActivationStorage {
-    std::unique_ptr<Buffer> quant, scale;
-    uint64_t epoch=0;
-    bool valid=false, profile=false, w8_pp=false, v7_m1=false;
-    int w8_quant_mode=1;
-    CommonQ4ActivationStatistics stats{};
-    CommonActivationStorage() {
-        profile = kunlun::device_config().trace >= 2;
-    }
-};
+namespace detail __attribute__((visibility("hidden"))) {
+
 void common_invalidate(CommonActivationStorage & s) {
     if (s.valid) ++s.stats.invalidations;
     s.valid=false; require(++s.epoch!=0);
@@ -918,45 +861,9 @@ uint64_t common_tick(bool enabled) {
     return enabled ? std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0;
 }
 }
-struct CommonQ4ActivationLease::Impl {
-    std::shared_ptr<CommonActivationStorage> storage;
-    uint64_t epoch=0, generation=0;
-    int id=-1, k=0, m=0;
-    InputType type=InputType::f32;
-    const void * input=nullptr;
-    size_t input_bytes=0;
-    std::vector<CommonQ4ActivationChunk> chunks;
-};
 
-struct CommonQ4Workspace::Impl {
-    int id=-1;
-    bool tp_mode=false, tp_padded_output=false;
-    bool submit_only=false,prepare_only=false,preparing=false,post_only=false,post_pending=false;
-    std::function<void()> crop_pending;
-    bool crop_only=false,crop_running=false;
-    std::function<void()> pending;
-    int tp_pair_glu_gate=-1;
-    Kernel::Impl programs[68];
-    xdnn::Context * w8_vendor = nullptr;
-    std::unique_ptr<Buffer> w8_tmp, w8_d127, w8_d1, w8_q16, w8_dmax, w8_abs, w8_inv, w8_norm, w8_i32, w8_hbm_scratch;
-    CommonQ4TPStatistics tp_stats{};
-    std::unique_ptr<Buffer> tp_peer,tp_status;
-    CommonQ4PairStatistics pair_stats{};
-    CommonQ4PairStatus pair_status=CommonQ4PairStatus::NotAttempted;
-    std::unique_ptr<Buffer> input, output, peaks, rest, peak1, slice, ticks;
-    std::shared_ptr<CommonActivationStorage> activation=std::make_shared<CommonActivationStorage>();
-    const void * last_values=nullptr, * last_scales=nullptr;
-    std::shared_ptr<NativeL3> l3;
-    bool l3_unavailable=false;
-    CommonQ4Statistics stats{};
-    CommonQ4MacStatistics mac_stats{};
-    bool mac_invalid_logged=false, mac_shape_logged=false, nmajor_invalid_logged=false, nmajor_shape_logged=false;
-    bool gemm_owners_invalid_logged=false, gemm_owners_shape_logged=false;
-    int last_rows=0, last_kp=0, last_components=0;
-    void * pp_fallback = nullptr;
-};
 CommonQ4Workspace::CommonQ4Workspace(): impl_(new Impl{}) {}
-static void common_q4_release_pp(CommonQ4Workspace::Impl & s);
+void common_q4_release_pp(CommonQ4Workspace::Impl & s);
 CommonQ4Workspace::~CommonQ4Workspace() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     common_q4_complete(*this);
@@ -984,7 +891,7 @@ CommonQ4MacStatistics CommonQ4Workspace::mac_statistics() const {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     return impl_->mac_stats;
 }
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 // This shape is the M=1 attention output projection in the TP backend.
 bool common_tp_wo_m1(const CommonQ4Workspace::Impl & s, const CommonQ4Info & a) {
     return s.tp_mode && s.submit_only && a.k==2048 && a.kp==2048 && a.n==4096 && a.np==4096;
@@ -1055,10 +962,10 @@ bool common_nmajor_enabled(CommonQ4Workspace::Impl & s,const CommonQ4Info & a) {
     if(!s.nmajor_invalid_logged)std::fprintf(stderr,"Kunlun Q4 N-major: invalid setting; using 0.7.8 stream order\n");
     s.nmajor_invalid_logged=true;return false;
 }
-Kernel::Impl & common_program(CommonQ4Workspace::Impl & s, int index, const char * name, bool sd=false) {
+Kernel::Impl & common_program(CommonQ4Workspace::Impl & s, int index, const char * name, bool sd) {
     auto & p=s.programs[index]; load_kernel(p,name,s.id,sd); return p;
 }
-void common_rows(CommonQ4Workspace::Impl & s, void * dst, const void * src, int width, int rows, int src_stride, int dst_stride, int dst_rows, int bytes, bool enqueue=false) {
+void common_rows(CommonQ4Workspace::Impl & s, void * dst, const void * src, int width, int rows, int src_stride, int dst_stride, int dst_rows, int bytes, bool enqueue) {
     auto & p=common_program(s,15,"kunlun-common-io");
     native_launch(p,{native_arg(dst),native_arg(src),native_arg(width),native_arg(rows),native_arg(src_stride),native_arg(dst_stride),native_arg(dst_rows),native_arg(bytes)},16);
     if(!enqueue)check(xpu_wait());
@@ -1198,7 +1105,7 @@ void common_gemm(CommonQ4Workspace::Impl & s, void * y, const CommonQ4Info & a, 
 }
 }
 
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 void ensure_w8_vendor(CommonQ4Workspace::Impl & s, int id) {
     select(id);
     if (!s.w8_vendor) {
@@ -1282,7 +1189,7 @@ int launch_w8_quant(CommonQ4Workspace::Impl & s, int id, void * q, void * sc_rma
     return per_row ? 1 : 0;
 }
 bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Info & a, const CommonQ4Weight::Impl & w,
-                    const void * input, int m, InputType type, const CommonQ4ActivationLease::Impl * prepared=nullptr) {
+                    const void * input, int m, InputType type, const CommonQ4ActivationLease::Impl * prepared) {
     if (m == 1 && w.v7_ready && !w.v7_wave60 && type == InputType::f32 &&
         (!prepared || (prepared->storage && prepared->storage->v7_m1))) {
         select(id);
@@ -1503,10 +1410,6 @@ void common_q4_matmul(CommonQ4Workspace & workspace, int id, void * y, const Com
     require(common_execute(s,id,y,a,w,input,m,type));
 }
 
-#include "q4-activation.inc"
-
-#include "q4-pair.inc"
-
 bool common_q4_submit_shared(CommonQ4Workspace & work,int id,void * y,const CommonQ4Weight & weight,
                              const CommonQ4ActivationLease & lease,uint64_t generation) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -1581,6 +1484,4 @@ bool common_q4_tp_submit_padded(CommonQ4Workspace & work,int id,void * y,const C
     return ok;
 }
 
-#include "q4-tp.inc"
-
-#include "q4-tp-pair.inc"
+} // namespace kunlun

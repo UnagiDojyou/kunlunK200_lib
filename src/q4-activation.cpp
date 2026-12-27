@@ -1,3 +1,7 @@
+#include "q4-internal.h"
+
+namespace kunlun {
+
 CommonQ4ActivationLease::CommonQ4ActivationLease(): impl_(new Impl{}) {}
 CommonQ4ActivationLease::~CommonQ4ActivationLease() { reset(); delete impl_; }
 void CommonQ4ActivationLease::reset() {
@@ -146,3 +150,5 @@ bool common_q4_matmul_shared(CommonQ4Workspace & work, int id, void * y, const C
     ++s.activation->stats.prepared_matmuls;s.activation->stats.prepared_chunks+=l.chunks.size();
     return true;
 }
+
+} // namespace kunlun

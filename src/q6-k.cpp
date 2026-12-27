@@ -1,5 +1,10 @@
+#include "q4-internal.h"
+#include "k200-internal.h"
+
+namespace kunlun {
+
 // Dedicated Q6_K implementation. Q4 kernels, ABI and activation leases are unchanged.
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 bool q6_overlap(const void *a, size_t as, const void *b, size_t bs) {
     auto aa=(uintptr_t)a, bb=(uintptr_t)b;
     require(aa<=UINTPTR_MAX-as && bb<=UINTPTR_MAX-bs);
@@ -41,26 +46,8 @@ bool q6_k_supported(int k, int n) {
 size_t q6_k_size(int k, int n) {
     return q6_k_supported(k,n)?aligned((size_t)k*n)+(size_t)(k/16)*n*4:0;
 }
-struct Q6KWeight::Impl {
-    Q6KInfo info;
-    Q6KStatistics stats{};
-    std::unique_ptr<Buffer> owned;
-    void *storage;
-    bool ready=false;
-    std::unique_ptr<Buffer> w8_data, w8_scales, w8_sdnn_shard;
-    mutable std::unique_ptr<Buffer> w8_sdnn_full;
-    mutable std::unique_ptr<Buffer> w8_sdnn_lf;
-    mutable std::unique_ptr<Buffer> q4_w60_data, q4_w60_ws_cl;
-    mutable std::unique_ptr<Buffer> q4_w60_tp_data, q4_w60_tp_ws_cl;
-    bool w8_ready=false;
-    bool w8_sdnn_ready=false;
-    mutable bool w8_sdnn_full_ready=false;
-    mutable bool w8_sdnn_lf_ready=false;
-    mutable bool q4_w60_ready=false;
-    mutable int  q4_w60_tp_t0=-1, q4_w60_tp_nt=0;
-};
 
-static const void * q6_ensure_w8_sdnn_full(const Q6KWeight::Impl & w) {
+const void * q6_ensure_w8_sdnn_full(const Q6KWeight::Impl & w) {
     if (w.w8_sdnn_full_ready && w.w8_sdnn_full) return w.w8_sdnn_full->data();
     if (!w.w8_ready || !w.w8_data || w.info.k != 4096 || w.info.n < 256 || (w.info.n % 64) != 0) return nullptr;
     const int id = w.info.device, n = w.info.n, k = w.info.k;
@@ -101,7 +88,7 @@ static const void * q6_ensure_w8_sdnn_full(const Q6KWeight::Impl & w) {
     return w.w8_sdnn_full->data();
 }
 
-static const void * q6_ensure_w8_sdnn_lf(const Q6KWeight::Impl & w, Kernel::Impl & kernel) {
+const void * q6_ensure_w8_sdnn_lf(const Q6KWeight::Impl & w, Kernel::Impl & kernel) {
     if (w.w8_sdnn_lf_ready && w.w8_sdnn_lf) return w.w8_sdnn_lf->data();
     if (!w.w8_ready || !w.w8_data || w.info.k != 4096 || (w.info.n % 256) != 0) return nullptr;
     const int id = w.info.device, n = w.info.n, k = w.info.k;
@@ -116,7 +103,7 @@ static const void * q6_ensure_w8_sdnn_lf(const Q6KWeight::Impl & w, Kernel::Impl
     return w.w8_sdnn_lf->data();
 }
 
-static bool q6_ensure_q4_wave60(const Q6KWeight::Impl & w) {
+bool q6_ensure_q4_wave60(const Q6KWeight::Impl & w) {
     if (w.q4_w60_ready && w.q4_w60_data && w.q4_w60_ws_cl) return true;
     if (!w.w8_ready || !w.w8_data || !w.w8_scales || w.info.k != 4096 || (w.info.n % 256) != 0) return false;
     const int id = w.info.device, n = w.info.n, k = w.info.k;
@@ -199,7 +186,7 @@ static bool q6_ensure_q4_wave60(const Q6KWeight::Impl & w) {
     return true;
 }
 
-static bool q6_ensure_q4_wave60_tp(const Q6KWeight::Impl & w, int tile_start, int my_tiles) {
+bool q6_ensure_q4_wave60_tp(const Q6KWeight::Impl & w, int tile_start, int my_tiles) {
     if (w.q4_w60_tp_data && w.q4_w60_tp_ws_cl && w.q4_w60_tp_t0 == tile_start && w.q4_w60_tp_nt == my_tiles) return true;
     if (!w.w8_ready || !w.w8_data || !w.w8_scales || w.info.k != 4096 || tile_start < 0 || my_tiles <= 0 ||
         (tile_start + my_tiles) * 256 > w.info.n) return false;
@@ -511,8 +498,7 @@ void q6_k_matmul(Q6KWorkspace &workspace, int id, void *y, const Q6KWeight &weig
     }
 }
 
-
-namespace {
+namespace detail __attribute__((visibility("hidden"))) {
 int q6_pair_launch(Kernel::Impl & program, std::initializer_list<NativeArgument> args, int cores) {
     size_t offset = 0;
     for (const auto & arg : args) {
@@ -717,3 +703,5 @@ int q6_k_matmul_pair(Q6KWorkspace & ws0, Q6KWorkspace & ws1, void * y,
     ++work[1]->stats.calls;
     return 1;
 }
+
+} // namespace kunlun

@@ -1,45 +1,13 @@
-#include "../kernels/flash-config.h"
-namespace {
-struct FlashPrepared {
-    void *y=nullptr;const void *q=nullptr,*k=nullptr,*v=nullptr,*mask=nullptr;
-    size_t yb=0,qb=0,kb=0,vb=0,mb=0;
-    Flash4Layout layout{};Tensor4Layout pq{},pk{},pv{};
-    const void *half_q=nullptr,*half_k=nullptr,*half_v=nullptr;
-};
-struct FlashState {
-    int id;
-    Kernel::Impl kv_dma_kq,kv_dma_pv,kv_dma_decode_kq,kv_dma_decode_pv,kv_dma_decode_pv_head,pipeline_profile_kq,pipeline_profile_online,pipeline_profile_pv,kq,kq1024,pv,pv_wide,online,online_ordered,online_unroll16,online_simd8,decode_online_simd8,decode_online_head_simd8,decode_kq,decode_kq_head,decode_pv,decode_online,decode_reduce,decode_pv_head,decode_pv_head_affinity,decode_online_head,decode_reduce_head,profile_kq,profile_pv,profile_online,profile_decode_kq,profile_decode_kq_head,profile_decode_pv,profile_decode_pv_head,profile_decode_online,profile_decode_reduce,qpack,kpack,vpack,range;
-    std::shared_ptr<NativeL3> l3;
-    std::unique_ptr<Buffer> config,peaks,ranges,hbm,pipeline_score,pipeline_timeline;
-    XPUStream pipeline_sd=nullptr,pipeline_cl=nullptr;
-    std::vector<unsigned char> config_cache;
-    xdnn::Context *vendor=nullptr;
-    size_t workspace=0,calls=0,decode_calls=0,pipeline_calls=0,pipeline_blocks=0;
-    size_t query_batches=0,query_chunks=0;
-    bool tp_prepared=false,tp_pending=false;
-    FlashPrepared prepared;
-    Kernel::Impl tp_max;
-    std::unique_ptr<Buffer> tp_receive,tp_status;
+#include "kv-diag.h"
+#include "q4-internal.h"
+#include "flash-internal.h"
 
-    bool last_l3=false;
-    int last_block=0,last_qt=0;
-    explicit FlashState(int pd):id(pd){}
-    ~FlashState(){
-        std::lock_guard<std::recursive_mutex> lock(mutex);select(id);check(xpu_wait());
-        if(pipeline_sd){check(xpu_wait(pipeline_sd));check(xpu_stream_destroy(pipeline_sd));}
-        if(pipeline_cl){check(xpu_wait(pipeline_cl));check(xpu_stream_destroy(pipeline_cl));}
-        if((kunlun::device_config().trace >= 2)&&calls)std::fprintf(stderr,"FLASH_PIPELINE_STATS pd=%d calls=%zu pipeline_calls=%zu blocks=%zu\n",id,calls,pipeline_calls,pipeline_blocks);
-        if(query_batches && (kunlun::device_config().trace >= 2))std::fprintf(stderr,"LARGE_PP pd=%d flash_batches=%zu query_chunks=%zu\n",id,query_batches,query_chunks);
-        if(vendor)xdnn::destroy_context(vendor);
-        for(auto *s:{&tp_max,&kv_dma_kq,&kv_dma_pv,&kv_dma_decode_kq,&kv_dma_decode_pv,&kv_dma_decode_pv_head,&pipeline_profile_kq,&pipeline_profile_online,&pipeline_profile_pv,&kq,&kq1024,&pv,&pv_wide,&online,&online_ordered,&online_unroll16,&online_simd8,&decode_online_simd8,&decode_online_head_simd8,&decode_kq,&decode_kq_head,&decode_pv,&decode_online,&decode_reduce,&decode_pv_head,&decode_pv_head_affinity,&decode_online_head,&decode_reduce_head,&profile_kq,&profile_pv,&profile_online,&profile_decode_kq,&profile_decode_kq_head,&profile_decode_pv,&profile_decode_pv_head,&profile_decode_online,&profile_decode_reduce,&qpack,&kpack,&vpack,&range}){
-            if(s->vendor)xdnn::destroy_context(s->vendor);
-            release(id,s->quant,s->quant_size);release(id,s->scratch,s->scratch_size);release(id,s->alias_input,s->alias_input_size);
-            if(s->code)check(xpu_free(s->code));
-        }
-    }
-};
+namespace kunlun {
+
+namespace detail __attribute__((visibility("hidden"))) {
+
 // A missing optional image or code-buffer OOM leaves the old program usable.
-bool flash_kv_load(Kernel::Impl &program,const char *name,int id){
+bool flash_kv_load(Kernel::Impl &program,const char *name,int id) {
  if(program.fn)return true;select(id);std::string path=kernel_directory()+"/"+name;
  std::ifstream bin(path+".bin",std::ios::binary),entry(path+".entry");std::vector<char> bytes((std::istreambuf_iterator<char>(bin)),{});std::string symbol;std::getline(entry,symbol);
  if(bytes.empty()||symbol.empty())return false;bytes.resize(((bytes.size()+255)&~size_t(255))+256,0);if(bytes.size()>16384)return false;
@@ -47,11 +15,11 @@ bool flash_kv_load(Kernel::Impl &program,const char *name,int id){
  check(xpu_memcpy(code,bytes.data(),bytes.size(),XPU_HOST_TO_DEVICE));check(xpu_wait());program.id=id;program.code=code;program.symbol=std::move(symbol);check(xpu_create_sd_func(&program.fn,(uint64_t)(uintptr_t)code,bytes.size(),0,0,0,program.symbol.c_str(),true));return true;
 }
 // The extra scalar changes scheduling/layout only; all old binaries remain available.
-void flash_kv_launch(Kernel::Impl &program,std::initializer_list<NativeArgument> args,int group,XPUStream stream=nullptr,const void *timeline=nullptr,int slot=0){
+void flash_kv_launch(Kernel::Impl &program,std::initializer_list<NativeArgument> args,int group,XPUStream stream,const void *timeline,int slot) {
  if(!group){native_launch_stream(program,args,8,stream,timeline,slot);return;}
  require(!timeline);size_t off=0;for(auto a:args){check(xpu_launch_argument_set(a.value,a.size,off));off+=a.size;}check(xpu_launch_argument_set(&group,sizeof(group),off));check(xpu_launch_config(4,8,stream));check(xpu_launch_async(program.fn));
 }
-int flash_kv_group(const KunlunFlashConfig &p,const int *stride,int chunks=1,bool decoding=false,bool tensor_parallel=false){
+int flash_kv_group(const KunlunFlashConfig &p,const int *stride,int chunks,bool decoding,bool tensor_parallel) {
  const char *mode=kunlun::execution_option(kunlun::ExecutionOption::flash_kv_dma);int g=0;
  if(stride[0]!=2||stride[2]!=p.d*2||stride[1]!=p.d*p.hk*2)return 0;
  bool automatic=!mode||!std::strcmp(mode,"auto");
@@ -83,8 +51,6 @@ int flash_block(int queries=128,int groups=1){
     return queries == 1 && groups <= 64 ? 1024 : 512;
 }
 }
-#include "flash-profile.inc"
-#include "flash-decode.inc"
 const char *flash_attention_reason(const Flash4Layout &p){
     for(auto *t:{&p.q,&p.k,&p.v,&p.y})if(*tensor4_reason(*t))return tensor4_reason(*t);
     if(p.k.type!=InputType::f16 || p.v.type!=InputType::f16 || p.y.type!=InputType::f32)return "flash types";
@@ -346,3 +312,5 @@ bool flash_attention_share_maxima(Kernel &kernel0,Kernel &kernel1,int components
     const int rows=components==3?2:1,offset=components==2?256:0;
     return tp_merge_absmax(a.tp_max,a.tp_receive,a.tp_status,(char*)a.peaks->data()+offset,(char*)b.peaks->data()+offset,rows,4,64,[](){select(0);check(xpu_wait());});
 }
+
+} // namespace kunlun
