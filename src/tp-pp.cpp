@@ -49,17 +49,19 @@ struct __attribute__((visibility("hidden"))) TPV7Prefill::Impl {
 
     Kernel::Impl fa{},rope{},convert{},ew_add{};
     std::shared_ptr<NativeL3> l3;
+    std::unique_ptr<Buffer> prefill_hbm;
     std::unique_ptr<Buffer> f_wqkv,f_wwo,f_wg,f_wu,f_wdn;
     std::unique_ptr<Buffer> f_res,f_local,f_peer,f_dn1,f_qhmd,f_khsd,f_vhtd,f_as,f_descs;
     bool full_ready=false;
     std::vector<unsigned char> last_hdescs;
     struct HDescKey {
+        const void * workspace = nullptr;
         int M = 0, n_layers = 0;
         unsigned flags = 0;
         float attn_scale = 0.f;
         uint64_t sig[64 * 4]{};
         bool operator==(const HDescKey & o) const {
-            return M == o.M && n_layers == o.n_layers && flags == o.flags && attn_scale == o.attn_scale &&
+            return workspace == o.workspace && M == o.M && n_layers == o.n_layers && flags == o.flags && attn_scale == o.attn_scale &&
                    std::memcmp(sig, o.sig, (size_t)n_layers * 4 * sizeof(uint64_t)) == 0;
         }
     };
@@ -207,7 +209,6 @@ struct __attribute__((visibility("hidden"))) TPV7Prefill::Impl {
         load_kernel(ew_add, "kunlun-elementwise", d, false);
         l3 = native_l3[d].lock();
         if (!l3) { l3 = std::make_shared<NativeL3>(d); native_l3[d] = l3; }
-        require(l3->reserve(14ULL << 20));
         f_wqkv.reset(new Buffer(d, 24ULL << 20));
         f_wwo.reset(new Buffer(d, 8ULL << 20));
         f_wg.reset(new Buffer(d, 22ULL << 20));
@@ -381,9 +382,25 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
     require(spec.embd_f32[0] && spec.embd_f32[1] && spec.layers[0] && spec.layers[1]);
 
     TPV7Prefill::Impl * ws[2] = { pp0.impl_, pp1.impl_ };
+    // Decode and generic Flash can leave too little contiguous L3 for the
+    // full prefill workspace. Both descriptor generation and execution must
+    // use the same allocation, even if the shared L3 pool moved or shrank.
+    constexpr size_t workspace_bytes = 14ULL << 20;
+    char * workspace[2];
     for (int d = 0; d < 2; ++d) {
-        ws[d]->ensure_full(d);
-        require(ws[d]->l3->reserve(14ULL << 20));
+        auto & s = *ws[d];
+        s.ensure_full(d);
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (s.l3->reserve(workspace_bytes)) {
+            workspace[d] = static_cast<char *>(s.l3->pointer);
+        } else {
+            select(d);
+            native_reserve(s.prefill_hbm, d, workspace_bytes);
+            workspace[d] = static_cast<char *>(s.prefill_hbm->data());
+            if (kunlun::device_config().trace >= 1) {
+                std::fprintf(stderr, "KUNLUN TP prefill PD%d: workspace=HBM bytes=%zu M=%d\n", d, workspace_bytes, M);
+            }
+        }
     }
 
     const bool dn256 = (M > 256);
@@ -400,6 +417,7 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
     for (int d = 0; d < 2; ++d) {
         auto & s = *ws[d];
         TPV7Prefill::Impl::HDescKey key{};
+        key.workspace = workspace[d];
         key.M = M; key.n_layers = n_layers; key.flags = desc_flags; key.attn_scale = spec.attn_scale;
         for (int l = 0; l < n_layers; ++l) {
             const auto & L = spec.layers[d][l];
@@ -410,7 +428,7 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
         }
         if (s.has_hkey && s.last_hkey == key) continue;
         select(d);
-        char * l3c = (char *)s.l3->pointer;
+        char * l3c = workspace[d];
         auto l3p = [&](size_t off) -> uint64_t { return (uint64_t)(uintptr_t)(l3c + off); };
         const uint64_t l3_xq8    = l3p(0);
         const uint64_t l3_q      = l3p(2ULL << 20);
@@ -571,7 +589,7 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
     auto run_pd = [&](int d) {
         auto & s = *ws[d];
         check(xpu_set_device(d));
-        char * l3c = (char *)s.l3->pointer;
+        char * l3c = workspace[d];
         void * l3_xq8    = l3c;
         void * l3_fa_o   = l3c + (2ULL << 20);
         void * l3_wo_q8  = l3c;
