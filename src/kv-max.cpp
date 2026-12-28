@@ -96,6 +96,10 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
   if(!std::is_sorted(targets,targets+count)){std::vector<int64_t>sorted(targets,targets+count);std::sort(sorted.begin(),sorted.end());if(std::adjacent_find(sorted.begin(),sorted.end())!=sorted.end())return false;}
   else if(std::adjacent_find(targets,targets+count)!=targets+count)return false;
  }
+ // Generic KV writes bypass the running peaks maintained by fast M=1.
+ // Invalidate before dispatch (cast, scatter or fused) under the KV lock.
+ // Do not put this in kv_max_mark_rows: M=1 also marks its own writes there.
+ m1_note_kv_invalidation(id);
  // A sorted target set alone cannot establish device scatter order.
  if(indices_in_order&&p.rows>=8&&p.source_bytes==4&&
     p.source_stride[1]==p.width*4&&p.destination_stride[0]==p.width*2&&

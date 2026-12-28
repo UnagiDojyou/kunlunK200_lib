@@ -1643,9 +1643,8 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
                 ls.last_rfa_cfg = rcfg; ls.rfa_valid = true;
             }
             const int pos_arg_dyn = (pos_ptr != nullptr) ? 0 : pos_host;
-            const int rp_dyn = (pos_ptr != nullptr) ? 0 : reset_peaks;
             int pack_pos_sa = (pos_arg_dyn << 16) | (s_aligned & 0xFFFF);
-            int pack_flags  = ((rem & 31) << 8) | (rp_dyn << 2) | ((wo_pt ? 1 : 0) << 1) | load_sig;
+            int pack_flags  = ((rem & 31) << 8) | (reset_peaks << 2) | ((wo_pt ? 1 : 0) << 1) | load_sig;
             void * rbar = wo_pt ? s.rfa_bar->data() : nullptr;
             check(xpu_launch_argument_set(&cfg_dev, 8, 0));
             check(xpu_launch_argument_set(&rbar, 8, 8));
@@ -1667,7 +1666,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             cfg.pos_ptr = (unsigned long long)(uintptr_t)pos_ptr;
             cfg.pos_arg = (pos_ptr != nullptr) ? 0 : pos_host;
             cfg.kv_stride_elems = kv_stride_elems;
-            cfg.reset_peaks = (pos_ptr != nullptr) ? 0 : reset_peaks;
+            cfg.reset_peaks = reset_peaks;
             void * cfg_dev = (char *)s.rope_cfgs->data() + (size_t)layer_idx * 128;
             if (!ls.cfg_valid || std::memcmp(&ls.last_cfg, &cfg, sizeof(cfg)) != 0) {
                 check(xpu_memcpy(cfg_dev, &cfg, sizeof(cfg), XPU_HOST_TO_DEVICE));
@@ -1800,7 +1799,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
         cfg.pos_ptr = (unsigned long long)(uintptr_t)pos_ptr;
         cfg.pos_arg = (pos_ptr != nullptr) ? 0 : pos_host;
         cfg.kv_stride_elems = kv_stride_elems;
-        cfg.reset_peaks = (pos_ptr != nullptr) ? 0 : reset_peaks;
+        cfg.reset_peaks = reset_peaks;
         void * cfg_dev = (char *)s.rope_cfgs->data() + (size_t)layer_idx * 128;
         if (!ls.cfg_valid || std::memcmp(&ls.last_cfg, &cfg, sizeof(cfg)) != 0) {
             check(xpu_memcpy(cfg_dev, &cfg, sizeof(cfg), XPU_HOST_TO_DEVICE));
