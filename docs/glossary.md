@@ -20,21 +20,19 @@ Short definitions for this card. Later pages use the names and link back here.
 
 **XRE.** The userspace runtime (version 4.33 on this card): `xpu_smi`, `libxpurt.so`, headers. It is not the kernel module.
 
-**XPURT.** The runtime library inside XRE (`libxpurt.so`). The Paddle wheel ships an older copy; put 4.33 first on `LD_LIBRARY_PATH`.
+**XPURT.** The runtime library inside XRE (`libxpurt.so`). Always use XRE 4.33.0.
 
-**kunlun.ko.** The kernel module. Build it from [kunlun_k200](https://github.com/mobius/kunlun_k200) for Ubuntu 22.04 / kernel 6.8. The DKMS tree inside the XRE tarball is not the one `setup/install.sh` uses.
+**kunlun.ko.** The kernel module, built from the separate `kunlun_k200` fork with Ubuntu 26.04 compatibility changes. The DKMS tree bundled inside the XRE tarball is not the validated driver.
 
-**XDNN.** The kernel library. `libxpuapi.so` is the file the GEMM bench links. Public `xdnn::fc` covers INT8, INT16, FP16, and FP32. INT4, BF16, and TF32 return `NOT_IMPLEMENT`.
+**XDNN.** The vendor kernel library (`$XDNN/so/libxpuapi.so`, KL1 20220919). Public `xdnn::fc` covers INT8, INT16, FP16, and FP32. INT4, BF16, and TF32 return `NOT_IMPLEMENT`.
 
-**XTDK.** The device compiler. `clang-10` in that tree emits XPU code. On an x86 host it runs under `qemu-aarch64`.
+**XTDK.** The device compiler (native x86_64 XTDK 2.7.98.2, whose device frontend reports `clang-10.0.1`). Set `XTDK_DIR` when building kernels from source.
 
-**.xpu.** A device source file, compiled to a small `KERNEL` blob and launched with `xpu_launch_async`.
+**.xpu.** A device source file, compiled to a `KERNEL` blob (`.bin` + `.entry`) and launched with `xpu_launch_async`.
 
-**XTCL.** A graph compiler in the vendor SDK. Not required for the benches here.
+**XTCL.** A graph compiler in the vendor SDK. Not used by this library.
 
-**XCCL.** Collective communication for more than one card. Not used in this repo.
-
-**Paddle / Paddle-Lite.** The framework that actually runs models on this card. Inference uses `Config.enable_xpu()`. The wheel is `paddlepaddle_xpu` 2.6.1 for CPython 3.10.
+**XCCL.** Collective communication for multiple cards. Not used by this library.
 
 ## The processor
 

@@ -2,7 +2,7 @@
 
 ## 714
 
-An illegal launch faults the die. Further launches return 713 and the die shows state `E` in `xpu_smi`. Stop launching.
+An illegal launch faults the die. Further launches return 713 and the die shows state `E` in `xpu_smi`. Stop all K200 jobs and confirm with the host operator before running recovery (it uses `sudo` to reset and reload `kunlun.ko`):
 
 ```bash
 bash setup/recover.sh
@@ -22,23 +22,19 @@ Wait and retry once. Repeating `rmmod` while `/proc/modules` says `Unloading` is
 
 ## Smoke test fails `fc`
 
-`LD_LIBRARY_PATH` must list `/usr/local/xpu-4.33.0/lib64` and `third_party/xdnn/so`. `k200-smoke` is linked with an rpath to both when `bench/compile.sh` built it. A shell that still has a newer `libxpurt` ahead of 4.33 will load the wrong runtime.
-
-## Paddle scores are flat
-
-NumPy 2. Install `numpy<2` and run again. A uniform 0.001 vector printed at four decimal places looks like zeros.
-
-## Paddle imports, then the card faults
-
-The wheel’s bundled `libxpurt.so.4.31` must not win over 4.33. Check the log line `XPURT ... libxpurt.so`. It should be the 4.33 path.
+`LD_LIBRARY_PATH` (or the binary RPATH) must include `$XRE/lib64` (XRE 4.33.0) and `$XDNN/so` (KL1 XDNN 20220919). A shell that puts an incompatible `libxpurt.so` ahead of XRE 4.33.0 will fail or fault.
 
 ## Fans ignore the curve
 
-`k200-fancontrol --status`. If there is no `it8688` hwmon node, install the [it87](https://github.com/frankcrawford/it87) module. `PWM=` must be the header the blower is plugged into. BIOS Smart Fan takes the header back unless the daemon keeps rewriting the enable bit. The script does that while it is running.
+Run `k200-fancontrol --status`. If there is no `it8688` hwmon node, install the out-of-tree `it87` module. `PWM=` in `/etc/k200-fancontrol.conf` must match the header the blower is plugged into. BIOS Smart Fan takes the header back unless the daemon keeps rewriting the enable bit.
+
+## Thermal stop latch (`THERMAL_ABORT`)
+
+If `k200-thermal-guard` hits 80 C and writes `THERMAL_ABORT` inside `K200_TEST_LOG_DIR`, do not bypass it and do not use `setup/recover.sh` (which is for device faults, not thermal trips). Investigate cooling and confirm both dies are back at safe idle temperature before clearing the latch.
 
 ## Do not
 
-- OTA or OTP the firmware.
-- Install XRE 5, or a `paddlepaddle_xpu` wheel built for XPU2 / R200 / P800.
-- Launch a `.xpu` that was compiled `-mcpu=xpu2`.
-- Treat 1300 MHz as a setting.
+- OTA or OTP the card firmware.
+- Install XRE 5 or any XPU2 / R200 / P800 runtime or binary on K200.
+- Launch a `.xpu` kernel compiled with `-mcpu=xpu2`.
+- Treat 1300 MHz as a valid clock setting.

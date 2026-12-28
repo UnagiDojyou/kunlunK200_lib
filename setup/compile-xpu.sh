@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Compile one .xpu to a KERNEL blob with XTDK clang-10 under qemu-aarch64.
+# Compile one .xpu to a KERNEL blob with native x86_64 XTDK clang-10.
 set -euo pipefail
 XTDK="${XTDK_DIR:-/usr/local/xtdk}"
-SYSROOT="${AARCH64_SYSROOT:-/usr/aarch64-linux-gnu}"
-QEMU="${QEMU_AARCH64:-qemu-aarch64-static}"
-SRC="${1:?usage: compile-xpu.sh file.xpu outdir}"
+SRC="${1:?usage: compile-xpu.sh file.xpu [outdir]}"
 OUT="${2:-/usr/local/xtdk-build}"
 name="$(basename "$SRC" .xpu)"
 export LD_LIBRARY_PATH="$XTDK/shlib:$XTDK/lib:${LD_LIBRARY_PATH:-}"
 
-xt() { "$QEMU" -L "$SYSROOT" "$XTDK/bin/$1" "${@:2}"; }
+xt() { "$XTDK/bin/$1" "${@:2}"; }
 
 mkdir -p "$OUT/stubs/gnu"
 : > "$OUT/stubs/gnu/stubs-x32.h"

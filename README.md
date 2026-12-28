@@ -1,8 +1,8 @@
 # KunlunK200: KL1 device library (0.8.0)
 
-Fork repository: [UnagiDojyou/kunlunK200_lib](https://github.com/UnagiDojyou/kunlunK200_lib).
+Repository: [UnagiDojyou/kunlunK200_lib](https://github.com/UnagiDojyou/kunlunK200_lib).
 
-An independent C++ userspace device library for Baidu Kunlun K200 (KL1), forked from [sam6321/KunlunK200](https://github.com/sam6321/KunlunK200). It can be built and used without GGML, `llama.cpp`, or model files. See [README.upstream.md](README.upstream.md) for the original upstream guide.
+An independent C++ userspace device library for Baidu Kunlun K200 (KL1). It can be built and used without GGML, `llama.cpp`, or model files.
 
 ## Responsibilities
 
@@ -12,7 +12,7 @@ An independent C++ userspace device library for Baidu Kunlun K200 (KL1), forked 
 - `bench/`: performance benchmarks (controlled by `KUNLUN_BUILD_BENCHMARKS`, default `ON`).
 - `tools/thermal-guard.py` (installed as `k200-thermal-guard`): bounded execution with die/HBM temperature monitoring and a persistent 80 °C stop latch (`THERMAL_ABORT`).
 
-The kernel driver belongs to the separate `kunlun_k200` fork, and the GGML backend / model loader / split scheduler belong to `kunlunK200_llama.cpp`. This library has no dependency on either repository.
+The kernel driver belongs to the separate `UnagiDojyou/kunlunK200_Driver` repository, and the GGML backend / model loader / split scheduler belong to `UnagiDojyou/kunlunK200_llama.cpp`. This library has no dependency on either repository.
 
 ## Dependencies and build
 
@@ -58,8 +58,9 @@ bench="$HOME/.local/kunlun/bin/k200-bench"
 
 ## Documentation
 
+- [AGENTS.md](AGENTS.md): contributor and AI agent invariants (English-only docs, API/env contracts, safety rules).
 - [DEFAULTS.md](DEFAULTS.md): runtime environment variable (`KUNLUN_KERNEL_DIR`), `DeviceConfig`, `WeightConfig`, NMSE contract, and `K200_TEST_*` convention.
 - [CHANGELOG.md](CHANGELOG.md): release history through 0.8.0.
 - [PERFORMANCE.md](PERFORMANCE.md): copy, `set_rows_f16`, RMS, and packed FC behavior notes.
-- [docs/hardware.md](docs/hardware.md), [docs/setup.md](docs/setup.md), [docs/programming.md](docs/programming.md), [docs/benchmarks.md](docs/benchmarks.md), [docs/performance.md](docs/performance.md), [docs/troubleshooting.md](docs/troubleshooting.md), [docs/glossary.md](docs/glossary.md): reference documentation.
+- [docs/hardware.md](docs/hardware.md), [docs/programming.md](docs/programming.md), [docs/performance.md](docs/performance.md), [docs/troubleshooting.md](docs/troubleshooting.md), [docs/glossary.md](docs/glossary.md): hardware notes, KL1 programming guide, troubleshooting, and glossary.
 - `docs/reports/`: archived historical evaluation and review reports (each annotated with its target commit SHA).

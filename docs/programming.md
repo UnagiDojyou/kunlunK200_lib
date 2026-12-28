@@ -27,8 +27,8 @@ Do not build with `-mcpu=xpu2`. Do not use cluster `GM2LM_ASYNC`, or cluster `GM
 
 ## Small example
 
-`examples/simd_vvadd.xpu` is a cluster SIMD add, not a GEMM. Build and check it with the commands in [setup](setup.md). That is the path for a new `.xpu`: compile with `setup/compile-xpu.sh`, load the blob, `xpu_create_cl_func` or `xpu_create_sd_func`, then `xpu_launch_async`.
+`examples/simd_vvadd.xpu` is a cluster SIMD add, not a GEMM. For standalone `.xpu` experiments, compile with `setup/compile-xpu.sh` (using native x86_64 `XTDK_DIR`), load the `.bin` blob, call `xpu_create_cl_func` or `xpu_create_sd_func`, and launch with `xpu_launch_async`. Production library kernels under `kernels/` are built automatically by CMake.
 
 ## Clock
 
-Core frequency is `M × 25 MHz / (P × 2^S)` with S=1, P=3, so `M = Fout_MHz × 6 / 25`. The word is `(P<<13)|(M<<3)|S`. `clock/set-mhz` only knows the steps from 900 to 1250. `freq static` in the vendor tool only knows 500–900. The PLL write is not sticky across `rmmod`. See [benchmarks](benchmarks.md).
+Core frequency is `M x 25 MHz / (P x 2^S)` with S=1, P=3, so `M = Fout_MHz x 6 / 25`. The word is `(P<<13)|(M<<3)|S`. `clock/set-mhz` only allows steps from 900 to 1250 MHz (1300 MHz faults the card). `freq static` in the vendor tool only supports 500-900 MHz. The PLL write is not sticky across `rmmod`.

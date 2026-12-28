@@ -52,7 +52,3 @@ INT4, INT16, FP16, and the library INT8/INT16 calls still turn core clock into T
 INT8 pipe2 is 212 against library 228 at 900 MHz, and the library keeps scaling with clock while pipe2 stays near 233–238. Above 1 GHz that pipe is waiting on HBM. INT16 stays about 5 TOPS behind at every clean clock. A full K=4096, N=512 INT16 B is 4 MB and L1W is 2 MB, so the INT16 pipe chunks N and reads A twice.
 
 FP16 pipe2 stays on a packed INT16 MAC, so its ceiling is the INT16 library number. FP32 uses `max=1`, which is exact for ones and for values already in [-1, 1]. Other magnitudes saturate. `fc<float>` finds the real max first.
-
-## ResNet50
-
-A fused float ResNet50 (`enable_xpu()`) did one forward in **0.68 ms** on die 0 after the image was already on the device, about 1470 forwards per second. That is about 6 TFLOP/s for ~4.1 billion operations, a fraction of one die’s INT16 peak. Batch-1 ResNet is launch and memory around many small convolutions. An INT8 model would be faster. It would not be 4× this frame rate. INT4 would not add another factor of two on the MAC. See [paddle](paddle.md).
