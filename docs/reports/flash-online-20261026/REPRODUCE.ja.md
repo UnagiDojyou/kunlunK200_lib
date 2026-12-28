@@ -1,5 +1,7 @@
 # 再現手順
 
+> 対象コミット SHA: `d8bd87f56ae95872287c4f4a030b7ac7e68dd7b9`（アーカイブ済み履歴ドキュメント。現行の仕様・既定値は `DEFAULTS.md` および `README.md` を参照）
+
 既存実機 `/home/unagidojyou/kunlun-k200` を前提とする。0.7.0のbuildは`build/flash-lib`、`build/flash-llama`に保持した。今回のbuildと結果は別ディレクトリにある。モデル、SDK、SSH秘密鍵は成果物に含めない。
 
 ## ビルド

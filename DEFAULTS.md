@@ -1,10 +1,10 @@
-# KunlunK200 configuration (Step 1b)
+# KunlunK200 configuration (0.8.0)
 
-The only runtime environment setting read by this library is `KUNLUN_KERNEL_DIR`. When unset, the kernel path is `kunlunk200/kernels` relative to the loaded library. Pass a `kunlun::DeviceConfig` on the first call to `device_config` to supply the directory, trace level or lower memory limits. Defaults are trace 0, 8064 MiB HBM and 16 MiB L3 per PD. Level 1 enables summaries and level 2 enables detailed profiling.
+The only runtime environment variable read by this library is `KUNLUN_KERNEL_DIR`. When unset, the kernel path is `kunlunk200/kernels` relative to the loaded `libkunlunk200.so`. Pass a `kunlun::DeviceConfig` on the first call to `device_config()` to supply the kernel directory, trace level (`0`, `1`, or `2`), or lower memory limits. Defaults are trace `0`, 8064 MiB HBM, and 16 MiB L3 per PD. Level `1` enables summaries and level `2` enables detailed kernel load and timing traces.
 
-## Weight allocation
+## Weight allocation and NMSE contract
 
-The caller supplies a `WeightConfig`. The default profile is `v7`. `ref` uses Micro32Bank, `w8` uses the supported full-size projections and `gu` / `gud` select canonical FFN names in layers 2–28. Model, split and graph validation belong to the caller.
+The caller supplies a `kunlun::WeightConfig` before size queries. The default profile is `v7`; `ref` uses Micro32Bank, `w8` uses PP W8 for supported full-size projections (`4096x4096`, `4096x11008`, `11008x4096`), and `gu` / `gud` select canonical FFN weights in layers `blk.2..28`. Model, split, and graph validation belong to the caller.
 
 ```cpp
 kunlun::WeightConfig weights;
@@ -16,10 +16,16 @@ weight.upload(raw, raw_bytes);
 const auto placement = weight.effective();
 ```
 
-A plan owns its layout and size decisions. Reserve the full storage before transfer. Both selective W4 profiles disable W8 fallback by default. Setting `weights.allow_w8_fallback = true` **before creating the plan** reserves W8 capacity for eligible projections. NMSE up to and including 0.02 yields W4. Above the limit the upload uses the reserved W8 layout or throws an exception describing the failure. Only publish an uploaded weight after success.
+`Q4Plan` freezes the requested layout and storage size before allocation; callers must reserve the full `plan.bytes()` before transfer. Both `gu` and `gud` disable W8 fallback by default (`allow_w8_fallback = false`). Setting `weights.allow_w8_fallback = true` before creating the plan reserves W8 capacity for eligible projections. During `upload()`:
 
-## Execution and experiments
+- `NMSE <= 0.02`: effective placement is W4.
+- `NMSE > 0.02` with `allow_w8_fallback = true` and reserved W8 capacity: effective placement falls back to W8.
+- Otherwise: `upload()` throws an exception with the failure reason without calling `std::abort()` and without publishing an incomplete weight handle.
 
-Grouped TP uses global quantization. The Wave60, duplex transport, lookahead, attention, RMS, PP and hybrid paths retain their tested defaults and their shape and capacity checks. The W8 scratch target is 8 MiB. The reference prefill copy is controlled by the typed `w8_pp` field. Numerical tests bind individual C++ values with OptionScope::set inside a thread-local scope. The optional callback supplies the diagnostic phase alone. There is no environment adapter for kernel selection. Flash decoding uses automatic chunking and head layout. KV prefill follows the TP shape check. Q4 address and sum paths follow their shape checks.
+## Execution defaults and test controls
 
-Benchmark environment inputs use the `K200_TEST_` prefix. For example, `K200_TEST_LOG_DIR` is the directory for thermal samples and the persistent abort latch. Build inputs `XRE`, `XDNN` and `XTDK_DIR` are unchanged. Use matching headers and binaries when upgrading.
+Grouped TP uses global quantization. The Wave60, Wave102, duplex transport, lookahead, attention, FlashAttention, KV-max, RMS, PP, and hybrid paths retain their validated defaults and shape/capacity guards. The W8 scratch target is 8 MiB, and the reference prefill copy is controlled by the typed `w8_pp` field.
+
+Dedicated numerical comparisons bind individual C++ options via `kunlun::OptionScope::set` inside a thread-local scope; production code never reads test environment variables, and there is no runtime environment adapter for kernel selection.
+
+Test and benchmark environment inputs use the `K200_TEST_` prefix (for example, `K200_TEST_LOG_DIR` for thermal guard logs and the persistent `THERMAL_ABORT` latch). Build inputs `XRE`, `XDNN`, and `XTDK_DIR` (and optional `KUNLUN_PREBUILT_KERNELS`) are build-time only. Match library headers, binaries, and CMake `find_package(KunlunK200 0.8.0 CONFIG REQUIRED)` when upgrading.

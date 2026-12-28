@@ -1,5 +1,7 @@
 # Kunlun K200 Flash-Decoding 0.7.3 実装・実機評価
 
+> 対象コミット SHA: `cbe2be1ae5324edb714472538472f4089e6d9c51`（アーカイブ済み履歴ドキュメント。現行の仕様・既定値は `DEFAULTS.md` および `README.md` を参照）
+
 **Flash-Decodingを実装し、実機検証を完了した。** 最終autoのTinyLlama TG@4096は、PD0で7.3%高速化、PD1で3.7%高速化。7Bでは改善を確認できなかったため、autoは0.7.2 FlashAttentionを使う。PPは既存経路を維持した。単体APIの大きい改善率をLLM全体へ外挿しない方針で採用範囲を限定した。
 
 ## 1. 比較基準・環境・保存

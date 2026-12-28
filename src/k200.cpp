@@ -802,5 +802,5 @@ void row_pair_join(Kernel & kernel,int id,void * y0,void * y1,const void * local
 }
 
 Statistics statistics() { return {{matmuls[0].load(),matmuls[1].load()},peer_copies.load(),peer_bytes.load()}; }
-const char * version() { return "0.7.24"; }
+const char * version() { return "0.8.0"; }
 } // namespace kunlun

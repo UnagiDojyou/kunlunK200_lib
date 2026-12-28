@@ -1,5 +1,7 @@
 # 0.7.4 KV最大値キャッシュの再現
 
+> 対象コミット SHA: `6b242d366168f1bf64b623e72fca7e8a5bae93e1`（アーカイブ済み履歴ドキュメント。現行の仕様・既定値は `DEFAULTS.md` および `README.md` を参照）
+
 実機workspaceは `/home/unagidojyou/kunlun-k200`。ソースは `repos/KunlunK200` と `repos/llama.cpp`、結果は `results/kv-max-20261026` に保存している。旧0.7.3 buildは `build/flash-decode-lib` / `build/flash-decode-llama`。
 
 ## ビルド

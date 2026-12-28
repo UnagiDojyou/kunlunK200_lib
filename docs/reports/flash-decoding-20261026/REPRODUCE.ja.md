@@ -1,5 +1,7 @@
 # Flash-Decoding 0.7.3 再現手順
 
+> 対象コミット SHA: `41bbc1242d7e4d12776de1692c15a0008198d2aa`（アーカイブ済み履歴ドキュメント。現行の仕様・既定値は `DEFAULTS.md` および `README.md` を参照）
+
 実機の作業rootは `/home/unagidojyou/kunlun-k200`。SDK・モデルは既存のものを使用する。SSHの秘密鍵は成果物へ含めていない。
 
 ## 比較基準

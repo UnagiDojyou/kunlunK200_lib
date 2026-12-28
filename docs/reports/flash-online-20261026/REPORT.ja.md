@@ -1,5 +1,7 @@
 # Kunlun K200 FlashAttention Online Softmax 最適化評価
 
+> 対象コミット SHA: `d8bd87f56ae95872287c4f4a030b7ac7e68dd7b9`（アーカイブ済み履歴ドキュメント。現行の仕様・既定値は `DEFAULTS.md` および `README.md` を参照）
+
 対象: KunlunK200 0.7.0 → 0.7.1。実機: 192.168.50.112、KL1/K200、PD0/PD1、XRE 4.33、XTDK 2.7.98.2。日付: 2026-10-26 JST。
 
 ## 結果

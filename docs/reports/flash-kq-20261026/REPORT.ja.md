@@ -1,5 +1,7 @@
 # Kunlun K200 FlashAttention SDNN KQ再利用最適化（0.7.2）
 
+> 対象コミット SHA: `d8bd87f56ae95872287c4f4a030b7ac7e68dd7b9`（アーカイブ済み履歴ドキュメント。現行の仕様・既定値は `DEFAULTS.md` および `README.md` を参照）
+
 評価日: 2026-10-26 JST。基準: 未コミット変更を含むFlashAttention 0.7.1の保存snapshot。実機: 192.168.50.112、K200/KL1、両PD、XRE 4.33、XTDK 2.7.98.2。
 
 ## 結果と採用判断

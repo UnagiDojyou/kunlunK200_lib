@@ -1,5 +1,7 @@
 # Kunlun K200 FlashAttention 実装・実機評価レポート
 
+> 対象コミット SHA: `780fb6933fe3d4ee06e686438f5f37fc7826d901`（アーカイブ済み履歴ドキュメント。現行の仕様・既定値は `DEFAULTS.md` および `README.md` を参照）
+
 開発日: 2026-10-26 JST。ライブラリ0.7.0、作業ブランチ `codex/k200-flash-attention-20261026`。既定の独立KQ/Softmax/KQV経路を保持した、明示的に有効化する実装。この文書は実装評価終了時点の測定記録である。
 
 この保存版はソースと集計値をリポジトリに収録するもの。文中の配布物・rawログ・compiled binary・snapshotへの参照は、実機結果ディレクトリの開発成果物を指す。SDK、モデル重み、raw logits、配布archiveはGitへ追加していない。

@@ -1,5 +1,7 @@
 # Kunlun K200 FlashAttention KV最大値キャッシュ（0.7.4）
 
+> 対象コミット SHA: `6b242d366168f1bf64b623e72fca7e8a5bae93e1`（アーカイブ済み履歴ドキュメント。現行の仕様・既定値は `DEFAULTS.md` および `README.md` を参照）
+
 ## 結果
 
 FlashAttention 0.7.3の演算・量子化・Online Softmax・Flash-Decodingを維持し、K/V最大値の取得経路を変更した。初回はSDK findmaxで正確な最大値をseedし、以後は**有限性が確認済みのKVに対する、未使用のゼロ行への追加**だけをGPU上で増分更新する。上書き・不明な書き込み・非対応viewには従来経路を使用する。
