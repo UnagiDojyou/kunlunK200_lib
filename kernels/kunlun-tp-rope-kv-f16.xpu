@@ -109,11 +109,12 @@ __global__ void kunlun_tp_rope_kv_f16(const void *desc_g) {
                     v16f32 *vc = &((v16f32 *)0)[2560 + sb * 512], *vs = vc + 256;
                     v16f32 *ev0 = &((v16f32 *)0)[b * 1024], *od0 = ev0 + 256;
                     ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
-                    ew_dsmul(t0, ev0, vc, EW_L1E); ew_dsmul(t1, od0, vs, EW_L1E); xfence();
+                    // The EW queue is ordered. Fence at the handoff to RS.
+                    ew_dsmul(t0, ev0, vc, EW_L1E); ew_dsmul(t1, od0, vs, EW_L1E);
                     ew_cfg_coeff_scalar(1.f, -1.f, 0.f);
                     ew_dsmadd(ev0, t0, t1, EW_L2E);
                     ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
-                    ew_dsmul(t0, ev0, vs, EW_L1E); ew_dsmul(t1, od0, vc, EW_L1E); xfence();
+                    ew_dsmul(t0, ev0, vs, EW_L1E); ew_dsmul(t1, od0, vc, EW_L1E);
                     ew_cfg_coeff_scalar(1.f, 1.f, 0.f);
                     ew_dsmadd(od0, t0, t1, EW_L2E);
                 } else {

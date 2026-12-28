@@ -526,7 +526,7 @@ static __device__ __attribute__((noinline)) void run_wave60(
     }
 }
 
-__global__ void kunlun_q4_q8_gemv_wave60(_global_ptr_ const Wave60Cfg *cfg_gm, _global_ptr_ const Wave60Cfg *cfg2_gm, _global_ptr_ int32_t *bar_gm)
+__global__ void kunlun_q4_q8_gemv_wave60(_global_ptr_ const Wave60Cfg *cfg_gm, _global_ptr_ const Wave60Cfg *cfg2_gm, _global_ptr_ int32_t *bar_gm, uint32_t out_seq)
 {
     const int cid = core_id(), cl = cluster_id();
     __local__ __attribute__((aligned(64))) Wave60Cfg cfg;
@@ -631,5 +631,10 @@ __global__ void kunlun_q4_q8_gemv_wave60(_global_ptr_ const Wave60Cfg *cfg_gm, _
     else if (cid == 5)             run_wave60<3>(cid, mats, tags, lm_as, my_tiles, kb, cfg.nmat, cl, grp);
     else if (cid == 6)             run_wave60<4>(cid, mats, tags, lm_as, my_tiles, kb, cfg.nmat, cl, grp);
     sync();
+    }
+    if (cid == 6 && cl == 0 && out_seq != 0u) {
+        __local__ __attribute__((aligned(64))) uint32_t fl[16];
+        fl[0] = out_seq;
+        LM2GM(fl, (_global_ptr_ uint32_t *)((unsigned long long)cfg.y[0] + 16384ULL), 64);
     }
 }

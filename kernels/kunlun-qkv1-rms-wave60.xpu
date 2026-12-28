@@ -100,6 +100,17 @@ static __device__ __attribute__((noinline)) float run_qkv1_rms_overlap(
         }
         xfence_unlock(dev);
         fl[0] = 1; lm2sm_off(fl, (cid == 0) ? 704u : 512u, 32);
+
+        // DS0 has consumed the scales. Wait until DS1 is done with the peer sum.
+        if (cid == 1 && peer != nullptr) {
+            fl[0] = 0;
+            while (!fl[0]) sm2lm_off(640u, fl, 32);
+        }
+        auto slot3 = gptr_i8(w_qkv, (3LL * 8 + (long long)(cl * 2 + cid)) * 32768LL);
+        xfence_lock(dev);
+        dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(slot3), 0.f);
+        dma_i((int8_t *)98304, lowptr(slot3), 32768);
+        xfence_unlock(dev);
     } else if (cid == 3 || cid == 4) {
         const int my = cid - 3, dev = (my == 0) ? DS_0 : DS_1;
         __local__ __attribute__((aligned(64))) int32_t rdy[16];
@@ -138,7 +149,7 @@ static __device__ __attribute__((noinline)) float run_qkv1_rms_overlap(
         __local__ __attribute__((aligned(64))) int32_t rdy[16];
         rdy[0] = 0; while (rdy[0] == 0) sm2lm_off(448u, rdy, 32);
         v16f32 *vr = (v16f32 *)0 + 0, *vp = (v16f32 *)0 + 256, *vw = (v16f32 *)0 + 512, *vt = (v16f32 *)0 + 768;
-        const int do_res = (cl == 0 && partial != nullptr && res_out != nullptr) ? 1 : 0;
+        const int do_res = (partial != nullptr && res_out != nullptr) ? 1 : 0;
         xfence_lock(EW);
         ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
         ew_cfg_stream_size(256);
@@ -166,12 +177,14 @@ static __device__ __attribute__((noinline)) float run_qkv1_rms_overlap(
         ew_cfg_findmax(0, 0.f);
         if (do_res) {
             ew_cfg_coeff_scalar(1.f, 0.f, 0.f);
-            ew_dsmadd((v16f32 *)0 + 257, vr, vr, EW_L2E);
+            // Each cluster publishes one quarter of the FP32 residual.
+            ew_cfg_stream_size(64);
+            ew_dsmadd((v16f32 *)0 + 257, vr + cl * 64, vr + cl * 64, EW_L2E);
         }
         xfence_unlock(EW);
 
         xfence_lock(RS);
-        rs_row_cfg_stride(1, 1); rs_row_cfg_loop(do_res ? 513 : 257);
+        rs_row_cfg_stride(1, 1); rs_row_cfg_loop(do_res ? 321 : 257);
         rs_row_batch(&((v16f32 *)0)[0][0], &((v16f32 *)0)[0][0], NBANKS);
         xfence_unlock(RS);
 
@@ -182,8 +195,9 @@ static __device__ __attribute__((noinline)) float run_qkv1_rms_overlap(
         dma_cfg(DMA_GM | DMA_INT8 | highptr(aq_cl), DMA_L2R | DMA_FP32, hdr);
         dma_o(lowptr(aq_cl), (v16f32 *)64, 16384);
         if (do_res) {
+            res_out += cl * 1024;
             dma_cfg(DMA_GM | DMA_FP32 | highptr(res_out), DMA_L2R | DMA_FP32, 0.f);
-            dma_o(lowptr(res_out), (v16f32 *)(257 * 64), 16384);
+            dma_o(lowptr(res_out), (v16f32 *)(257 * 64), 4096);
         }
         xfence_unlock(DMAOUT);
 
@@ -248,12 +262,14 @@ static __device__ __attribute__((noinline)) void run_qkv1_w60(
             dma_findmax(lowptr(tp), 16);
         };
 
-        // Waves 0..2 are ALREADY in L1W! act_q sits in L2[65536] (slot 2), so slots 3, 0, 1 are FREE AT t=0!
-        int next_enq = 3, ds_seen = -1;
+        // Waves 0..2 are in L1W and wave 3 is in L2. Start DMA at wave 4.
+        dm_v[0] = 3;
+        lm2sm_off(dm_v, dm_off, 32);
+        int next_enq = 4, ds_seen = -1;
         #pragma clang loop unroll(disable)
-        for (int k = 0; k < 3; ++k) if (next_enq < total_steps) enq_slot(next_enq++);
+        for (int k = 0; k < 2; ++k) if (next_enq < total_steps) enq_slot(next_enq++);
 
-        for (int s = 3; s < total_steps; ++s) {
+        for (int s = 4; s < total_steps; ++s) {
             if (s + 1 < total_steps) {
                 float expect = (float)(base_tag + (s - 3) + 2);
                 while (1) {
@@ -467,7 +483,7 @@ __global__ void kunlun_qkv1_rms_wave60(_global_ptr_ const Qkv1RmsCfg *cfg_gm, ui
     const int cid = core_id(), cl = cluster_id();
     const int my_tiles = (cfg.n_val / 64) / 4, kb = cfg.k_val / 32;
     const int half_b = (kb + 1) / 2;
-    const int aux_off = 98304; // free during Step 1/2 (L2[98304..131071]), then unused!
+    const int aux_off = 98304; // Auxiliary data first, wave 3 after the DS fences.
 
     _global_ptr_ const int8_t *w_qkv = (_global_ptr_ const int8_t *)cfg.w_qkv;
     _global_ptr_ const float *ws_qkv = (_global_ptr_ const float *)cfg.ws_qkv;
@@ -480,7 +496,7 @@ __global__ void kunlun_qkv1_rms_wave60(_global_ptr_ const Qkv1RmsCfg *cfg_gm, ui
         (_global_ptr_ unsigned char *)cfg.rms_scratch, cfg.eps,
         w_qkv, ws_qkv, i16_ident, my_tiles, kb, aux_off, expect_seq);
 
-    // Load act_q into L2[65536] (slot 2): Waves 0..2 are ALREADY in L1W so slots 3, 0, 1 are immediately free for DMA Waves 3, 4, 5!
+    // Load act_q into L2 slot 2. Slot 3 holds wave 3 and slots 0..1 are free.
     _global_ptr_ const int8_t *act_q = (_global_ptr_ const int8_t *)(cfg.rms_scratch + 256ULL + (uint64_t)cl * 4096ULL);
     if (cid == 0) {
         auto ap = gptr_i8(act_q, 0);

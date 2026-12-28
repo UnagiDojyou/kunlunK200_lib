@@ -58,9 +58,13 @@ __global__ void kunlun_pp_rms_quant(
         sync();
     }
 
-    if (mode == 0 && K == 4096 && (my_rows & 1) == 0) {
+    // Adjacent rows share one scale store. Each of the four clusters owns a pair.
+    const bool pair_pp = M == 512 && ((K == 2048 && ld_q == K) || (K == 5504 && ld_q == 5568));
+    if (mode == 0 && (K == 4096 || pair_pp) && (M & 7) == 0) {
         const int n_pairs = my_rows >> 1;
-        const int row_bytes = 16384;
+        const int row_bytes = K * 4;
+        const int v = K >> 4;
+        const int pitch = K == 5504 ? 348 : v; // 5568 padded elements per FFN row
         const int ld_q_e = (ld_q > 0) ? ld_q : 4096;
         __local__ __attribute__((aligned(64))) float sc_lm[16];
         __local__ __attribute__((aligned(64))) float hdr_lm[16];
@@ -69,36 +73,36 @@ __global__ void kunlun_pp_rms_quant(
             if (held) { xfence_unlock(my_eng); held = 0; }
             sync();
             if (cid == 0 && st < n_pairs) {
-                const int r0 = cl + ((st * 2) << 2), b = st & 1;
+                const int r0 = (cl + (st << 2)) * 2, b = st & 1;
                 auto xp = gptr_cf32(residual, (long long)r0 * ld_in_e);
                 xfence_lock(DMAIN_0);
                 dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(xp), 0.f);
-                dma_i((float *)(b * 16384), lowptr(xp), row_bytes);
+                dma_i((float *)(b * 32768), lowptr(xp), row_bytes);
                 held = 1;
             } else if (cid == 1 && st < n_pairs) {
-                const int r1 = cl + ((st * 2 + 1) << 2), b = st & 1;
+                const int r1 = (cl + (st << 2)) * 2 + 1, b = st & 1;
                 auto xp = gptr_cf32(residual, (long long)r1 * ld_in_e);
                 xfence_lock(DMAIN_1);
                 dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(xp), 0.f);
-                dma_i((float *)(b * 16384), lowptr(xp), row_bytes);
+                dma_i((float *)(b * 32768), lowptr(xp), row_bytes);
                 held = 1;
             } else if (cid == 3 && st >= 1 && st <= n_pairs) {
                 const int b = (st - 1) & 1;
                 xfence_lock(DS_0); ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
-                ds_shuffle_coa(256, &((v16f32 *)0)[b * 512 + 0][0], (float *)(b * 16384), DS_L1E);
+                ds_shuffle_coa(v, &((v16f32 *)0)[b * 768 + 0][0], (float *)(b * 32768), DS_L1E);
                 held = 1;
             } else if (cid == 4 && st >= 1 && st <= n_pairs) {
                 const int b = (st - 1) & 1;
                 xfence_lock(DS_1); ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
-                ds_shuffle_coa(256, &((v16f32 *)0)[b * 512 + 256][0], (float *)(b * 16384), DS_L1E);
+                ds_shuffle_coa(v, &((v16f32 *)0)[b * 768 + pitch][0], (float *)(b * 32768), DS_L1E);
                 held = 1;
             } else if (cid == 5 && st >= 2 && st <= n_pairs + 1) {
-                const int s = st - 2, r0 = cl + ((s * 2) << 2), r1 = cl + ((s * 2 + 1) << 2), b = s & 1;
-                v16f32 *p0 = &((v16f32 *)0)[b * 512 + 0];
-                v16f32 *p1 = &((v16f32 *)0)[b * 512 + 256];
+                const int s = st - 2, b = s & 1;
+                v16f32 *p0 = &((v16f32 *)0)[b * 768 + 0];
+                v16f32 *p1 = &((v16f32 *)0)[b * 768 + pitch];
                 xfence_lock(EW);
                 ew_cfg_activation_type(EW_NOACT); ew_cfg_col_size(NBANKS);
-                ew_cfg_stream_size(256); ew_cfg_coeff_scalar(1.0f, 0.0f, 0.0f);
+                ew_cfg_stream_size(v); ew_cfg_coeff_scalar(1.0f, 0.0f, 0.0f);
                 ew_cfg_findmax(1, 0.0f);
                 ew_dsmadd(p0, p0, p0, EW_L2E);
                 xfence();
@@ -108,30 +112,40 @@ __global__ void kunlun_pp_rms_quant(
                 xfence();
                 float gm1 = 0.0f; ew_ldmax(gm1);
                 ew_cfg_findmax(0, 0.0f);
+                // Initialize the four padding vectors once for each ping-pong slot.
+                if (K == 5504 && s < 2) {
+                    ew_cfg_stream_size(4); ew_cfg_coeff_scalar(0.f, 0.f, 0.f);
+                    ew_dsmadd(p0 + v, p0, p0, EW_L2E);
+                    ew_dsmadd(p1 + v, p1, p1, EW_L2E);
+                }
                 xfence_unlock(EW);
                 hdr_lm[0] = (gm0 > 0.0f) ? gm0 : 1.0f;
                 hdr_lm[1] = (gm1 > 0.0f) ? gm1 : 1.0f;
-                LM2SM(hdr_lm, (void *)((s & 3) * 64), 8);
-                sc_lm[0] = gm0 * (1.0f / 127.0f);
-                LM2GM(sc_lm, act_s_out + r0, 4);
-                sc_lm[0] = gm1 * (1.0f / 127.0f);
-                LM2GM(sc_lm, act_s_out + r1, 4);
+                hdr_lm[2] = gm0;
+                hdr_lm[3] = gm1;
+                LM2SM(hdr_lm, (void *)((s & 3) * 64), 16);
+            } else if (cid == 2 && st >= 3 && st <= n_pairs + 2) {
+                const int s = st - 3, r0 = (cl + (s << 2)) * 2;
+                SM2LM((const void *)((s & 3) * 64), hdr_lm, 16);
+                sc_lm[0] = hdr_lm[2] * (1.0f / 127.0f);
+                sc_lm[1] = hdr_lm[3] * (1.0f / 127.0f);
+                LM2GM(sc_lm, act_s_out + r0, 8);
             } else if (cid == 6 && st >= 3 && st <= n_pairs + 2) {
                 const int b = (st - 3) & 1;
                 xfence_lock(RS);
-                rs_row_cfg_stride(1, 1); rs_row_cfg_loop(512);
-                rs_row_batch(&((v16f32 *)0)[b * 512][0], &((v16f32 *)0)[b * 512][0], NBANKS);
+                rs_row_cfg_stride(1, 1); rs_row_cfg_loop(2 * pitch);
+                rs_row_batch(&((v16f32 *)0)[b * 768][0], &((v16f32 *)0)[b * 768][0], NBANKS);
                 held = 1;
             } else if (cid == 7 && st >= 4 && st <= n_pairs + 3) {
-                const int s = st - 4, r0 = cl + ((s * 2) << 2), r1 = cl + ((s * 2 + 1) << 2), b = s & 1;
+                const int s = st - 4, r0 = (cl + (s << 2)) * 2, r1 = (cl + (s << 2)) * 2 + 1, b = s & 1;
                 SM2LM((const void *)((s & 3) * 64), hdr_lm, 8);
                 auto q0 = gptr_i8(q_out, (long long)r0 * ld_q_e);
                 auto q1 = gptr_i8(q_out, (long long)r1 * ld_q_e);
                 xfence_lock(DMAOUT);
                 dma_cfg(DMA_GM | DMA_INT8 | highptr(q0), DMA_L2R | DMA_FP32, hdr_lm[0]);
-                dma_o(lowptr(q0), (v16f32 *)((b * 512 + 0) * 64), row_bytes);
+                dma_o(lowptr(q0), (v16f32 *)((b * 768 + 0) * 64), pitch * 64);
                 dma_cfg(DMA_GM | DMA_INT8 | highptr(q1), DMA_L2R | DMA_FP32, hdr_lm[1]);
-                dma_o(lowptr(q1), (v16f32 *)((b * 512 + 256) * 64), row_bytes);
+                dma_o(lowptr(q1), (v16f32 *)((b * 768 + pitch) * 64), pitch * 64);
                 held = 1;
             }
         }
@@ -241,60 +255,62 @@ __global__ void kunlun_pp_rms_quant(
     }
 
     if (mode == 4) {
-        // Fast 5-stage SDNN FP16+FP16 -> FP16 vector add for K=4096 (V=256), M rows!
+        // Group four PP512 rows per step. Each ping-pong slot uses 64 KiB per input port.
         // residual = a_f16, partial = b_f16, res_out = dst_f16.
-        const int V = K >> 4;
-        const int row_bytes_f16 = K * 2;
-        const int row_bytes_f32 = K * 4;
+        const int rows = (M == 512 && K == 4096) ? 4 : 1;
+        const int steps = my_rows / rows;
+        const int V = (K * rows) >> 4;
+        const int row_bytes_f16 = K * rows * 2;
+        const int row_bytes_f32 = K * rows * 4;
         int held = 0;
-        for (int st = 0; st < my_rows + 4; ++st) {
+        for (int st = 0; st < steps + 4; ++st) {
             if (held) { xfence_unlock(my_eng); held = 0; }
             sync();
-            if (cid == 0 && st < my_rows) {
+            if (cid == 0 && st < steps) {
                 const int r = cl + (st << 2), b = st & 1;
-                auto ap = gptr_cu16(residual, (long long)r * K);
+                auto ap = gptr_cu16(residual, (long long)r * K * rows);
                 xfence_lock(DMAIN_0);
                 dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(ap), 0.f);
-                dma_i((float *)(b * 16384), lowptr(ap), row_bytes_f16);
+                dma_i((float *)(b * 65536), lowptr(ap), row_bytes_f16);
                 held = 1;
-            } else if (cid == 1 && st < my_rows) {
+            } else if (cid == 1 && st < steps) {
                 const int r = cl + (st << 2), b = st & 1;
-                auto bp = gptr_cu16(partial, (long long)r * K);
+                auto bp = gptr_cu16(partial, (long long)r * K * rows);
                 xfence_lock(DMAIN_1);
                 dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(bp), 0.f);
-                dma_i((float *)(b * 16384), lowptr(bp), row_bytes_f16);
+                dma_i((float *)(b * 65536), lowptr(bp), row_bytes_f16);
                 held = 1;
-            } else if (cid == 3 && st >= 1 && st <= my_rows) {
+            } else if (cid == 3 && st >= 1 && st <= steps) {
                 const int b = (st - 1) & 1;
                 xfence_lock(DS_0);
                 ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
-                ds_shuffle_coa(V, &((v16f32 *)0)[b * 512 + 0][0], (float *)(b * 16384), DS_L1E);
+                ds_shuffle_coa(V, &((v16f32 *)0)[b * 2048 + 0][0], (float *)(b * 65536), DS_L1E);
                 held = 1;
-            } else if (cid == 4 && st >= 1 && st <= my_rows) {
+            } else if (cid == 4 && st >= 1 && st <= steps) {
                 const int b = (st - 1) & 1;
                 xfence_lock(DS_1);
                 ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
-                ds_shuffle_coa(V, &((v16f32 *)0)[b * 512 + 256][0], (float *)(b * 16384), DS_L1E);
+                ds_shuffle_coa(V, &((v16f32 *)0)[b * 2048 + 1024][0], (float *)(b * 65536), DS_L1E);
                 held = 1;
-            } else if (cid == 5 && st >= 2 && st <= my_rows + 1) {
+            } else if (cid == 5 && st >= 2 && st <= steps + 1) {
                 const int b = (st - 2) & 1;
                 xfence_lock(EW);
                 ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
                 ew_cfg_coeff_scalar(1.f, 1.f, 0.f); ew_cfg_stream_size(V);
-                ew_dsmadd((v16f32 *)0 + b * 256, &((v16f32 *)0)[b * 512 + 0], &((v16f32 *)0)[b * 512 + 256], EW_L2E);
+                ew_dsmadd((v16f32 *)0 + b * 1024, &((v16f32 *)0)[b * 2048 + 0], &((v16f32 *)0)[b * 2048 + 1024], EW_L2E);
                 held = 1;
-            } else if (cid == 6 && st >= 3 && st <= my_rows + 2) {
+            } else if (cid == 6 && st >= 3 && st <= steps + 2) {
                 const int b = (st - 3) & 1;
                 xfence_lock(RS);
                 rs_row_cfg_stride(1, 1); rs_row_cfg_loop(V);
-                rs_row_batch(&((v16f32 *)0)[b * 256][0], &((v16f32 *)0)[b * 256][0], NBANKS);
+                rs_row_batch(&((v16f32 *)0)[b * 1024][0], &((v16f32 *)0)[b * 1024][0], NBANKS);
                 held = 1;
-            } else if (cid == 7 && st >= 4 && st <= my_rows + 3) {
+            } else if (cid == 7 && st >= 4 && st <= steps + 3) {
                 const int s4 = st - 4, r4 = cl + (s4 << 2), b = s4 & 1;
-                _global_ptr_ uint16_t *dp = (_global_ptr_ uint16_t *)((unsigned long long)res_out + ((unsigned long long)((long long)r4 * K) << 1));
+                _global_ptr_ uint16_t *dp = (_global_ptr_ uint16_t *)((unsigned long long)res_out + ((unsigned long long)((long long)r4 * K * rows) << 1));
                 xfence_lock(DMAOUT);
                 dma_cfg(DMA_GM | DMA_FP16 | highptr(dp), DMA_L2R | DMA_FP32, 0.f);
-                dma_o(lowptr(dp), (v16f32 *)(b * 256 * 64), row_bytes_f32);
+                dma_o(lowptr(dp), (v16f32 *)(b * 1024 * 64), row_bytes_f32);
                 held = 1;
             }
         }
@@ -431,18 +447,15 @@ __global__ void kunlun_pp_rms_quant(
                 const int l2o = b3 * 513;
                 xfence_lock(RS);
                 rs_row_cfg_stride(1, 1);
-                rs_row_cfg_loop(257);
+                rs_row_cfg_loop(do_res ? 513 : 257);
                 rs_row_batch(&((v16f32 *)0)[l2o][0], &((v16f32 *)0)[l2o][0], NBANKS);
-                if (do_res) {
-                    rs_row_cfg_loop(256);
-                    rs_row_batch(&((v16f32 *)0)[l2o + 257][0], &((v16f32 *)0)[l2o + 257][0], NBANKS);
-                }
                 held = 1;
             } else if (cid == 2 && st >= 5 && st <= my_rows + 4) {
                 const int s5 = st - 5, r5 = cl + (s5 << 2), b5 = s5 & 1;
                 GM2LM(gptr_f32(ss_cl, b5 * 16), s16, 64);
                 SM2LM((const void *)((s5 & 3) * 64), hdr_lm, 4);
                 float total_ss = 0.f;
+                #pragma clang loop unroll(full)
                 for (int i = 0; i < 16; ++i) total_ss += s16[i];
                 float inv_rms = fast_rsqrt(total_ss * (1.0f / (float)K) + eps);
                 sc_lm[0] = (hdr_lm[0] * inv_rms) * (1.0f / 127.0f);

@@ -5,6 +5,15 @@ namespace kunlun {
 
 // One instance per PD in the two-device graph executor.
 struct __attribute__((visibility("hidden"))) TPV7Prefill::Impl {
+    // Two 22 MiB weights, at most 512 rows of 5568 int8s and a 4 KiB scale page.
+    // Round the activation region up to a 128 KiB boundary.
+    static constexpr size_t aq_offset = 44ULL << 20;
+    static constexpr size_t aq_bytes = 512ULL * 5568;
+    static constexpr size_t scale_page = 4096;
+    static constexpr size_t alignment = 128ULL << 10;
+    static constexpr size_t buf_bytes = aq_offset + ((aq_bytes + scale_page + alignment - 1) & ~(alignment - 1));
+    static constexpr size_t scale_offset = buf_bytes - scale_page;
+    static_assert(scale_offset >= aq_offset + aq_bytes && scale_page >= 512 * sizeof(float), "TP PP buffer too small");
     int id=-1;
     Kernel::Impl gemm{}, gu{}, quant{}, dq{};
     std::unique_ptr<Buffer> buf, eye, tags, kt, bt, desc;
@@ -159,7 +168,7 @@ struct __attribute__((visibility("hidden"))) TPV7Prefill::Impl {
         ek=table(a.data(),32768);eb=table(bexp.data(),32768);
         mask=table(diag.data(),1024);ones=table(o.data(),16384);
         // Two padded 5632x4096 matrices, quantized input and per-row scales.
-        buf.reset(new Buffer(d,47ULL<<20));
+        buf.reset(new Buffer(d,buf_bytes));
         eye.reset(new Buffer(d,17408));
         tags.reset(new Buffer(d,2048*64));
         kt.reset(new Buffer(d,32768)); bt.reset(new Buffer(d,32768));
@@ -253,7 +262,7 @@ void TPV7Prefill::run(int d,void *y,const void *x,int m,const CommonQ4Weight &w,
     const int nk=((np/64)<<16)|(k/16)|(up?1:0), tk=((tile/32)<<16)|(pad/tile), zero=0;
     char *base=(char*)s.buf->data();
     void *w0=base, *w1=base+(22<<20);
-    void *aq=base+(44<<20), *as=base+(47<<20)-4096, *nil=nullptr;
+    void *aq=base+Impl::aq_offset, *as=base+Impl::scale_offset, *nil=nullptr;
     const float eps=0;
     const int tail = (s.stream_cdnn) ? (up?12:k==5504?6:0) : 0;
     auto unpack=[&](void *dst,const CommonQ4Weight &a,int end=0) {
@@ -307,7 +316,7 @@ void TPV7Prefill::attention(int d,void *out,const void *x,int m,const CommonQ4We
     require(d==s.id && (m==128||m==256||m==512));
     check(xpu_set_device(d));
     auto addr=[&](int mb){return (uintptr_t)s.buf->data()+((size_t)mb<<20);};
-    void *aq=(void*)addr(44),*as=(void*)(addr(47)-4096),*nil=nullptr;
+    void *aq=(char*)s.buf->data()+Impl::aq_offset,*as=(char*)s.buf->data()+Impl::scale_offset,*nil=nullptr;
     int k=4096,zero=0,two=2;
     float eps=0.f;
     native_launch(s.quant,{native_arg(aq),native_arg(as),native_arg(nil),native_arg(nil),native_arg(x),
@@ -378,7 +387,9 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
     }
 
     const bool dn256 = (M > 256);
-    constexpr int cd_q = 18, cd_k = 3, cd_wo = 16, cd_g = 23, cd_dn = 18;
+    constexpr int cd_q = 18, cd_k = 3, cd_wo = 16;
+    const int cd_g  = M == 512 ? 24 : 23;
+    const int cd_dn = M == 512 ? 19 : 18;
     const bool ovl_p2p  = true;
     const bool fp16_p2p = true;
     const bool dn_k2    = (M > 256) && fp16_p2p;
