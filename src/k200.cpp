@@ -266,6 +266,47 @@ void launch_mv(Kernel::Impl & fn, int id, void * y, const void * w, const void *
         if (!fused) check(xdnn::broadcast_mul<float>(fn.vendor,(const float *)y,row_scales,(float *)y,{batch,n},{1,n}));
         ++matmuls[id]; return;
     }
+    if (type == 1) {
+        if (!fn.vendor) { fn.vendor = xdnn::create_context(); require(fn.vendor); fn.vendor->set_ncluster(4); }
+        if (!fn.input_max) { fn.input_max = allocate(id, 1024); require(fn.input_max); }
+        const size_t x_elems = (size_t)batch * (size_t)k;
+        const size_t x_bytes = aligned(x_elems * sizeof(float16));
+        if (fn.quant_size < x_bytes) { release(id, fn.quant, fn.quant_size); fn.quant = allocate(id, x_bytes); fn.quant_size = x_bytes; }
+        require(fn.quant);
+        const int n_tile = (n > 32768) ? 32768 : n;
+        const size_t y_tile_elems = (n > 32768) ? (size_t)n_tile : (size_t)batch * (size_t)n;
+        const size_t y_bytes = aligned(y_tile_elems * sizeof(float16));
+        if (fn.correction_size < y_bytes) { release(id, fn.correction, fn.correction_size); fn.correction = allocate(id, y_bytes); fn.correction_size = y_bytes; }
+        require(fn.correction);
+        auto * x_f16 = (float16 *)fn.quant;
+        auto * y_f16 = (float16 *)fn.correction;
+        auto * x_max = (float *)fn.input_max;
+        auto * w_max = (float *)((char *)fn.input_max + 256);
+        const auto * w_f16 = (const float16 *)w;
+        m1_note_sdnn_clobber(id);
+        check(xdnn::cast<float, float16>(fn.vendor, (const float *)x, x_f16, (int)x_elems));
+        if (n <= 32768) {
+            check(xdnn::findmax<float16>(fn.vendor, x_f16, x_max, (int)x_elems));
+            check(xdnn::findmax<float16>(fn.vendor, w_f16, w_max, (int)((size_t)n * (size_t)k)));
+            check(xdnn::fc<float16, float16, float16, int16_t>(
+                fn.vendor, x_f16, w_f16, y_f16, batch, n, k, false, true, x_max, w_max, nullptr));
+            check(xdnn::cast<float16, float>(fn.vendor, y_f16, (float *)y, (int)((size_t)batch * (size_t)n)));
+        } else {
+            for (int n0 = 0; n0 < n; n0 += n_tile) {
+                const int nc = std::min(n_tile, n - n0);
+                const float16 * w_slice = w_f16 + (size_t)n0 * (size_t)k;
+                check(xdnn::findmax<float16>(fn.vendor, w_slice, w_max, (int)((size_t)nc * (size_t)k)));
+                for (int b0 = 0; b0 < batch; ++b0) {
+                    const float16 * x_row = x_f16 + (size_t)b0 * (size_t)k;
+                    check(xdnn::findmax<float16>(fn.vendor, x_row, x_max, k));
+                    check(xdnn::fc<float16, float16, float16, int16_t>(
+                        fn.vendor, x_row, w_slice, y_f16, 1, nc, k, false, true, x_max, w_max, nullptr));
+                    check(xdnn::cast<float16, float>(fn.vendor, y_f16, (float *)y + (size_t)b0 * (size_t)n + (size_t)n0, nc));
+                }
+            }
+        }
+        ++matmuls[id]; return;
+    }
     load_kernel(fn, "kunlun-matvec", id);
     size_t offset = 0;
     for (const void * arg : { (const void *)&y, (const void *)&w, (const void *)&x }) { check(xpu_launch_argument_set(arg, 8, offset)); offset += 8; }
