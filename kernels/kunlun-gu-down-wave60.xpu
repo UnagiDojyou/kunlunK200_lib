@@ -31,6 +31,15 @@ static __device__ __attribute__((noinline)) void bar4_sync(_global_ptr_ int32_t 
     } while (all_b[0] < target || all_b[16] < target || all_b[32] < target || all_b[48] < target);
 }
 
+#ifdef KUNLUN_SPLIT_GU4
+static inline __device__ void shuffle_pair(int my, int slot, int chunk) {
+    const int src = (slot & 3) * 32768;
+    const int dst = (slot & 15) * 2048;
+    ds_shuffle_batch(&((v32i8 *)0)[dst][my], (int8_t *)src, chunk, DS_L1W);
+    ds_shuffle_batch(&((v32i8 *)0)[dst + chunk][my], (int8_t *)(src + 16 * chunk), chunk, DS_L1W);
+}
+#endif
+
 static __device__ __attribute__((noinline)) float run_ffn_rms_overlap(
     int cid, int cl,
     _global_ptr_ float *res_out, _global_ptr_ const float *partial, _global_ptr_ const float *peer,
@@ -65,8 +74,10 @@ static __device__ __attribute__((noinline)) float run_ffn_rms_overlap(
         xfence_lock(DMAIN_1);
         dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(norm_w), 0.f);
         dma_i((float *)0, lowptr(norm_w), 16384);
+#ifndef KUNLUN_SPLIT_GU4
         dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(i16_ident), 0.f);
         dma_i((int8_t *)aux_off, lowptr(i16_ident), 1024);
+#endif
         xfence_unlock(DMAIN_1);
     } else if (cid == 7) {
         __local__ __attribute__((aligned(64))) int32_t initv[16], init2[16], z[16];
@@ -139,9 +150,11 @@ static __device__ __attribute__((noinline)) float run_ffn_rms_overlap(
             rdy[0] = 0; while (rdy[0] == 0) sm2lm_off(704u, rdy, 32);
         } else {
             ds_shuffle_coa(256, &((v16f32 *)0)[512][0], (float *)0, DS_L1E);
+#ifndef KUNLUN_SPLIT_GU4
             ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(32);
             ds_shuffle_batch(&((v32i8 *)0)[kb * 32][0], (int8_t *)aux_off, 32, DS_L1D);
             ds_shuffle_batch(&((v32i8 *)0)[kb * 32 + 32][0], (int8_t *)(aux_off + 512), 32, DS_L1D);
+#endif
             xfence(); rdy[0] = 1; lm2sm_off(rdy, 576u, 32);
             rdy[0] = 0; while (rdy[0] == 0) sm2lm_off(512u, rdy, 32);
             if (peer != nullptr) {
@@ -150,14 +163,22 @@ static __device__ __attribute__((noinline)) float run_ffn_rms_overlap(
                 xfence(); rdy[0] = 1; lm2sm_off(rdy, 640u, 32);
             }
         }
+#ifdef KUNLUN_SPLIT_GU4
+        ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(1024); ds_cfg_output_bank(NBANKS);
+#else
         ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+#endif
         #pragma clang loop unroll(disable)
         for (int ns = 0; ns < 3; ++ns) {
+#ifdef KUNLUN_SPLIT_GU4
+            shuffle_pair(my, ns, 1024);
+#else
             const int l2_off = ns * 32768, l1_base = ns * 2048;
             ds_shuffle_cfg_blkx(60 * 16);
             ds_shuffle_batch(&((v32i8 *)0)[l1_base + my * 960][0], (int8_t *)l2_off, 60 * 16, DS_L1W);
             ds_shuffle_cfg_blkx(2 * 32);
             ds_shuffle_batch(&((v32i8 *)0)[l1_base + 1920 + my * 64][0], (int8_t *)(l2_off + 60 * 512), 2 * 32, DS_L1W);
+#endif
         }
         xfence_unlock(dev);
     } else if (cid == 5) {
@@ -262,14 +283,29 @@ static __device__ __attribute__((noinline)) void shared_dma(
     }
 
     int em = 0, ew = first;
+#ifdef KUNLUN_SPLIT_DOWN4
+    auto enq_slot = [&](int ns) __attribute__((always_inline)) {
+#else
     auto enq_slot = [&](int ns) __attribute__((noinline)) {
+#endif
         int rem = total_blks - ew * 60;
         int cnt = (rem > 60) ? 60 : rem;
         int n_sgrp = (cnt + 31) >> 5;
         _global_ptr_ const int8_t *wbase = (em == 0) ? w0 : w1;
+#ifdef KUNLUN_SPLIT_DOWN4
+        const int stride = nmat == 2 ? 32768 : 29696;
+        auto slot = gptr_i8(wbase, ((long long)ew * 8LL + (long long)(cl * 2 + port)) * stride);
+        dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(slot), 0.0f);
+        dma_i((int8_t *)((ns & 3) * 32768), lowptr(slot), stride);
+#else
         auto slot = gptr_i8(wbase, ((long long)ew * 8LL + (long long)(cl * 2 + port)) * 32768LL);
         dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(slot), 0.0f);
+#ifdef KUNLUN_SPLIT_GU4
+        dma_i((int8_t *)((ns & 3) * 32768), lowptr(slot), nmat == 2 ? 32768 : cnt * 512 + n_sgrp * 1024);
+#else
         dma_i((int8_t *)((ns & 3) * 32768), lowptr(slot), cnt * 512 + n_sgrp * 1024);
+#endif
+#endif
         auto tp = gptr_cf32(tags, (long long)(base_tag + (ns - 3) + 1) * 16LL);
         dma_cfg(DMA_FP32 | dst_sram, DMA_FP32 | DMA_GM | highptr(tp), 0.0f);
         dma_findmax(lowptr(tp), 16);
@@ -312,14 +348,23 @@ static __device__ __attribute__((noinline)) void shared_dma(
             dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(sp), 0.f);
             dma_i((float *)98304, lowptr(sp), next_tiles * 256);
         } else {
+#ifndef KUNLUN_SPLIT_DOWN4
             dma_cfg(DMA_L2_1 | DMA_INT8, DMA_GM | DMA_INT8 | highptr(i16_ident), 0.f);
             dma_i((int8_t *)98304, lowptr(i16_ident), 1024);
+#endif
         }
         #pragma clang loop unroll(disable)
         for (int ns = 0; ns < 3; ++ns) {
+#ifdef KUNLUN_SPLIT_DOWN4
+            const int bytes = 29696;
+            auto slot = gptr_i8(next_w, ((long long)ns * 8LL + (long long)(cl * 2 + port)) * bytes);
+            dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(slot), 0.f);
+            dma_i((int8_t *)(ns * 32768), lowptr(slot), bytes);
+#else
             auto slot = gptr_i8(next_w, ((long long)ns * 8LL + (long long)(cl * 2 + port)) * 32768LL);
             dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(slot), 0.f);
             dma_i((int8_t *)(ns * 32768), lowptr(slot), 32768);
+#endif
         }
         xfence();
         dm_v[0] = 2; lm2sm_off(dm_v, (cid == 0) ? 704u : 512u, 32);
@@ -354,16 +399,38 @@ static __device__ __attribute__((noinline)) void shared_ds(
     lm2sm_off(ds_v, ds_off, 32);
 
     ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+#ifdef KUNLUN_SPLIT_GU4
+    if (nmat == 2) {
+        ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(1024);
+    }
+#ifdef KUNLUN_SPLIT_DOWN4
+    else {
+        ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(928);
+    }
+#endif
+#endif
     int dm_seen = 2, mac_seen = -1, w = 3;
     for (int s = 3; s < total_steps; ++s) {
         while (dm_seen < s) { sm2lm_off(dm_off, dm_v, 32); dm_seen = dm_v[0]; }
         while (s >= 16 && mac_seen < s - 16) { sm2lm_off(256u, mac_v, 32); mac_seen = mac_v[0]; }
         const int rem = total_blks - w * 60, cnt = (rem > 60) ? 60 : rem, n_sgrp = (cnt + 31) >> 5;
         const int l2_off = (s & 3) * 32768, l1_base = (s & 15) * 2048;
-        ds_shuffle_cfg_blkx(cnt * 16);
-        ds_shuffle_batch(&((v32i8 *)0)[l1_base + my * 960][0], (int8_t *)l2_off, cnt * 16, DS_L1W);
-        ds_shuffle_cfg_blkx(n_sgrp * 32);
-        ds_shuffle_batch(&((v32i8 *)0)[l1_base + 1920 + my * 64][0], (int8_t *)(l2_off + cnt * 512), n_sgrp * 32, DS_L1W);
+#if defined(KUNLUN_SPLIT_DOWN4)
+        shuffle_pair(my, s, nmat == 2 ? 1024 : 928);
+#else
+#ifdef KUNLUN_SPLIT_GU4
+        if (nmat == 2) {
+            shuffle_pair(my, s, 1024);
+        } else {
+#endif
+            ds_shuffle_cfg_blkx(cnt * 16);
+            ds_shuffle_batch(&((v32i8 *)0)[l1_base + my * 960][0], (int8_t *)l2_off, cnt * 16, DS_L1W);
+            ds_shuffle_cfg_blkx(n_sgrp * 32);
+            ds_shuffle_batch(&((v32i8 *)0)[l1_base + 1920 + my * 64][0], (int8_t *)(l2_off + cnt * 512), n_sgrp * 32, DS_L1W);
+#ifdef KUNLUN_SPLIT_GU4
+        }
+#endif
+#endif
         xfence();
         ds_v[0] = s; lm2sm_off(ds_v, ds_off, 32);
         if (++w == wpm_eff) w = 0;
@@ -378,21 +445,84 @@ static __device__ __attribute__((noinline)) void shared_ds(
             ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
             ds_shuffle_coa(next_tiles * 4, &((v16f32 *)0)[2944][0], (float *)98304, DS_L1E);
         } else {
+#ifndef KUNLUN_SPLIT_DOWN4
             ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(32); ds_cfg_output_bank(NBANKS);
             ds_shuffle_batch(&((v32i8 *)0)[next_kb * 32][0], (int8_t *)98304, 32, DS_L1D);
             ds_shuffle_batch(&((v32i8 *)0)[next_kb * 32 + 32][0], (int8_t *)(98304 + 512), 32, DS_L1D);
+#endif
         }
+#ifdef KUNLUN_SPLIT_DOWN4
+        ds_shuffle_cfg_datatype(DS_INT8); ds_shuffle_cfg_blkx(928); ds_cfg_output_bank(NBANKS);
+#else
         ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(NBANKS);
+#endif
         #pragma clang loop unroll(disable)
         for (int ns = 0; ns < 3; ++ns) {
+#ifdef KUNLUN_SPLIT_DOWN4
+            shuffle_pair(my, ns, 928);
+#else
             ds_shuffle_cfg_blkx(60 * 16);
             ds_shuffle_batch(&((v32i8 *)0)[ns * 2048 + my * 960][0], (int8_t *)(ns * 32768), 60 * 16, DS_L1W);
             ds_shuffle_cfg_blkx(2 * 32);
             ds_shuffle_batch(&((v32i8 *)0)[ns * 2048 + 1920 + my * 64][0], (int8_t *)(ns * 32768 + 60 * 512), 2 * 32, DS_L1W);
+#endif
         }
     }
     xfence_unlock(dev);
 }
+
+#ifdef KUNLUN_SPLIT_GU4
+// Each cluster processes 44 pairs per projection. The 128 padded outputs
+// on the last cluster are excluded from the global activation scale.
+template<bool down>
+static __device__ __attribute__((noinline)) void split_pp4_mac() {
+    __local__ __attribute__((aligned(64))) int32_t fbuf[48], mac_v[16];
+    xfence_lock(MAC);
+    mm_cfg_stride(1);
+    mm_cfg_dequant_scale(1.f);
+    int seen = -1;
+    const int steps = down ? 48 : 88;
+    for (int s = 0; s < steps; ++s) {
+        while (seen < s) {
+            sm2lm_off(64u, fbuf, 160);
+            seen = fbuf[0] < fbuf[32] ? fbuf[0] : fbuf[32];
+        }
+        v32i8 *w = &((v32i8 *)0)[(s & 15) * 2048];
+        v32i8 *x = (v32i8 *)0;
+        if (!down) {
+            v16f32 *out = &((v16f32 *)0)[s * 2];
+            mm_cfg_basic_int8(2048, 1, 1);
+            mm_int4(out, x, w, MAC_INT8_D8W4);
+            mm_acc_int4(out, x + 2048, w + 1024, MAC_INT8_D8W4);
+        } else {
+            // Three pairs span two rows of three tiles each. The last
+            // tile contains 1792 live columns and 64 columns of padding.
+            v16f32 *out = &((v16f32 *)0)[(s / 3) * 4];
+            if (s % 3 == 0) {
+                mm_cfg_basic_int8(1856, 1, 1);
+                mm_int4(out, x, w, MAC_INT8_D8W4);
+                mm_acc_int4(out, x + 1856, w + 928, MAC_INT8_D8W4);
+            } else if (s % 3 == 1) {
+                mm_cfg_basic_int8(1792, 1, 1);
+                mm_acc_int4(out, x + 3712, w, MAC_INT8_D8W4);
+                mm_cfg_basic_int8(1856, 1, 1);
+                mm_int4(out + 2, x, w + 928, MAC_INT8_D8W4);
+            } else {
+                mm_cfg_basic_int8(1856, 1, 1);
+                mm_acc_int4(out + 2, x + 1856, w, MAC_INT8_D8W4);
+                mm_cfg_basic_int8(1792, 1, 1);
+                mm_acc_int4(out + 2, x + 3712, w + 928, MAC_INT8_D8W4);
+            }
+        }
+        if ((s & 3) == 3) {
+            xfence();
+            mac_v[0] = s;
+            lm2sm_off(mac_v, 256u, 32);
+        }
+    }
+    xfence_unlock(MAC);
+}
+#endif
 
 static __device__ __attribute__((noinline)) void shared_mac(int my_tiles, int kb, int wpm_eff, int nmat)
 {
@@ -468,6 +598,37 @@ static __device__ __attribute__((noinline)) float run_gu_ew(
     v16f32 *acc = &((v16f32 *)0)[2656], *tmpv = &((v16f32 *)0)[2660], *sigv = &((v16f32 *)0)[2664];
     int mac_seen = -1, phase = 0, w = 0, lt = 0, kb0 = 0, l1e_slot = 0, ewf_cnt = 0;
     float cl_max = 0.f;
+#ifdef KUNLUN_SPLIT_GU4
+    // Compute SiLU while the MAC is still consuming Up weights.
+    do { sm2lm_off(256u, fbuf, 32); } while (fbuf[0] < 43);
+    v16f32 *g = (v16f32 *)0, *u = &((v16f32 *)0)[88];
+    ew_cfg_stream_size(88);
+    ew_cfg_coeff_scalar(0.f, 0.f, lm_as0);
+    ew_dsmul(g, g, &((v16f32 *)0)[2768], EW_L1E);
+    xfence();
+    ew_cfg_coeff_scalar(1.f, 0.f, 0.f);
+    ew_cfg_activation_type(EW_SIGMOID);
+    ew_dsmadd(scratch_all, g, g, EW_L1E);
+    xfence();
+    ew_cfg_activation_type(EW_NOACT);
+    ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+    ew_dsmul(g, g, scratch_all, EW_L1E);
+    xfence();
+    do { sm2lm_off(256u, fbuf, 32); } while (fbuf[0] < 87);
+    ew_cfg_coeff_scalar(0.f, 0.f, lm_as0);
+    ew_dsmul(u, u, &((v16f32 *)0)[2768 + 88], EW_L1E);
+    xfence();
+    ew_cfg_coeff_scalar(0.f, 0.f, 1.f);
+#ifdef KUNLUN_SPLIT_DOWN4
+    // Reduce only live outputs while writing the SwiGLU result to L2E.
+    ew_cfg_stream_size(real_tiles * 4);
+    ew_cfg_findmax(1, 0.f);
+    ew_dsmul((v16f32 *)0, g, u, EW_L2E);
+#else
+    ew_dsmul(scratch_all, g, u, EW_L1E);
+    xfence();
+#endif
+#else
     for (int s = 0; s < total_steps; ++s) {
         const int rem = total_blks - w * 60, cnt = (rem > 60) ? 60 : rem;
         const int cA = (kb - kb0 < cnt) ? (kb - kb0) : cnt, cB = cnt - cA;
@@ -527,9 +688,12 @@ static __device__ __attribute__((noinline)) float run_gu_ew(
         if (++w == wpm_eff) { w = 0; ++phase; lt = 0; kb0 = 0; }
         else { kb0 += cnt; if (kb0 >= kb) { kb0 -= kb; ++lt; } }
     }
+#endif
+#ifndef KUNLUN_SPLIT_DOWN4
     ew_cfg_coeff_scalar(1.f, 0.f, 0.f); ew_cfg_stream_size(real_tiles * 4);
     ew_cfg_findmax(1, 0.f);
     ew_dsmadd(&((v16f32 *)0)[0], scratch_all, scratch_all, EW_L2E);
+#endif
     xfence();
     ew_ldmax(cl_max);
     ew_cfg_findmax(0, 0.f);
@@ -646,7 +810,11 @@ __global__ void kunlun_gu_down_wave60(_global_ptr_ const GuDownWave60Cfg *cfg_gm
     int real_tiles_gu = total_real_tiles - cl * my_tiles_gu;
     if (real_tiles_gu > my_tiles_gu) real_tiles_gu = my_tiles_gu;
     if (real_tiles_gu < 1) real_tiles_gu = 1;
+#ifdef KUNLUN_SPLIT_GU4
+    const int wpm_eff_gu = 44;
+#else
     const int wpm_eff_gu = (real_tiles_gu * kb_gu + 59) / 60;
+#endif
     const int half_b_gu = (kb_gu + 1) / 2;
 
     _global_ptr_ const float *sig_ktbl = (_global_ptr_ const float *)cfg.sig_ktbl;
@@ -697,7 +865,11 @@ __global__ void kunlun_gu_down_wave60(_global_ptr_ const GuDownWave60Cfg *cfg_gm
     sync();
 
     const int my_tiles_dn = (cfg.n_down / 64) / 4, kb_dn = cfg.k_down / 32;
+#ifdef KUNLUN_SPLIT_DOWN4
+    const int wpm_dn = 48;
+#else
     const int wpm_dn = (my_tiles_dn * kb_dn + 59) / 60;
+#endif
     const int half_b_dn = (kb_dn + 1) / 2;
     _global_ptr_ int8_t *aq_tmp = (_global_ptr_ int8_t *)cfg.act_q_tmp;
     _global_ptr_ float *down_out = (_global_ptr_ float *)cfg.down_out;
@@ -707,7 +879,11 @@ __global__ void kunlun_gu_down_wave60(_global_ptr_ const GuDownWave60Cfg *cfg_gm
     float down_sc = 1.0f;
     if      (cid <= 1)             shared_dma(cid, wg, wu, tags, my_tiles_gu, kb_gu, wpm_eff_gu, 2, cl, wd, ws_down, i16_ident, my_tiles_dn);
     else if (cid == 3 || cid == 4) shared_ds(cid, my_tiles_gu, kb_gu, wpm_eff_gu, 2, my_tiles_dn, kb_dn);
+#ifdef KUNLUN_SPLIT_GU4
+    else if (cid == 2)             split_pp4_mac<false>();
+#else
     else if (cid == 2)             shared_mac(my_tiles_gu, kb_gu, wpm_eff_gu, 2);
+#endif
     else if (cid == 5)  down_sc = run_gu_ew(aq_tmp, bar_gm, rms_sc, my_tiles_gu, real_tiles_gu, kb_gu, wpm_eff_gu, cl);
     sync();
 
@@ -730,8 +906,48 @@ __global__ void kunlun_gu_down_wave60(_global_ptr_ const GuDownWave60Cfg *cfg_gm
 
     if      (cid <= 1)             shared_dma(cid, wd, wd, tags, my_tiles_dn, kb_dn, wpm_dn, 1, cl, nullptr, nullptr, nullptr, 0);
     else if (cid == 3 || cid == 4) shared_ds(cid, my_tiles_dn, kb_dn, wpm_dn, 1, 0, 0);
+#ifdef KUNLUN_SPLIT_DOWN4
+    else if (cid == 2) split_pp4_mac<true>();
+    else if (cid == 5) {
+        __local__ __attribute__((aligned(64))) int32_t done[16];
+        // Twelve tile pairs produce 256 contiguous output channels.
+        xfence_lock(EW);
+        ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f);
+        ew_cfg_col_size(NBANKS); ew_cfg_stream_size(16);
+        ew_cfg_coeff_scalar(0.f, 0.f, down_sc);
+        #pragma clang loop unroll(disable)
+        for (int i = 0; i < 4; ++i) {
+            do { sm2lm_off(256u, done, 32); } while (done[0] < i * 12 + 11);
+            v16f32 *x = &((v16f32 *)0)[i * 16];
+            ew_dsmul(x, x, &((v16f32 *)0)[2944 + i * 16], EW_L2E);
+            xfence();
+            done[0] = i;
+            lm2sm_off(done, 320u, 32);
+        }
+        xfence_unlock(EW);
+    } else if (cid == 6) {
+        __local__ __attribute__((aligned(64))) int32_t done[16];
+        #pragma clang loop unroll(disable)
+        for (int i = 0; i < 4; ++i) {
+            do { sm2lm_off(320u, done, 32); } while (done[0] < i);
+            xfence_lock(RS); rs_row_cfg_stride(1, 1); rs_row_cfg_loop(16);
+            rs_row_batch(&((v16f32 *)0)[i * 16][0], &((v16f32 *)0)[i * 16][0], NBANKS);
+            xfence_unlock(RS);
+            auto yp = gptr_f32(down_out, (long long)cl * 1024 + i * 256);
+            xfence_lock(DMAOUT);
+            dma_cfg(DMA_GM | DMA_FP32 | highptr(yp), DMA_L2R | DMA_FP32, 0.f);
+            dma_o(lowptr(yp), (v16f32 *)(i * 1024), 1024);
+            xfence_unlock(DMAOUT);
+        }
+        if (cl == 0 && out_seq != 0u) {
+            done[0] = out_seq;
+            LM2GM(done, (_global_ptr_ int32_t *)(down_out + 4096), 64);
+        }
+    }
+#else
     else if (cid == 2)             shared_mac(my_tiles_dn, kb_dn, wpm_dn, 1);
     else if (cid == 5)             run_down_ew(down_sc, my_tiles_dn, kb_dn);
     else if (cid == 6)             run_down_out(down_out, my_tiles_dn, kb_dn, cl, out_seq);
+#endif
     sync();
 }

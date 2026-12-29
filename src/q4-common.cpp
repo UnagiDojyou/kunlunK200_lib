@@ -1,6 +1,28 @@
 #include "q4-internal.h"
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
+
 namespace kunlun {
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+// Vectorize over candidates, keeping the original sum order within each row.
+__attribute__((target("avx2")))
+static void pp4_candidate_errors(const float * row, int k, int step, const float * scales, float * errors) {
+    const auto sc = _mm256_loadu_ps(scales);
+    const auto inv = _mm256_div_ps(_mm256_set1_ps(1.f), sc);
+    auto err = _mm256_setzero_ps();
+    for (int i = 0; i < k; i += step) {
+        const auto v = _mm256_set1_ps(row[i]);
+        auto q = _mm256_floor_ps(_mm256_add_ps(_mm256_mul_ps(v, inv), _mm256_set1_ps(.5f)));
+        q = _mm256_min_ps(_mm256_set1_ps(7.f), _mm256_max_ps(_mm256_set1_ps(-8.f), q));
+        const auto diff = _mm256_sub_ps(_mm256_mul_ps(q, sc), v);
+        err = _mm256_add_ps(err, _mm256_mul_ps(diff, diff));
+    }
+    _mm256_storeu_ps(errors, err);
+}
+#endif
 
 // Private implementation shares the existing Program, allocation and L3 runtime.
 
@@ -29,10 +51,10 @@ static bool pp_w8_shape(int k, int n) {
     return (k == 4096 && (n == 4096 || n == 11008)) || (k == 11008 && n == 4096);
 }
 static int pp_w8_k_tile_for(int k) {
-    return (k == 11008) ? 1856 : 2048;
+    return (k == 11008 || k == 5504) ? 1856 : 2048;
 }
 static int pp_w8_k_pad_for(int k) {
-    return (k == 11008) ? 11136 : k;
+    return k == 11008 ? 11136 : k == 5504 ? 5568 : k;
 }
 // Only canonical 7B FFN projections participate. Model-wide validation belongs
 // to the loader; unnamed or unrelated weights never acquire a W4 layout.
@@ -43,16 +65,16 @@ static bool pp_w4_eligible(const WeightConfig & c, int k, int n, const char * na
     int layer = *p++ - '0';
     if (*p >= '0' && *p <= '9') layer = layer * 10 + (*p++ - '0');
     if (layer < 2 || layer > 28) return false;
-    if (k == 4096 && n == 11008)
+    if (k == 4096 && (n == 11008 || n == 5504))
         return !std::strcmp(p, ".ffn_gate.weight") || !std::strcmp(p, ".ffn_up.weight");
-    return c.profile == WeightProfile::gud && k == 11008 && n == 4096 &&
+    return c.profile == WeightProfile::gud && (k == 11008 || k == 5504) && n == 4096 &&
            !std::strcmp(p, ".ffn_down.weight");
 }
 static size_t pp_w8_bytes(int k, int n) {
     return (size_t)n * (size_t)pp_w8_k_pad_for(k);
 }
 static size_t pp_w4_bytes(int k, int n) {
-    return (size_t)n * (size_t)(pp_w8_k_pad_for(k) / 2);
+    return (size_t)(n == 5504 ? 5632 : n) * (size_t)(pp_w8_k_pad_for(k) / 2);
 }
 void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Weight::Impl & w, const void * input, int m, InputType type);
 
@@ -68,6 +90,12 @@ Q4Plan::Q4Plan(const WeightConfig & c, int k, int n, const char * name)
     if (!common_q4_supported(k,n)) throw std::invalid_argument("Unsupported Kunlun Q4 shape");
     if (pp_w4_eligible(c, k, n, name)) {
         layout_ = Q4Layout::pp4;
+        if (k == 5504 || n == 5504) {
+            if (!v7_wave60_eligible(c, k, n)) throw std::invalid_argument("Split PP4 requires Wave60");
+            split_pp4_ = true;
+            size_ = std::max(v7_wave60_bytes(k,n), common_q4::describe(k,n,common_q4::Layout::Micro32Bank,common_q4::ScaleOrder::KMajor).payload_bytes);
+            return;
+        }
         allow_w8_ = c.allow_w8_fallback;
         // An explicitly enabled fallback must fit before the first upload.
         size_ = allow_w8_ ? pp_w8_bytes(k,n) : pp_w4_bytes(k,n);
@@ -153,10 +181,16 @@ CommonQ4Weight::CommonQ4Weight(int id, const Q4Plan & plan, void * storage, size
     }
     w->storage = storage;
     // Reserve all upload side buffers while GGML can still fail model allocation.
-    const auto layout = plan.requested();
+    const auto layout = plan.split_pp4_ ? Q4Layout::wave60 : plan.requested();
+    if (plan.split_pp4_) {
+        Q4Plan packed = plan;
+        packed.split_pp4_ = false;
+        packed.size_ = pp_w4_bytes(k,n);
+        w->split_pp4.reset(new CommonQ4Weight(id, packed));
+    }
     if (plan.w8_pp_ || layout == Q4Layout::wave60 || layout == Q4Layout::wave102 ||
         layout == Q4Layout::pp4 || layout == Q4Layout::pp8)
-        w->w8_scales.reset(new Buffer(id, aligned(size_t(n) * sizeof(float))));
+        w->w8_scales.reset(new Buffer(id, aligned(size_t(layout == Q4Layout::pp4 && n == 5504 ? 5632 : n) * sizeof(float))));
     if (layout == Q4Layout::wave60)
         w->v7_ws_cl.reset(new Buffer(id, aligned(size_t((n+255)/256) * 256 * sizeof(float))));
     if (layout == Q4Layout::micro32 && plan.w8_pp_)
@@ -166,7 +200,7 @@ CommonQ4Weight::CommonQ4Weight(int id, const Q4Plan & plan, void * storage, size
 
 Q4Layout CommonQ4Weight::effective() const {
     if (!impl_->ready) return Q4Layout::pending;
-    if (impl_->pp_w4_ready) return Q4Layout::pp4;
+    if (impl_->pp_w4_ready || split_pp4()) return Q4Layout::pp4;
     if (impl_->pp_w8_ready) return Q4Layout::pp8;
     if (impl_->v7_wave60) return Q4Layout::wave60;
     if (impl_->v7_wave102) return Q4Layout::wave102;
@@ -189,6 +223,9 @@ const void * CommonQ4Weight::w8_scales_data() const {
     return (impl_ && impl_->ready && (impl_->v7_scales_prescaled || impl_->pp_w8_ready) && impl_->w8_scales) ? impl_->w8_scales->data() : nullptr;
 }
 bool CommonQ4Weight::pp_w8_ready() const { return impl_ && impl_->ready && impl_->pp_w8_ready; }
+const CommonQ4Weight * CommonQ4Weight::split_pp4() const {
+    return impl_ && impl_->ready ? impl_->split_pp4.get() : nullptr;
+}
 bool CommonQ4Weight::pp_w4_ready() const { return impl_ && impl_->ready && impl_->pp_w4_ready; }
 const void * CommonQ4Weight::pp_weight_data() const {
     if (!impl_ || !impl_->ready) return nullptr;
@@ -322,6 +359,10 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
     s.pp_w8_ready = false; s.pp_w4_ready = false; s.pp_w8_neox = false; s.pp_w8_k_tile = 0; s.pp_w8_k_pad = 0;
     s.ready = false;
     auto layout = s.plan.requested();
+    if (s.split_pp4) {
+        s.split_pp4->upload(raw, bytes);
+        layout = Q4Layout::wave60;
+    }
     if (layout == Q4Layout::pp4) {
         const int K = a.k, N = a.n;
         const int kb = K / 32;
@@ -329,13 +370,14 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
         const int k_pad = pp_w8_k_pad_for(K);
         const int w_k_bytes = k_tile / 2;
         const int n_k = k_pad / k_tile;
-        const int N_cl = N / 4;
+        const int N_pad = N == 5504 ? 5632 : N;
+        const int N_cl = N_pad / 4;
         const size_t total_w4 = pp_w4_bytes(K, N);
         if (total_w4 > a.payload_bytes) throw std::runtime_error("Insufficient PP W4 capacity");
         const auto * src_raw = (const unsigned char *)raw;
         const bool do_neox = neox_rope_perm && (K == 4096) && (N == 4096);
         std::vector<int8_t> packed(total_w4, 0);
-        std::vector<float> ws(N, 0.0f);
+        std::vector<float> ws(N_pad, 0.0f);
         const int n_thr = std::max(1, std::min(6, (int)std::thread::hardware_concurrency()));
         std::vector<double> thr_err(n_thr, 0.0), thr_sum2(n_thr, 0.0);
         auto run_range = [&](int ti, int r0, int r1) {
@@ -385,7 +427,19 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
                         }
                         return err;
                     };
-                    float cands[10];
+                    float cands[16], errors[16];
+                    auto evaluate = [&](int count, int step) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        if (__builtin_cpu_supports("avx2")) {
+                            std::fill(cands + count, cands + 16, 1.f);
+                            for (int i = 0; i < count; i += 8) {
+                                pp4_candidate_errors(row_f.data(), K, step, cands + i, errors + i);
+                            }
+                            return;
+                        }
+#endif
+                        for (int i = 0; i < count; ++i) errors[i] = eval_scale(cands[i], step);
+                    };
                     int nc = 0;
                     for (int gi = 0; gi < 7; ++gi) {
                         float a_c = kCoarseRms[gi] * rms;
@@ -394,21 +448,25 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
                     for (int gi = 0; gi < 3; ++gi) {
                         cands[nc++] = (kCoarseMax[gi] * rmax) / 7.5f;
                     }
+                    evaluate(nc, 2);
                     float best_err_f = 1e30f;
                     for (int ci = 0; ci < nc; ++ci) {
                         const float sc = cands[ci];
                         if (sc <= 0.0f) continue;
-                        float err = eval_scale(sc, 2);
+                        float err = errors[ci];
                         if (err < best_err_f) { best_err_f = err; best_scale = sc; }
                     }
                     // Full-row baseline + local refinement around the coarse winner
                     if (best_scale > 0.0f) {
                         const float base_sc = best_scale;
-                        best_err_f = eval_scale(base_sc, 1);
+                        cands[0] = base_sc;
+                        for (int ri = 0; ri < 4; ++ri) cands[1 + ri] = base_sc * kRefineMul[ri];
+                        evaluate(5, 1);
+                        best_err_f = errors[0];
                         for (int ri = 0; ri < 4; ++ri) {
-                            const float sc = base_sc * kRefineMul[ri];
+                            const float sc = cands[1 + ri];
                             if (sc <= 0.0f) continue;
-                            float err = eval_scale(sc, 1);
+                            float err = errors[1 + ri];
                             if (err < best_err_f) { best_err_f = err; best_scale = sc; }
                         }
                     }
@@ -486,7 +544,7 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
             auto mid = std::chrono::steady_clock::now();
             select(a.device);
             check(xpu_memcpy(s.storage, packed.data(), total_w4, XPU_HOST_TO_DEVICE));
-            check(xpu_memcpy(s.w8_scales->data(), ws.data(), (size_t)N * sizeof(float), XPU_HOST_TO_DEVICE));
+            check(xpu_memcpy(s.w8_scales->data(), ws.data(), (size_t)N_pad * sizeof(float), XPU_HOST_TO_DEVICE));
             check(xpu_wait());
             auto end = std::chrono::steady_clock::now();
             s.pp_w8_ready = true;

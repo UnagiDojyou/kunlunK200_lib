@@ -15,7 +15,7 @@ struct __attribute__((visibility("hidden"))) TPV7Prefill::Impl {
     static constexpr size_t scale_offset = buf_bytes - scale_page;
     static_assert(scale_offset >= aq_offset + aq_bytes && scale_page >= 512 * sizeof(float), "TP PP buffer too small");
     int id=-1;
-    Kernel::Impl gemm{}, gu{}, quant{}, dq{};
+    Kernel::Impl gemm{}, gu{}, gemm4{}, gu4{}, quant{}, dq{};
     std::unique_ptr<Buffer> buf, eye, tags, kt, bt, desc;
     XPUStream stream_cdnn=nullptr;
     Kernel::Impl k_dq_pair{};
@@ -52,6 +52,15 @@ struct __attribute__((visibility("hidden"))) TPV7Prefill::Impl {
     std::unique_ptr<Buffer> prefill_hbm;
     std::unique_ptr<Buffer> f_wqkv,f_wwo,f_wg,f_wu,f_wdn;
     std::unique_ptr<Buffer> f_res,f_local,f_peer,f_dn1,f_qhmd,f_khsd,f_vhtd,f_as,f_descs;
+    // Keep converted non-W4 matrices across prompts when capacity allows.
+    // Each allocation is local to one layer and owned by this workspace.
+    struct PackedLayer {
+        std::unique_ptr<Buffer> bytes;
+        size_t size = 0;
+        uint64_t gen[7]{};
+        void * address[7]{};
+    } packed[64];
+    bool resident = false;
     bool full_ready=false;
     std::vector<unsigned char> last_hdescs;
     struct HDescKey {
@@ -59,10 +68,10 @@ struct __attribute__((visibility("hidden"))) TPV7Prefill::Impl {
         int M = 0, n_layers = 0;
         unsigned flags = 0;
         float attn_scale = 0.f;
-        uint64_t sig[64 * 4]{};
+        uint64_t sig[64 * 8]{};
         bool operator==(const HDescKey & o) const {
             return workspace == o.workspace && M == o.M && n_layers == o.n_layers && flags == o.flags && attn_scale == o.attn_scale &&
-                   std::memcmp(sig, o.sig, (size_t)n_layers * 4 * sizeof(uint64_t)) == 0;
+                   std::memcmp(sig, o.sig, (size_t)n_layers * 8 * sizeof(uint64_t)) == 0;
         }
     };
     HDescKey last_hkey{};
@@ -132,13 +141,15 @@ struct __attribute__((visibility("hidden"))) TPV7Prefill::Impl {
         std::lock_guard<std::recursive_mutex> guard(mutex);
         select(id); check(xpu_wait());
         if(stream_cdnn){check(xpu_wait(stream_cdnn));check(xpu_stream_destroy(stream_cdnn));}
-        for(auto *k:{&k_dq_pair,&gemm,&gu,&quant,&dq,&fa,&rope,&convert,&ew_add}) if(k->code) xpu_free(k->code);
+        for(auto *k:{&k_dq_pair,&gemm,&gu,&gemm4,&gu4,&quant,&dq,&fa,&rope,&convert,&ew_add}) if(k->code) xpu_free(k->code);
     }
     void init(int d) {
         std::lock_guard<std::recursive_mutex> guard(mutex);
         select(d); id=d;
         load_kernel(gemm,"kunlun-w8-pp-gemm",d,true);
         load_kernel(gu,"kunlun-w8-pp-gu-swiglu",d,true);
+        load_kernel(gemm4,"kunlun-w4-pp-gemm",d,true);
+        load_kernel(gu4,"kunlun-w4-pp-gu-swiglu",d,true);
         load_kernel(quant,"kunlun-pp-rms-quant",d,true);
         load_kernel(dq,"kunlun-v7-wave60-dequant-ppw8",d,true);
         load_kernel(fa,"kunlun-pp-flash-attn",d,true);
@@ -421,13 +432,50 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
         key.M = M; key.n_layers = n_layers; key.flags = desc_flags; key.attn_scale = spec.attn_scale;
         for (int l = 0; l < n_layers; ++l) {
             const auto & L = spec.layers[d][l];
-            key.sig[l * 4 + 0] = (uint64_t)(uintptr_t)L.v_cache ^ ((uint64_t)(L.attn_only ? 1 : 0) << 62) ^ ((uint64_t)(L.swap_glu ? 1 : 0) << 61);
-            key.sig[l * 4 + 1] = L.wq ? L.wq->generation() : 0ULL;
-            key.sig[l * 4 + 2] = L.wk ? L.wk->generation() : 0ULL;
-            key.sig[l * 4 + 3] = (L.wwo ? L.wwo->generation() : 0ULL) ^ (L.wd ? (L.wd->generation() << 17) : 0ULL);
+            key.sig[l * 8] = (uintptr_t)L.v_cache ^ ((uint64_t)L.attn_only << 62) ^ ((uint64_t)L.swap_glu << 61);
+            int j = 1;
+            for (auto * w : {L.wq, L.wk, L.wv, L.wwo, L.wg, L.wu, L.wd}) {
+                key.sig[l * 8 + j++] = w ? w->generation() : 0;
+            }
         }
         if (s.has_hkey && s.last_hkey == key) continue;
+        if (kunlun::device_config().trace) {
+            int gu4 = 0, dn4 = 0;
+            for (int l = 0; l < n_layers; ++l) {
+                const auto & L = spec.layers[d][l];
+                gu4 += !L.attn_only && L.wg && L.wg->split_pp4();
+                dn4 += !L.attn_only && L.wd && L.wd->split_pp4();
+            }
+            std::fprintf(stderr, "KUNLUN TP prefill PD%d M=%d PP4 GU=%d Down=%d\n", d, M, gu4, dn4);
+        }
+        std::lock_guard<std::recursive_mutex> descriptor_lock(mutex);
         select(d);
+        s.resident = false;
+        for (int l = 0; l < n_layers; ++l) {
+            const auto & L = spec.layers[d][l];
+            if (!L.attn_only && L.wg && L.wg->split_pp4()) s.resident = true;
+        }
+        if (s.resident) {
+            try {
+                for (int l = 0; l < n_layers; ++l) {
+                    const auto & L = spec.layers[d][l];
+                    size_t bytes = 32ULL << 20;
+                    if (!L.attn_only && !L.wg->split_pp4()) bytes += 2ULL * 5632 * 4096;
+                    if (!L.attn_only && !L.wd->split_pp4()) bytes += 4096ULL * 5568;
+                    auto & entry = s.packed[l];
+                    if (entry.size < bytes) {
+                        entry.bytes.reset(new Buffer(d, bytes));
+                        entry.size = bytes;
+                        std::memset(entry.gen, 0, sizeof(entry.gen));
+                    }
+                }
+            } catch (const std::runtime_error & e) {
+                if (std::strcmp(e.what(), "Kunlun insufficient HBM")) throw;
+                for (auto & entry : s.packed) entry = {};
+                s.resident = false;
+            }
+            if (kunlun::device_config().trace) std::fprintf(stderr, "KUNLUN PP4 prefill PD%d cached=%d\n", d, int(s.resident));
+        }
         char * l3c = workspace[d];
         auto l3p = [&](size_t off) -> uint64_t { return (uint64_t)(uintptr_t)(l3c + off); };
         const uint64_t l3_xq8    = l3p(0);
@@ -462,11 +510,37 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
                     L.wq->v7_wave60() && L.wk->v7_wave60() && L.wv->v7_wave60() && L.wwo->v7_wave60());
             unsigned char * base = hdescs.data() + (size_t)l * 8 * 256;
 
+            auto & cache = s.packed[l];
+            size_t used = 0;
+            auto matrix = [&](int idx, const CommonQ4Weight * w, uint64_t fallback, bool neox = false) -> uint64_t {
+                if (!s.resident) return fallback;
+                const auto info = w->info();
+                const bool gu = info.n == 5504;
+                const int np = gu ? 5632 : info.n;
+                const int tile = info.k == 5504 ? 1856 : 2048;
+                const int pad = info.k == 5504 ? 5568 : info.k;
+                void * dst = (char *)cache.bytes->data() + used;
+                used += (size_t)np * pad;
+                require(used <= cache.size);
+                if (cache.gen[idx] != w->generation() || cache.address[idx] != dst) {
+                    const int nk = ((np / 64) << 16) | (info.k / 16) | int(gu);
+                    const int tk = (neox ? (int)(1u << 31) : 0) | ((tile / 32) << 16) | (pad / tile);
+                    const int wr = 0;
+                    native_launch(s.dq, {native_arg(dst), native_arg(w->data()), native_arg(s.eye->data()),
+                        native_arg(nk), native_arg(tk), native_arg(wr)}, 8);
+                    cache.gen[idx] = w->generation();
+                    cache.address[idx] = dst;
+                }
+                return (uintptr_t)dst;
+            };
+
             // 0: QKV GEMM (nmat=3)
             W8PPGemmDescHost qkv{};
             qkv.Y[0] = l3_q; qkv.Y[1] = l3_k; qkv.Y[2] = l3_v;
             qkv.X = l3_xq8; qkv.act_s = as_ptr; qkv.tags = (uint64_t)(uintptr_t)s.tags->data();
-            qkv.W[0] = wq_ptr; qkv.W[1] = wk_ptr; qkv.W[2] = wv_ptr;
+            qkv.W[0] = matrix(0, L.wq, wq_ptr, true);
+            qkv.W[1] = matrix(1, L.wk, wk_ptr, true);
+            qkv.W[2] = matrix(2, L.wv, wv_ptr);
             qkv.ws[0] = (uint64_t)(uintptr_t)s.permuted(L.wq);
             qkv.ws[1] = (uint64_t)(uintptr_t)s.permuted(L.wk);
             qkv.ws[2] = (uint64_t)(uintptr_t)L.wv->w8_scales_data();
@@ -499,7 +573,7 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
             // 3: WO GEMM (4096x2048) — FP16 partial when followed by FFN!
             const bool wo_fp16 = fp16_p2p && !L.attn_only;
             W8PPGemmDescHost wo{};
-            wo.Y[0] = local_ptr; wo.X = l3_wo_q8; wo.W[0] = wwo_ptr;
+            wo.Y[0] = local_ptr; wo.X = l3_wo_q8; wo.W[0] = matrix(3, L.wwo, wwo_ptr);
             wo.act_s = as_ptr; wo.ws[0] = (uint64_t)(uintptr_t)L.wwo->w8_scales_data();
             wo.tags = (uint64_t)(uintptr_t)s.tags->data();
             wo.M = M; wo.N = 4096; wo.K_sub = 2048; wo.k_tile = 2048;
@@ -513,10 +587,16 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
                 const CommonQ4Weight * w_up   = L.swap_glu ? L.wg : L.wu;
                 // 4: GU + SwiGLU (5504->5632 x 4096)
                 W8PPGuDescHost gu{};
-                gu.Y = l3_gu_out; gu.X = l3_xq8; gu.W_g = wg_ptr; gu.W_u = wu_ptr;
+                const auto * g4 = w_gate->split_pp4();
+                const auto * u4 = w_up->split_pp4();
+                const auto * d4 = L.wd->split_pp4();
+                require(bool(g4) == bool(u4));
+                gu.Y = l3_gu_out; gu.X = l3_xq8;
+                gu.W_g = g4 ? (uintptr_t)g4->data() : matrix(4, w_gate, wg_ptr);
+                gu.W_u = u4 ? (uintptr_t)u4->data() : matrix(5, w_up, wu_ptr);
                 gu.act_s = as_ptr;
-                gu.ws_g = (uint64_t)(uintptr_t)w_gate->v7_ws_cl_data();
-                gu.ws_u = (uint64_t)(uintptr_t)w_up->v7_ws_cl_data();
+                gu.ws_g = (uintptr_t)(g4 ? g4->w8_scales_data() : w_gate->v7_ws_cl_data());
+                gu.ws_u = (uintptr_t)(u4 ? u4->w8_scales_data() : w_up->v7_ws_cl_data());
                 gu.sig_ktbl = (uint64_t)(uintptr_t)s.kt->data();
                 gu.sig_btbl = (uint64_t)(uintptr_t)s.bt->data();
                 gu.tags = (uint64_t)(uintptr_t)s.tags->data();
@@ -527,8 +607,8 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
                 const bool use_k2  = dn_k2 && (l + 1 < n_layers);
                 const bool dn_fp16 = fp16_p2p && (l + 1 < n_layers) && (M <= 256 || dn256 || use_k2);
                 W8PPGemmDescHost dn0{};
-                dn0.X = l3_ffn_q8; dn0.W[0] = wdn_ptr; dn0.act_s = as_ptr;
-                dn0.ws[0] = (uint64_t)(uintptr_t)L.wd->w8_scales_data();
+                dn0.X = l3_ffn_q8; dn0.W[0] = d4 ? (uintptr_t)d4->data() : matrix(6, L.wd, wdn_ptr); dn0.act_s = as_ptr;
+                dn0.ws[0] = (uintptr_t)(d4 ? d4 : L.wd)->w8_scales_data();
                 dn0.tags = (uint64_t)(uintptr_t)s.tags->data();
                 dn0.N = 4096; dn0.k_tile = 1856; dn0.k_stride_x = 5568; dn0.w_tile_stride_kt = 3;
                 dn0.ldy = dn_fp16 ? -4096 : 4096; dn0.nmat = 1;
@@ -563,6 +643,7 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
             check(xpu_wait());
             s.last_hdescs = std::move(hdescs);
         }
+        if (s.resident) check(xpu_wait());
         s.last_hkey = key;
         s.has_hkey = true;
     }
@@ -618,6 +699,7 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
         const float zeps = 0.0f;
 
         auto dq_sdnn = [&](void * dst, const CommonQ4Weight * w, int np, int k, int tile, int pad, bool neox, bool contig_cl, int w0, int w1) {
+            if (s.resident) return;
             const int nk = ((np / 64) << 16) | (k / 16) | (contig_cl ? 1 : 0);
             const int tk = (neox ? (int)(1u << 31) : 0) | ((tile / 32) << 16) | (pad / tile);
             const int wr = (w0 << 16) | w1;
@@ -625,6 +707,7 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
                 native_arg(nk), native_arg(tk), native_arg(wr)}, 8);
         };
         auto dq_cdnn = [&](void * dst, const CommonQ4Weight * w, int np, int k, int tile, int pad, bool neox, bool contig_cl, int w0, int w1) {
+            if (s.resident) return;
             const int nk = ((np / 64) << 16) | (k / 16) | (contig_cl ? 1 : 0);
             const int tk = (neox ? (int)(1u << 31) : 0) | ((tile / 32) << 16) | (pad / tile);
             const int wr = (w0 << 16) | w1;
@@ -686,7 +769,7 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
                 }, 8);
             }
             pmark(0); // rms1+dq_qkv_sd
-            if (l > 0 && (cd_q > 0 || cd_k > 0)) wait_cdnn_to_sdnn(0);
+            if (!s.resident && l > 0 && (cd_q > 0 || cd_k > 0)) wait_cdnn_to_sdnn(0);
             if (prof && d == 0) { double t1 = now_ms(); pt[1] += (t1 - tp); tp = t1; } // wait_qkv_cd
 
             // 2+3. Launch WO[l] prefix on CDNN || QKV[l] + RoPE[l] + FA[l] + Quant(O) + SDNN WO[l] suffix back-to-back with ZERO host sync bubble!
@@ -705,13 +788,15 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
             }, 8);
             if (cd_wo < 18) dq_sdnn(wwo_ptr, L.wwo, 4096, 2048, 2048, 2048, false, false, cd_wo, 0);
             pmark(4); // q_o + dq_wo_sd
-            if (cd_wo > 0) wait_cdnn_to_sdnn(1);
+            if (!s.resident && cd_wo > 0) wait_cdnn_to_sdnn(1);
             if (prof && d == 0) { double t1 = now_ms(); pt[14] += (t1 - tp); tp = t1; } // wait_wo_cd
 
             // Launch W_g[l] prefix on CDNN || WO[l] + (dq_sdnn(W_g,W_u) || P2P1) + FFN_RMS on SDNN!
             const CommonQ4Weight * w_gate = (!L.attn_only) ? (L.swap_glu ? L.wu : L.wg) : nullptr;
             const CommonQ4Weight * w_up   = (!L.attn_only) ? (L.swap_glu ? L.wg : L.wu) : nullptr;
-            if (!L.attn_only && cd_g > 0) {
+            const bool gu4 = w_gate && w_gate->split_pp4();
+            const bool dn4 = !L.attn_only && L.wd->split_pp4();
+            if (!L.attn_only && !gu4 && cd_g > 0) {
                 dq_cdnn(wg_ptr, w_gate, 5632, 4096, 2048, 4096, false, true, 0, cd_g < 47 ? cd_g : 0);
             }
             native_launch(s.gemm, {native_arg(d_wo), native_arg(M)}, 8);
@@ -727,7 +812,7 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
             // 4. Full-duplex P2P #1 (WO AllReduce) OVERLAPPED with SDNN W_g/W_u dequant!
             const size_t p2p1_sz = (fp16_p2p && !L.attn_only) ? p2p_bytes_f16 : p2p_bytes;
             barrier(d, ++bstep);
-            if (!L.attn_only && ovl_p2p) {
+            if (!L.attn_only && !gu4 && ovl_p2p) {
                 if (cd_g < 47) dq_sdnn(wg_ptr, w_gate, 5632, 4096, 2048, 4096, false, true, cd_g, 0);
                 dq_sdnn(wu_ptr, w_up, 5632, 4096, 2048, 4096, false, true, 0, 0);
             }
@@ -745,7 +830,7 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
             }
 
             // 5. FFN Add + RMSNorm + Quant(4k) -> res_buf, l3_xq8 (queued behind dq_sdnn(W_g,W_u)!)
-            if (!ovl_p2p) {
+            if (!gu4 && !ovl_p2p) {
                 if (cd_g < 47) dq_sdnn(wg_ptr, w_gate, 5632, 4096, 2048, 4096, false, true, cd_g, 0);
                 dq_sdnn(wu_ptr, w_up, 5632, 4096, 2048, 4096, false, true, 0, 0);
             }
@@ -764,8 +849,8 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
             if (prof && d == 0) { double t1 = now_ms(); pt[9] += (t1 - tp); tp = t1; } // wait_gu_cd
 
             // 6. Launch W_down[l] prefix on CDNN || GU+SwiGLU[l] + Quant(FFN)[l] + SDNN W_down suffix!
-            if (cd_dn > 0) dq_cdnn(wdn_ptr, L.wd, 4096, 5504, 1856, 5568, false, false, 0, cd_dn < 46 ? cd_dn : 0);
-            native_launch(s.gu, {native_arg(d_gu), native_arg(M)}, 8);
+            if (!dn4 && cd_dn > 0) dq_cdnn(wdn_ptr, L.wd, 4096, 5504, 1856, 5568, false, false, 0, cd_dn < 46 ? cd_dn : 0);
+            native_launch(gu4 ? s.gu4 : s.gu, {native_arg(d_gu), native_arg(M)}, 8);
             native_launch(s.quant, {
                 native_arg(l3_ffn_q8), native_arg(as_ptr), native_arg(nil), native_arg(nil),
                 native_arg(l3_gu_out), native_arg(nil), native_arg(nil), native_arg(nil), native_arg(nil),
@@ -773,9 +858,9 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
                 native_arg(zeps), native_arg(zero)
             }, 8);
             pmark(10); // gu+qffn
-            if (cd_dn < 46) dq_sdnn(wdn_ptr, L.wd, 4096, 5504, 1856, 5568, false, false, cd_dn, 0);
+            if (!dn4 && cd_dn < 46) dq_sdnn(wdn_ptr, L.wd, 4096, 5504, 1856, 5568, false, false, cd_dn, 0);
             pmark(11); // dq_dn_sd
-            if (cd_dn > 0) wait_cdnn_to_sdnn(3);
+            if (!s.resident && !dn4 && cd_dn > 0) wait_cdnn_to_sdnn(3);
             if (prof && d == 0) { double t1 = now_ms(); pt[15] += (t1 - tp); tp = t1; } // wait_dn_cd
 
             // 7. Launch Q[l+1] (+ K[l+1] prefix) on CDNN || Down[l] on SDNN!
@@ -785,10 +870,10 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
                 if (cd_k > 0) dq_cdnn(wk_ptr, LN.wk, 2048, 4096, 2048, 4096, true, false, 0, cd_k < 18 ? cd_k : 0);
             }
             if (M <= 256) {
-                native_launch(s.gemm, {native_arg(d_dn0), native_arg(M)}, 8);
+                native_launch(dn4 ? s.gemm4 : s.gemm, {native_arg(d_dn0), native_arg(M)}, 8);
             } else if (dn_k2 && (l + 1 < n_layers)) {
-                native_launch(s.gemm, {native_arg(d_dn0), native_arg(M)}, 8);
-                native_launch(s.gemm, {native_arg(d_dn1), native_arg(M)}, 8);
+                native_launch(dn4 ? s.gemm4 : s.gemm, {native_arg(d_dn0), native_arg(M)}, 8);
+                native_launch(dn4 ? s.gemm4 : s.gemm, {native_arg(d_dn1), native_arg(M)}, 8);
                 native_launch(s.quant, {
                     native_arg(nil), native_arg(nil), native_arg(local_ptr), native_arg(nil),
                     native_arg(l3_dn0), native_arg(l3_dn1), native_arg(nil), native_arg(nil), native_arg(nil),
@@ -796,8 +881,8 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
                     native_arg(zeps), native_arg(four)
                 }, 8);
             } else if (!dn256) {
-                native_launch(s.gemm, {native_arg(d_dn0), native_arg(M)}, 8);
-                native_launch(s.gemm, {native_arg(d_dn1), native_arg(M)}, 8);
+                native_launch(dn4 ? s.gemm4 : s.gemm, {native_arg(d_dn0), native_arg(M)}, 8);
+                native_launch(dn4 ? s.gemm4 : s.gemm, {native_arg(d_dn1), native_arg(M)}, 8);
                 const int elems = M * 4096;
                 native_launch(s.ew_add, {
                     native_arg(local_ptr), native_arg(l3_dn0), native_arg(dn1_ptr),
@@ -805,8 +890,8 @@ void tp_pp_prefill_execute(TPV7Prefill & pp0, TPV7Prefill & pp1, TPPPrefillRunSp
                 }, 16);
             } else {
                 const int m256 = 256;
-                native_launch(s.gemm, {native_arg(d_dn0), native_arg(m256)}, 8);
-                native_launch(s.gemm, {native_arg(d_dn1), native_arg(m256)}, 8);
+                native_launch(dn4 ? s.gemm4 : s.gemm, {native_arg(d_dn0), native_arg(m256)}, 8);
+                native_launch(dn4 ? s.gemm4 : s.gemm, {native_arg(d_dn1), native_arg(m256)}, 8);
             }
             check(xpu_wait());
             pmark(12); // dn

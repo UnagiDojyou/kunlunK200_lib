@@ -41,6 +41,7 @@ static void visit_v7_chunks(int nt, int kb, bool super96, Visit visit) {
     }
 }
 struct CommonQ4Weight::Impl {
+    std::unique_ptr<CommonQ4Weight> split_pp4;
     CommonQ4Info info;
     std::unique_ptr<Buffer> owned;
     void * storage;

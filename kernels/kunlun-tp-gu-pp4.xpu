@@ -1,0 +1,3 @@
+#define KUNLUN_SPLIT_GU4
+#define kunlun_gu_down_wave60 kunlun_tp_gu_pp4
+#include "kunlun-gu-down-wave60.xpu"

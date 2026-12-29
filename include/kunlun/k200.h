@@ -57,6 +57,7 @@ private:
     size_t size_ = 0;
     Q4Layout layout_ = Q4Layout::micro32;
     bool w8_pp_, allow_w8_;
+    bool split_pp4_ = false;
     static constexpr double threshold_ = 0.02;
 };
 
@@ -386,6 +387,8 @@ public:
     const void * w8_scales_data() const;
     bool pp_w8_ready() const;
     bool pp_w4_ready() const;
+    // Named two-PD FFN shards keep Wave60 for general and block-scaled operations.
+    const CommonQ4Weight * split_pp4() const;
     const void * pp_weight_data() const;
     bool pp_w8_neox() const;
     int pp_w8_k_tile() const;
@@ -661,6 +664,7 @@ bool m1_v7_weight_ready(const CommonQ4Weight & w, bool * super96 = nullptr);
 void * m1_peer_recv_buffer(M1DecodeWorkspace & ws, int id);
 void * m1_gate_buf(M1DecodeWorkspace & ws, int id, int which);
 void * m1_partial_buf(M1DecodeWorkspace & ws, int id);
+void m1_peer_publish(int dst, void * dp, int src, const void * sp, uint32_t seq);
 void m1_peer_copy_direct(int dst, void * dp, int src, const void * sp, size_t bytes);
 void m1_wait_device(int id);
 void m1_prepare_qkv1_tp(M1DecodeWorkspace & ws, int id, int layer_idx,

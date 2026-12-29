@@ -61,6 +61,8 @@ static void m1_ensure_init(M1DecodeWorkspace::Impl & s, int id) {
     load_kernel(s.k_gu_pp4, "kunlun-gu-swiglu-q8-pp4", id, true);
     load_kernel(s.k_gu_swiglu_wave60, "kunlun-gu-swiglu-q8-wave60", id, true);
     load_kernel(s.k_gu_down_wave60, "kunlun-gu-down-wave60", id, true);
+    load_kernel(s.k_tp_gu4, "kunlun-tp-gu-pp4", id, true);
+    load_kernel(s.k_tp_gud4, "kunlun-tp-gud-pp4", id, true);
     load_kernel(s.k_qkv1_rms_wave60, "kunlun-qkv1-rms-wave60", id, true);
     load_kernel(s.k_rope_fa_wo_h16, "kunlun-rope-fa-wo-h16", id, true);
     load_kernel(s.k_pack_qkv1_tp, "kunlun-m1-pack-qkv1-tp", id, false);
@@ -543,6 +545,15 @@ void m1_peer_copy_direct(int dst, void * dp, int src, const void * sp, size_t by
     // launch/wait. The peer API takes both endpoints explicitly.
     check(xpu_set_device(src));
     check(xpu_memcpy_peer(dst, dp, src, sp, bytes));
+}
+
+void m1_peer_publish(int dst, void * dp, int src, const void * sp, uint32_t seq) {
+    // XRE 4.33 on KL1 completes a synchronous peer copy before returning.
+    // Publish its sequence separately so a consumer never sees a partial sum.
+    m1_peer_copy_direct(dst, dp, src, sp, 16384);
+    check(xpu_set_device(dst));
+    check(xpu_memcpy((char *)dp + 16384, &seq, sizeof(seq), XPU_HOST_TO_DEVICE));
+    check(xpu_set_device(src));
 }
 
 void m1_wait_device(int id) {
@@ -1276,76 +1287,49 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
         static const bool env_down_g1 = true;
         if (fused && env_ffn_chain && env_down_g1 &&
             w_gate->info().n == 5504 && w_gate->info().k == 4096 && wd->info().n == 4096 && wd->info().k == 5504) {
+            const auto * g4 = w_gate->split_pp4();
+            const auto * u4 = w_up->split_pp4();
+            const auto * d4 = wd->split_pp4();
+            require(bool(g4) == bool(u4) && (!d4 || g4));
+            M1GuDownWave60CfgDev gd{};
+            gd.down_out = (uintptr_t)down_out;
+            gd.act_q_tmp = (uintptr_t)aq_out;
+            gd.act_s_tmp = (uintptr_t)as_out;
+            gd.w_gate = (uintptr_t)(g4 ? g4->data() : Wg_ptr);
+            gd.w_up = (uintptr_t)(u4 ? u4->data() : Wu_ptr);
+            gd.ws_gate = (uintptr_t)(g4 ? g4->w8_scales_data() : w_gate->v7_ws_cl_data());
+            gd.ws_up = (uintptr_t)(u4 ? u4->w8_scales_data() : w_up->v7_ws_cl_data());
+            gd.w_down = (uintptr_t)(d4 ? d4 : wd)->data();
+            gd.ws_down = (uintptr_t)(d4 ? d4->w8_scales_data() : wd->v7_ws_cl_data());
+            gd.sig_ktbl = (uintptr_t)kt_ptr;
+            gd.sig_btbl = (uintptr_t)bt_ptr;
+            gd.i16_ident = (uintptr_t)s.i16_ident->data();
+            gd.tags = (uintptr_t)s.w60_tags->data();
+            gd.res_out = (uintptr_t)res_out;
+            gd.partial = (uintptr_t)partial;
+            gd.peer = (uintptr_t)peer;
+            gd.residual = (uintptr_t)residual;
+            gd.norm_w = (uintptr_t)norm_w;
+            gd.rms_scratch = (uintptr_t)s.rms_scratch->data();
+            gd.eps = eps;
+            gd.n_gu = 5632;
+            gd.k_gu = 4096;
+            gd.n_down = 4096;
+            gd.k_down = 5504;
+            gd.global_scale = 1;
+            gd.n_gu_real = 5504;
             void * cfg = nullptr;
-            const uint64_t u_do = (uint64_t)(uintptr_t)down_out;
-            const uint64_t u_ro = (uint64_t)(uintptr_t)res_out;
-            const uint64_t u_pt = (uint64_t)(uintptr_t)partial;
-            const uint64_t u_pe = (uint64_t)(uintptr_t)peer;
-            const uint64_t u_rs = (uint64_t)(uintptr_t)residual;
-            const uint64_t u_nw = (uint64_t)(uintptr_t)norm_w;
-            const uint64_t u_kt = (uint64_t)(uintptr_t)kt_ptr;
             if (layer_idx >= 0 && layer_idx < 64) {
                 auto & ls = s.layers[layer_idx];
                 cfg = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 3) * 256ULL;
-                if (!(ls.gd_cfg_valid &&
-                      ls.last_gd_cfg.down_out == u_do && ls.last_gd_cfg.res_out == u_ro &&
-                      ls.last_gd_cfg.partial == u_pt && ls.last_gd_cfg.peer == u_pe &&
-                      ls.last_gd_cfg.residual == u_rs && ls.last_gd_cfg.norm_w == u_nw &&
-                      ls.last_gd_cfg.sig_ktbl == u_kt && ls.last_gd_cfg.w_gate == (uint64_t)(uintptr_t)Wg_ptr)) {
-                    M1GuDownWave60CfgDev gd{};
-                    gd.down_out = u_do;
-                    gd.act_q_tmp = (uint64_t)(uintptr_t)aq_out;
-                    gd.act_s_tmp = (uint64_t)(uintptr_t)as_out;
-                    gd.w_gate = (uint64_t)(uintptr_t)Wg_ptr;
-                    gd.w_up   = (uint64_t)(uintptr_t)Wu_ptr;
-                    gd.ws_gate = (uint64_t)(uintptr_t)w_gate->v7_ws_cl_data();
-                    gd.ws_up   = (uint64_t)(uintptr_t)w_up->v7_ws_cl_data();
-                    gd.w_down  = (uint64_t)(uintptr_t)wd->data();
-                    gd.ws_down = (uint64_t)(uintptr_t)wd->v7_ws_cl_data();
-                    gd.sig_ktbl = u_kt;
-                    gd.sig_btbl = (uint64_t)(uintptr_t)bt_ptr;
-                    gd.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
-                    gd.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
-                    gd.res_out = u_ro;
-                    gd.partial = u_pt;
-                    gd.peer    = u_pe;
-                    gd.residual = u_rs;
-                    gd.norm_w  = u_nw;
-                    gd.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
-                    gd.eps = eps;
-                    gd.n_gu = 5632; gd.k_gu = 4096;
-                    gd.n_down = 4096; gd.k_down = 5504;
-                    gd.global_scale = 1;
-                    gd.n_gu_real = 5504;
+                if (!ls.gd_cfg_valid || std::memcmp(&ls.last_gd_cfg, &gd, sizeof(gd))) {
+                    if (g4 && !ls.gd_cfg_valid && kunlun::device_config().trace)
+                        std::fprintf(stderr, "KUNLUN TP decode PD%d layer=%d PP4 GU=1 Down=%d\n", id, layer_idx, int(d4 != nullptr));
                     check(xpu_memcpy(cfg, &gd, sizeof(gd), XPU_HOST_TO_DEVICE));
-                    ls.last_gd_cfg = gd; ls.gd_cfg_valid = true;
+                    ls.last_gd_cfg = gd;
+                    ls.gd_cfg_valid = true;
                 }
             } else {
-                M1GuDownWave60CfgDev gd{};
-                gd.down_out = u_do;
-                gd.act_q_tmp = (uint64_t)(uintptr_t)aq_out;
-                gd.act_s_tmp = (uint64_t)(uintptr_t)as_out;
-                gd.w_gate = (uint64_t)(uintptr_t)Wg_ptr;
-                gd.w_up   = (uint64_t)(uintptr_t)Wu_ptr;
-                gd.ws_gate = (uint64_t)(uintptr_t)w_gate->v7_ws_cl_data();
-                gd.ws_up   = (uint64_t)(uintptr_t)w_up->v7_ws_cl_data();
-                gd.w_down  = (uint64_t)(uintptr_t)wd->data();
-                gd.ws_down = (uint64_t)(uintptr_t)wd->v7_ws_cl_data();
-                gd.sig_ktbl = u_kt;
-                gd.sig_btbl = (uint64_t)(uintptr_t)bt_ptr;
-                gd.i16_ident = (uint64_t)(uintptr_t)s.i16_ident->data();
-                gd.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
-                gd.res_out = u_ro;
-                gd.partial = u_pt;
-                gd.peer    = u_pe;
-                gd.residual = u_rs;
-                gd.norm_w  = u_nw;
-                gd.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
-                gd.eps = eps;
-                gd.n_gu = 5632; gd.k_gu = 4096;
-                gd.n_down = 4096; gd.k_down = 5504;
-                gd.global_scale = 1;
-                gd.n_gu_real = 5504;
                 cfg = s.tp_desc(gd);
             }
             void * bar = s.gu_bar->data();
@@ -1354,7 +1338,7 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
             check(xpu_launch_argument_set(&expect_seq, 4, 16));
             check(xpu_launch_argument_set(&out_seq, 4, 20));
             check(xpu_launch_config(4, 8));
-            check(xpu_launch_async(s.k_gu_down_wave60.fn));
+            check(xpu_launch_async(d4 ? s.k_tp_gud4.fn : g4 ? s.k_tp_gu4.fn : s.k_gu_down_wave60.fn));
             if(pkf){ check(xpu_wait()); auto t1=std::chrono::steady_clock::now(); pkf_t[0]+=std::chrono::duration<double,std::micro>(t1-pkf_t0).count(); pkf_n[0]++; }
             return;
         }
