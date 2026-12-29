@@ -4,7 +4,11 @@ namespace kunlun {
 
 // Private implementation shares the existing Program, allocation and L3 runtime.
 
-bool common_q4_supported(int k, int n) { return k > 0 && k <= 16384 && n > 0 && n <= 32000; }
+bool common_q4_supported(int k, int n) {
+    if (k <= 0 || n <= 0 || n > 32000) return false;
+    if (k <= 16384) return true;
+    return v7_gemv_enabled() && k <= 32768 && (k % 32) == 0 && (n == 1 || (n >= 64 && (n % 64) == 0));
+}
 static std::atomic<uint64_t> common_q4_generation_counter{0};
 static bool v7_wave60_eligible(const WeightConfig & c, int k, int n) {
     if (!c.v7() || !c.wave60) return false;

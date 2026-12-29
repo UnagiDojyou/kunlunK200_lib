@@ -359,7 +359,7 @@ int elementwise_impl(Kernel & kernel, int id, void * y, const void * a, const vo
                      int n, int width, int bn, ElementwiseOp operation, float parameter, bool defer, ElementwiseSubmitOptions options) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     int op=(int)operation;
-    require(y && a && b && n > 0 && n <= INT_MAX/4 && width > 0 && width <= 16384 && n%width == 0);
+    require(y && a && b && n > 0 && n <= INT_MAX/4 && width > 0 && width <= (op == 3 ? 16384 : 65536) && n%width == 0);
     require(op >= 0 && op <= 5 && (bn == n || bn == width));
     if (op == 3 || op == 5) require(std::isfinite(parameter) && parameter > 0);
     require(kernel.impl_->id == -1 || kernel.impl_->id == id);

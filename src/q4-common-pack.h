@@ -14,7 +14,7 @@ struct Info {
 };
 inline int up(int n,int a){return (n+a-1)/a*a;}
 inline Info describe(int k,int n,Layout layout,ScaleOrder scale){
-    if(k<1||k>16384||n<1||n>32000||uint32_t(layout)>2||uint32_t(scale)>1)throw std::runtime_error("common Q4 unsupported dimensions/layout");
+    if(k<1||k>32768||n<1||n>32000||uint32_t(layout)>2||uint32_t(scale)>1)throw std::runtime_error("common Q4 unsupported dimensions/layout");
     Info a{};a.k=k;a.n=n;a.kp=up(k,k<512?512:256);a.np=up(n,256);a.layout=layout;a.scale_order=scale;
     a.scale_offset=size_t(a.kp)*a.np/2;a.payload_bytes=a.scale_offset+size_t(a.kp)*a.np/16;return a;
 }

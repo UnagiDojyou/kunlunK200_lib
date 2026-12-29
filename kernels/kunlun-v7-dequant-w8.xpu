@@ -25,10 +25,7 @@ static inline __device__ __attribute__((always_inline)) void advance_state(int &
         if (b >= 3) { b -= 3; ++a; }
     } else {
         b += step;
-        if (b >= cpt) { b -= cpt; ++a; }
-        if (b >= cpt) { b -= cpt; ++a; }
-        if (b >= cpt) { b -= cpt; ++a; }
-        if (b >= cpt) { b -= cpt; ++a; }
+        while (b >= cpt) { b -= cpt; ++a; }
     }
 }
 
@@ -100,11 +97,7 @@ __global__ void dequant_v7_v7(
     int cpt = 1;
     {
         int rem = kb - cb;
-        if (rem > 0) { rem -= cb; ++cpt; }
-        if (rem > 0) { rem -= cb; ++cpt; }
-        if (rem > 0) { rem -= cb; ++cpt; }
-        if (rem > 0) { rem -= cb; ++cpt; }
-        if (rem > 0) { rem -= cb; ++cpt; }
+        while (rem > 0) { rem -= cb; ++cpt; }
     }
     const int total_chunks = super96 ? ((n_tiles >> 1) * 3) : (n_tiles * cpt);
     const int my_chunks = (total_chunks > cl) ? (((total_chunks - 1 - cl) >> 2) + 1) : 0;
