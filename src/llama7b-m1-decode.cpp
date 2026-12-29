@@ -2196,16 +2196,29 @@ void m1_submit_1pd_final_lmhead(M1DecodeWorkspace & ws, int id,
         m1_launch_w60_or_chain(s, cfg_dev);
     } else if (wp_lf != nullptr && norm_out == nullptr) {
         m1_flush_pending_w60(s);
-        m1_launch_sdnn_rms_pt(s, res_out, aq, as, partial_eff, residual_eff, norm_w, eps);
+        const int my_tiles = (n_vocab / 64) / 4;
+        const bool fuse_rms = (res_out == nullptr) && (my_tiles >= 2);
+        if (!fuse_rms) {
+            m1_launch_sdnn_rms_pt(s, res_out, aq, as, partial_eff, residual_eff, norm_w, eps);
+        }
         if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_final_rms += _t - _tp; _tp = _t; }
         M1LmHeadW8LfCfgDev lcfg{};
         lcfg.y = (uint64_t)(uintptr_t)logits_out;
         lcfg.w = (uint64_t)(uintptr_t)wp_lf;
         lcfg.ws = (uint64_t)(uintptr_t)w_out.impl_->w8_scales->data();
-        lcfg.act_q = (uint64_t)(uintptr_t)aq;
-        lcfg.act_s = (uint64_t)(uintptr_t)as;
+        lcfg.act_q = fuse_rms ? 0 : (uint64_t)(uintptr_t)aq;
+        lcfg.act_s = fuse_rms ? 0 : (uint64_t)(uintptr_t)as;
         lcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
-        lcfg.my_tiles = (n_vocab / 64) / 4;
+        lcfg.my_tiles = my_tiles;
+        if (fuse_rms) {
+            lcfg.partial = (uint64_t)(uintptr_t)partial_eff;
+            lcfg.peer = 0;
+            lcfg.residual = (uint64_t)(uintptr_t)residual_eff;
+            lcfg.norm_w = (uint64_t)(uintptr_t)norm_w;
+            lcfg.rms_scratch = (uint64_t)(uintptr_t)s.rms_scratch->data();
+            lcfg.eps = eps;
+            lcfg.pad2 = 0;
+        }
         void * cfg_dev = (char *)s.w60_cfgs->data() + 321ULL * 256ULL;
         if (!s.lmw8_valid || std::memcmp(&s.last_lmw8_cfg, &lcfg, sizeof(lcfg)) != 0) {
             check(xpu_memcpy(cfg_dev, &lcfg, sizeof(lcfg), XPU_HOST_TO_DEVICE));
