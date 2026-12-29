@@ -199,7 +199,7 @@ static __device__ __attribute__((noinline)) void run_wave60(
         const unsigned int ds_off = (unsigned int)(cid * 128 + 64);
         __local__ __attribute__((aligned(64))) int32_t dm_v[16], ds_v[16];
         xfence_lock(dev);
-        // use highptr(tp) directly!
+#ifndef KUNLUN_TP_BLOCK_SCALES
 
         float cur0 = 0.0f;
         __asm__ __volatile__("" ::: "memory");
@@ -213,6 +213,7 @@ static __device__ __attribute__((noinline)) void run_wave60(
             base_tag = 0;
         }
 
+#endif
         int em = 0, ew = 0;
         auto enq_slot = [&](int ns) {
             int rem = total_blks - ew * 60;
@@ -221,9 +222,11 @@ static __device__ __attribute__((noinline)) void run_wave60(
             auto slot = gptr_i8(mats[em].w, ((long long)ew * 8LL + (long long)(cl * 2 + port)) * 32768LL);
             dma_cfg(DMA_INT8 | dst_sram, DMA_INT8 | DMA_GM | highptr(slot), 0.0f);
             dma_i((int8_t *)((ns & 3) * 32768), lowptr(slot), cnt * 512 + n_sgrp * 1024);
+#ifndef KUNLUN_TP_BLOCK_SCALES
             auto tp = gptr_cf32(tags, (long long)(base_tag + ns + 1) * 16LL);
             dma_cfg(DMA_FP32 | dst_sram, DMA_FP32 | DMA_GM | highptr(tp), 0.0f);
             dma_findmax(lowptr(tp), 16);
+#endif
             if (++ew == wpm) { ew = 0; ++em; }
         };
 
@@ -235,6 +238,11 @@ static __device__ __attribute__((noinline)) void run_wave60(
         for (; next_enq < 4 && next_enq < total_steps; ++next_enq) enq_slot(next_enq);
 
         for (int s = 0; s < total_steps; ++s) {
+#ifdef KUNLUN_TP_BLOCK_SCALES
+            // Split TP decode can follow an unrelated DMA reduction. Complete
+            // the weight loads before publishing this slot to the shuffler.
+            xfence();
+#else
             if (s + 1 < total_steps) {
                 float expect = (float)(base_tag + s + 2);
                 while (1) {
@@ -247,6 +255,7 @@ static __device__ __attribute__((noinline)) void run_wave60(
             } else {
                 xfence();
             }
+#endif
             dm_v[0] = s;
             lm2sm_off(dm_v, dm_off, 32);
             if (next_enq < total_steps) {

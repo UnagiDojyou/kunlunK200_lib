@@ -143,7 +143,14 @@ __global__ void kunlun_m1_rope_kv_qpeak(_global_ptr_ const M1RopeKvCfg *cfg_gm) 
             GM2LM(peaks + 64 + cl, pk_lm, 4);
             if (pk_lm[0] > vmax) vmax = pk_lm[0];
         }
-        pk_lm[0] = kmax; LM2GM(pk_lm, peaks + cl, 4);
-        pk_lm[0] = vmax; LM2GM(pk_lm, peaks + 64 + cl, 4);
+        // The split attention kernels read packed peaks. Fused H16 decode
+        // continues from a separate cache line per cluster in the same buffer.
+        // Publish both layouts, including when row zero replaces an old prefix.
+        pk_lm[0] = kmax;
+        LM2GM(pk_lm, peaks + cl, 4);
+        if (cl != 0) { LM2GM(pk_lm, peaks + cl * 16, 4); }
+        pk_lm[0] = vmax;
+        LM2GM(pk_lm, peaks + 64 + cl, 4);
+        if (cl != 0) { LM2GM(pk_lm, peaks + 64 + cl * 16, 4); }
     }
 }

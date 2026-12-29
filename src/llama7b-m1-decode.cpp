@@ -378,6 +378,31 @@ void m1_swiglu_q8_submit(M1DecodeWorkspace & ws, int id, const void * gate, cons
     if(s.tp_cfgs) s.sig_loaded=false;
 }
 
+// Both split and fused H16 launches may follow a prefill. The caller owns
+// the runtime mutex and has selected this PD. Only the first result of each
+// prefix reduction is a global maximum. Publish it to both cluster layouts.
+static void m1_seed_tp_peaks(M1DecodeWorkspace::Impl & s, int id, void * peaks_ptr,
+                             const void * k_cache, const void * v_cache, int prefix_elems) {
+    if (!s.vendor) {
+        s.vendor = xdnn::create_context();
+        require(s.vendor);
+        s.vendor->set_ncluster(4);
+    }
+    auto * peaks = static_cast<float *>(peaks_ptr);
+    check(xdnn::findmax<float16>(s.vendor, static_cast<const float16 *>(k_cache), peaks, prefix_elems));
+    check(xdnn::findmax<float16>(s.vendor, static_cast<const float16 *>(v_cache), peaks + 64, prefix_elems));
+    check(xpu_wait());
+    float values[128] = {};
+    check(xpu_memcpy(values, peaks, sizeof(float), XPU_DEVICE_TO_HOST));
+    check(xpu_memcpy(values + 64, peaks + 64, sizeof(float), XPU_DEVICE_TO_HOST));
+    for (int cl = 1; cl < 4; ++cl) {
+        values[cl] = values[cl * 16] = values[0];
+        values[64 + cl] = values[64 + cl * 16] = values[64];
+    }
+    check(xpu_memcpy(peaks, values, sizeof(values), XPU_HOST_TO_DEVICE));
+    m1_note_sdnn_clobber(id);
+}
+
 void m1_attn_submit(M1DecodeWorkspace & ws, int id, int layer_idx,
                     void * attn_out, void * k_cache, void * v_cache,
                     const void * q_in, const void * k_in, const void * v_in,
@@ -402,13 +427,7 @@ void m1_attn_submit(M1DecodeWorkspace & ws, int id, int layer_idx,
         ls.k_cache = k_cache; ls.v_cache = v_cache;
         ls.seeded = true; ls.seeded_epoch = cur_epoch;
     } else if (!ls.seeded || ls.k_cache != k_cache || ls.v_cache != v_cache || ls.seeded_epoch != cur_epoch) {
-        // Seed KV peaks ONCE from existing prefix [0 .. pos_host-1] (e.g. first decode token after PP!)
-        if (!s.vendor) { s.vendor = xdnn::create_context(); require(s.vendor); s.vendor->set_ncluster(4); }
-        const int prefix_elems = pos_host * kv_stride_elems;
-        { float z128[128] = {}; check(xpu_memcpy(peaks_ptr, z128, 512, XPU_HOST_TO_DEVICE)); }
-        check(xdnn::findmax<float16>(s.vendor, (const float16 *)k_cache, (float *)peaks_ptr, prefix_elems));
-        check(xdnn::findmax<float16>(s.vendor, (const float16 *)v_cache, (float *)v_peaks_ptr, prefix_elems));
-        m1_note_sdnn_clobber(id);
+        m1_seed_tp_peaks(s, id, peaks_ptr, k_cache, v_cache, pos_host * kv_stride_elems);
         ls.k_cache = k_cache; ls.v_cache = v_cache;
         ls.seeded = true; ls.seeded_epoch = cur_epoch;
     }
@@ -677,7 +696,9 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
     }
 
     static const bool env_pk = ((kunlun::device_config().trace >= 2));
-    const bool pk = (id == 0 && env_pk);
+    // A sequenced TP launch must return to its producer for the peer copy.
+    // Measure these calls at the graph's normal synchronization points only.
+    const bool pk = id == 0 && env_pk && expect_seq == 0 && out_seq == 0;
     static double pk_t[10]{}; static int pk_n[10]{};
     struct PkDump { ~PkDump(){ if(env_pk) for(int i=0;i<10;++i) if(pk_n[i]) std::fprintf(stderr,"[M1_KERN %d] cnt=%d avg=%.1fus tot=%.2fms\n",i,pk_n[i],pk_t[i]/pk_n[i],pk_t[i]/1000.0); } };
     static PkDump pkd; (void)pkd;
@@ -780,7 +801,6 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
 
         // 3. Fused SDNN RoPE + KV write + FA (H=16, 4 heads/cl) -> Per-Tensor INT8 (global max via rfa_bar)
         void * peaks_ptr = (char *)s.kv_peaks->data() + (size_t)layer_idx * 512;
-        void * v_peaks_ptr = (char *)peaks_ptr + 256;
         const uint64_t cur_epoch = m1_kv_inval_epoch[id].load(std::memory_order_relaxed);
         int reset_peaks = 0;
         if (pos_host == 0) {
@@ -790,21 +810,7 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
         } else if (!ls.seeded || ls.k_cache != k_cache || ls.v_cache != v_cache || ls.seeded_epoch != cur_epoch) {
             std::lock_guard<std::recursive_mutex> lock(mutex);
             check(xpu_set_device(id));
-            if (!s.vendor) { s.vendor = xdnn::create_context(); require(s.vendor); s.vendor->set_ncluster(4); }
-            const int prefix_elems = pos_host * kv_stride_elems;
-            float z128[128] = {};
-            check(xpu_memcpy(peaks_ptr, z128, 512, XPU_HOST_TO_DEVICE));
-            check(xdnn::findmax<float16>(s.vendor, (const float16 *)k_cache, (float *)peaks_ptr, prefix_elems));
-            check(xdnn::findmax<float16>(s.vendor, (const float16 *)v_cache, (float *)v_peaks_ptr, prefix_elems));
-            check(xpu_wait());
-            float km0 = 0.f, vm0 = 0.f;
-            check(xpu_memcpy(&km0, peaks_ptr, 4, XPU_DEVICE_TO_HOST));
-            check(xpu_memcpy(&vm0, v_peaks_ptr, 4, XPU_DEVICE_TO_HOST));
-            float km64[64] = {}, vm64[64] = {};
-            for (int c = 0; c < 4; ++c) { km64[c * 16] = km0; vm64[c * 16] = vm0; km64[c] = km0; vm64[c] = vm0; }
-            check(xpu_memcpy(peaks_ptr, km64, 256, XPU_HOST_TO_DEVICE));
-            check(xpu_memcpy(v_peaks_ptr, vm64, 256, XPU_HOST_TO_DEVICE));
-            m1_note_sdnn_clobber(id);
+            m1_seed_tp_peaks(s, id, peaks_ptr, k_cache, v_cache, pos_host * kv_stride_elems);
             ls.k_cache = k_cache; ls.v_cache = v_cache;
             ls.seeded = true; ls.seeded_epoch = cur_epoch;
         }
@@ -938,13 +944,7 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
     } else if (!ls.seeded || ls.k_cache != k_cache || ls.v_cache != v_cache || ls.seeded_epoch != cur_epoch) {
         std::lock_guard<std::recursive_mutex> lock(mutex);
         check(xpu_set_device(id));
-        if (!s.vendor) { s.vendor = xdnn::create_context(); require(s.vendor); s.vendor->set_ncluster(4); }
-        const int prefix_elems = pos_host * kv_stride_elems;
-        float z128[128] = {};
-        check(xpu_memcpy(peaks_ptr, z128, 512, XPU_HOST_TO_DEVICE));
-        check(xdnn::findmax<float16>(s.vendor, (const float16 *)k_cache, (float *)peaks_ptr, prefix_elems));
-        check(xdnn::findmax<float16>(s.vendor, (const float16 *)v_cache, (float *)v_peaks_ptr, prefix_elems));
-        m1_note_sdnn_clobber(id);
+        m1_seed_tp_peaks(s, id, peaks_ptr, k_cache, v_cache, pos_host * kv_stride_elems);
         ls.k_cache = k_cache; ls.v_cache = v_cache;
         ls.seeded = true; ls.seeded_epoch = cur_epoch;
     }
@@ -1082,7 +1082,6 @@ void m1_submit_attn_rfw_fast(M1DecodeWorkspace & ws, int id, int layer_idx,
     auto & ls = s.layers[layer_idx];
     char * qkv_tmp = (char *)s.gate_buf[0]->data();
     void * peaks_ptr = (char *)s.kv_peaks->data() + (size_t)layer_idx * 512;
-    void * v_peaks_ptr = (char *)peaks_ptr + 256;
     const uint64_t cur_epoch = m1_kv_inval_epoch[id].load(std::memory_order_relaxed);
     int reset_peaks = 0;
     if (pos_host == 0) {
@@ -1092,21 +1091,7 @@ void m1_submit_attn_rfw_fast(M1DecodeWorkspace & ws, int id, int layer_idx,
     } else if (!ls.seeded || ls.k_cache != k_cache || ls.v_cache != v_cache || ls.seeded_epoch != cur_epoch) {
         std::lock_guard<std::recursive_mutex> lock(mutex);
         check(xpu_set_device(id));
-        if (!s.vendor) { s.vendor = xdnn::create_context(); require(s.vendor); s.vendor->set_ncluster(4); }
-        const int prefix_elems = pos_host * kv_stride_elems;
-        float z128[128] = {};
-        check(xpu_memcpy(peaks_ptr, z128, 512, XPU_HOST_TO_DEVICE));
-        check(xdnn::findmax<float16>(s.vendor, (const float16 *)k_cache, (float *)peaks_ptr, prefix_elems));
-        check(xdnn::findmax<float16>(s.vendor, (const float16 *)v_cache, (float *)v_peaks_ptr, prefix_elems));
-        check(xpu_wait());
-        float km0 = 0.f, vm0 = 0.f;
-        check(xpu_memcpy(&km0, peaks_ptr, 4, XPU_DEVICE_TO_HOST));
-        check(xpu_memcpy(&vm0, v_peaks_ptr, 4, XPU_DEVICE_TO_HOST));
-        float km64[64] = {}, vm64[64] = {};
-        for (int c = 0; c < 4; ++c) { km64[c * 16] = km0; vm64[c * 16] = vm0; km64[c] = km0; vm64[c] = vm0; }
-        check(xpu_memcpy(peaks_ptr, km64, 256, XPU_HOST_TO_DEVICE));
-        check(xpu_memcpy(v_peaks_ptr, vm64, 256, XPU_HOST_TO_DEVICE));
-        m1_note_sdnn_clobber(id);
+        m1_seed_tp_peaks(s, id, peaks_ptr, k_cache, v_cache, pos_host * kv_stride_elems);
         ls.k_cache = k_cache; ls.v_cache = v_cache;
         ls.seeded = true; ls.seeded_epoch = cur_epoch;
     }
@@ -1273,7 +1258,8 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     const void * bt_ptr = kt_ptr ? s.sig_btbl->data() : nullptr;
     if (kt_ptr) { s.sig_loaded = true; s.sig_loaded_epoch = se; }
     static const bool env_pkf = ((kunlun::device_config().trace >= 2));
-    const bool pkf = (id == 0 && env_pkf);
+    // Waiting here would delay the matching peer transfer on PD0.
+    const bool pkf = id == 0 && env_pkf && expect_seq == 0 && out_seq == 0;
     static double pkf_t[2]{}; static int pkf_n[2]{};
     struct PkfDump { ~PkfDump(){ if(env_pkf) for(int i=0;i<2;++i) if(pkf_n[i]) std::fprintf(stderr,"[M1_FFN %d] cnt=%d avg=%.1fus tot=%.2fms\n",i,pkf_n[i],pkf_t[i]/pkf_n[i],pkf_t[i]/1000.0); } };
     static PkfDump pkfd; (void)pkfd;
