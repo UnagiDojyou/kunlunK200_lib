@@ -714,31 +714,39 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 }
 
                 void * scores_ptr = ws.scores->data();
-                // 5. Fallback Attention
+                // 5. Fallback Attention (process in head chunks to keep scores HBM bounded at 4K ctx)
                 const int kvs = layer_kv_stride[l];
+                const int h_chunk = PPPrefillWorkspace::Impl::kFallbackAttnHeads;
                 ws.vendor->_l3_mgr.set(l3c, 14ULL * 1024 * 1024);
-                check(xdnn::fc_batched<float, float, float, int16_t>(
-                    ws.vendor, 32, false, true, mc, S, 128, 1.0f,
-                    (const float *)q_hmd_ptr, mc * 128,
-                    (const float *)layer_kh[l], kvs * 128,
-                    0.0f, (float *)scores_ptr, mc * S, nullptr, nullptr));
-                mark(t_kq);
-                {
-                    const void * mk = ws.mask_tab->data();
-                    native_launch(ws.k_mask, {
-                        native_arg(scores_ptr), native_arg(mk), native_arg(H32), native_arg(mc), native_arg(S), native_arg(spec.attn_scale)
-                    }, 8);
-                    mark(t_mask);
+                for (int h0 = 0; h0 < H32; h0 += h_chunk) {
+                    const int hc = std::min(h_chunk, H32 - h0);
+                    const float * q_sub = (const float *)q_hmd_ptr + (size_t)h0 * mc * 128;
+                    const float * k_sub = (const float *)layer_kh[l] + (size_t)h0 * kvs * 128;
+                    const float * v_sub = (const float *)layer_vh[l] + (size_t)h0 * kvs * 128;
+                    float * o_sub = (float *)aout_hmd_ptr + (size_t)h0 * mc * 128;
+                    check(xdnn::fc_batched<float, float, float, int16_t>(
+                        ws.vendor, hc, false, true, mc, S, 128, 1.0f,
+                        q_sub, mc * 128,
+                        k_sub, kvs * 128,
+                        0.0f, (float *)scores_ptr, mc * S, nullptr, nullptr));
+                    mark(t_kq);
+                    {
+                        const void * mk = ws.mask_tab->data();
+                        native_launch(ws.k_mask, {
+                            native_arg(scores_ptr), native_arg(mk), native_arg(hc), native_arg(mc), native_arg(S), native_arg(spec.attn_scale)
+                        }, 8);
+                        mark(t_mask);
+                    }
+                    check(xdnn::softmax<float>(ws.vendor, (const float *)scores_ptr, (float *)scores_ptr, {hc * mc, S}, 1));
+                    mark(t_sm);
+                    check(xdnn::fc_batched<float, float, float, int16_t>(
+                        ws.vendor, hc, false, false, mc, 128, S, 1.0f,
+                        (const float *)scores_ptr, mc * S,
+                        v_sub, kvs * 128,
+                        0.0f, o_sub, mc * 128, nullptr, nullptr));
+                    mark(t_pv);
                 }
-                check(xdnn::softmax<float>(ws.vendor, (const float *)scores_ptr, (float *)scores_ptr, {32 * mc, S}, 1));
-                mark(t_sm);
-                check(xdnn::fc_batched<float, float, float, int16_t>(
-                    ws.vendor, 32, false, false, mc, 128, S, 1.0f,
-                    (const float *)scores_ptr, mc * S,
-                    (const float *)layer_vh[l], kvs * 128,
-                    0.0f, (float *)aout_hmd_ptr, mc * 128, nullptr, nullptr));
                 ws.vendor->_l3_mgr.set(nullptr, 0);
-                mark(t_pv);
 
                 // 6. Attn Out Transpose + Quant -> l3_xq8, l3_as
                 native_launch(ws.k_aout, {native_arg(l3_xq8), native_arg(l3_as), native_arg(aout_hmd_ptr), native_arg(mc)}, 8);

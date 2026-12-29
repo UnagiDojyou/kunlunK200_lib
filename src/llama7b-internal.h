@@ -599,15 +599,23 @@ struct __attribute__((visibility("hidden"))) PPPrefillWorkspace::Impl {
         return ret;
     }
 
+    static constexpr int kFallbackAttnHeads = 8;
+
     void ensure_s(int S) {
         int need_stride = ((S & 255) == 0) ? (S + 16) : S;
         if (need_stride <= s_cap) return;
         int new_cap = std::max(528, ((need_stride + 255) & ~255) + 16);
         select(id);
         check(xpu_wait());
+        // Release prior buffers first to avoid doubling peak HBM while growing.
+        k_hsd.reset();
+        v_hsd.reset();
+        scores.reset();
+        mask_tab.reset();
+        s_cap = 0;
         k_hsd.reset(new Buffer(id, 32ULL * new_cap * 128 * 4));
         v_hsd.reset(new Buffer(id, 32ULL * new_cap * 128 * 4));
-        scores.reset(new Buffer(id, 32ULL * 512 * new_cap * 4));
+        scores.reset(new Buffer(id, (size_t)kFallbackAttnHeads * 512ULL * new_cap * 4));
         mask_tab.reset(new Buffer(id, 512ULL * new_cap * 4));
         s_cap = new_cap;
     }

@@ -1537,7 +1537,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
     m1_require_f32_ptr(v_cache);
     m1_require_f32_ptr(wo_out);
     require(pos_ptr && (uintptr_t)pos_ptr % 4 == 0);
-    require(pos_host >= 0 && kv_stride_elems > 0);
+    require(pos_host >= 0 && pos_host < 4096 && kv_stride_elems > 0);
     m1_require_eps(eps);
     m1_require_attn_scale(scale, freq_base, freq_scale);
     if (s.id != id) {

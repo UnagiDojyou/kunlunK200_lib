@@ -10,9 +10,11 @@ static inline __device__ void sm2lm_off(unsigned int sm_off, void* dstptr, int s
 union F32U128 { float f[128]; unsigned int u[128]; };
 
 // Fast low-sync fused 1-kernel SDNN M=1 Attention (H=32, 8 heads/cluster):
-//   - s_aligned <= 512: 1 SINGLE PASS of 8 heads/cluster
+//   - s_aligned <= 512: 1 pass of 8 heads/cluster
 //   - 512 < s_aligned <= 1024: 2 passes of 4 heads/cluster
-//   - Batched EW Softmax (11 xfence instead of 40) + parallel 8-core Q8_0 (0 EW findmax xfence instead of 32!)
+//   - 1024 < s_aligned <= 2048: 4 passes of 2 heads/cluster
+//   - 2048 < s_aligned <= 4096: 8 passes of 1 head/cluster
+//   - Batched EW Softmax + chunked <=1024 PV MAC for long contexts
 __global__ void kunlun_m1_flash_attn_fused_h32(
     _global_ptr_ int8_t *act_q,
     _global_ptr_ float *act_s,
@@ -34,10 +36,9 @@ __global__ void kunlun_m1_flash_attn_fused_h32(
     const int cl = cluster_id();
     const int h_base = cl * 8;
     const int vecs = s_aligned >> 4;
-    const int one_pass = (s_aligned <= 512) ? 1 : 0;
-    const int npass = one_pass ? 1 : 2;
-    const int nh = one_pass ? 8 : 4;
-    const int ch_toks = one_pass ? 32 : 64;
+    const int npass = (s_aligned <= 512) ? 1 : (s_aligned <= 1024) ? 2 : (s_aligned <= 2048) ? 4 : 8;
+    const int nh = 8 / npass;
+    const int ch_toks = 32 * npass;
     const int row_shorts = nh * 128;
     const int row_bytes = row_shorts * 2;
     const int nchunks = (s_aligned + ch_toks - 1) / ch_toks;
@@ -92,8 +93,8 @@ __global__ void kunlun_m1_flash_attn_fused_h32(
     const float v_peak = (cid == 0 || cid == 1 || cid == 2) ? (va[0] > 0.f ? va[0] : 1.f) : 1.f;
 
     for (int pass = 0; pass < npass; ++pass) {
-    const int h0 = h_base + pass * 4;
-    const float *qr = qr_all + pass * 32;
+    const int h0 = h_base + pass * nh;
+    const float *qr = qr_all + pass * nh * 8;
     // ===== Phase 1: Load Q + mask_row (DMAIN_0/DS_0) || K (DMAIN_1/DS_1 -> L1W[0..32767]) =====
     {
         const int p1_steps = nchunks + 1;
@@ -312,9 +313,14 @@ __global__ void kunlun_m1_flash_attn_fused_h32(
     }
     if (cid == 3) {
         xfence_lock(DS_0);
-        ds_shuffle_cfg_datatype(DS_INT16); ds_shuffle_cfg_blkx(s_aligned); ds_cfg_output_bank(16);
-        for (int kh = 0; kh < nh; ++kh) {
-            ds_shuffle_batch(&((v16i16 *)0)[kh * s_aligned][0], (short *)0 + kh * s_aligned, s_aligned, DS_L1D);
+        ds_shuffle_cfg_datatype(DS_INT16); ds_cfg_output_bank(16);
+        for (int k_off = 0; k_off < s_aligned; k_off += 1024) {
+            int k_len = s_aligned - k_off;
+            if (k_len > 1024) k_len = 1024;
+            ds_shuffle_cfg_blkx(k_len);
+            for (int kh = 0; kh < nh; ++kh) {
+                ds_shuffle_batch(&((v16i16 *)0)[kh * s_aligned + k_off][0], (short *)0 + kh * s_aligned + k_off, k_len, DS_L1D);
+            }
         }
         xfence_unlock(DS_0);
     }
@@ -323,13 +329,24 @@ __global__ void kunlun_m1_flash_attn_fused_h32(
     // ===== Phase 4: PV MAC -> single batched FP32 DMAOUT -> parallel 8-core Q8_0 (ZERO EW findmax stalls!) =====
     if (cid == 2) {
         xfence_lock(MAC);
-        mm_cfg_stride(1); mm_cfg_basic_int16(s_aligned, 1);
+        mm_cfg_stride(1);
         for (int kh = 0; kh < nh; ++kh) {
             float deq = (p_peaks[kh] / 32767.0f) * (v_peak / 32767.0f);
             mm_cfg_dequant_scale(deq);
             v16f32 *e = (v16f32 *)0 + 768 + kh * 8;
-            for (int j = 0; j < 8; ++j) {
-                mm_int16(e + j, (v16i16 *)0 + kh * s_aligned, (v16i16 *)0 + 32768 + (kh * 8 + j) * s_aligned);
+            for (int k_off = 0; k_off < s_aligned; k_off += 1024) {
+                int k_len = s_aligned - k_off;
+                if (k_len > 1024) k_len = 1024;
+                mm_cfg_basic_int16(k_len, 1);
+                if (k_off == 0) {
+                    for (int j = 0; j < 8; ++j) {
+                        mm_int16(e + j, (v16i16 *)0 + kh * s_aligned, (v16i16 *)0 + 32768 + (kh * 8 + j) * s_aligned);
+                    }
+                } else {
+                    for (int j = 0; j < 8; ++j) {
+                        mm_acc_int16(e + j, (v16i16 *)0 + kh * s_aligned + k_off, (v16i16 *)0 + 32768 + (kh * 8 + j) * s_aligned + k_off);
+                    }
+                }
             }
         }
         xfence_unlock(MAC);
