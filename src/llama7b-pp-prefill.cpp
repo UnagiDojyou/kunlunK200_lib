@@ -53,7 +53,7 @@ void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, const Co
     if (!ws) { ws = new PPPrefillWorkspace::Impl{}; s.pp_fallback = ws; }
     ws->init(id);
     select(id);
-    require(ws->l3->reserve(14ULL * 1024ULL * 1024ULL));
+    char * l3c = ws->scratch();
     const int K = w.info.k, N = w.info.n;
     const int k_tile = w.pp_w8_k_tile, k_pad = w.pp_w8_k_pad;
     const int n_k = k_pad / k_tile;
@@ -67,7 +67,6 @@ void pp_w8_matmul_single(CommonQ4Workspace::Impl & s, int id, void * y, const Co
         x_f32 = ws->fallback_x_f32->data();
     }
 
-    char * l3c = (char *)ws->l3->pointer;
     void * x_q8  = l3c + 12ULL * 1024 * 1024;
     void * act_s = l3c + 13ULL * 1024 * 1024 + 768ULL * 1024;
     void * ss_sc = (char *)act_s + 2048;
@@ -127,7 +126,7 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         all_v7 &= q && k && v && o && (L.attn_only ? l == spec.n_layers - 1 : g && u && d);
     }
     if (!any_v7) ws.try_init_persist(spec.n_layers);
-    require(ws.l3->reserve(14ULL * 1024ULL * 1024ULL));
+    char * l3c = ws.scratch();
 
     const bool prof = ((kunlun::device_config().trace >= 2));
     double t_setup=0, t_epi=0, t_rms=0, t_dq=0, t_qkv=0, t_norm=0, t_rope=0, t_unpk=0, t_kq=0, t_mask=0, t_sm=0, t_pv=0, t_aout=0, t_wo=0, t_gu=0, t_q11=0, t_dn=0;
@@ -145,7 +144,6 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         t_prof_prev = std::chrono::steady_clock::now();
     };
 
-    char * l3c = (char *)ws.l3->pointer;
     void * l3_as  = l3c + 13ULL * 1024 * 1024 + 768ULL * 1024;
     void * l3_ss  = (char *)l3_as + 2048;
     const bool allow_m512 = true;
@@ -824,11 +822,18 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                     native_arg(l3_ss), native_arg(mc), native_arg(K4k), native_arg(K4k), native_arg(K4k), native_arg(dn_ldp2), native_arg(spec.final_eps), native_arg(mode2)
                 }, 8);
             } else if (spec.last_res_out) {
+                // The layer boundary needs all down partials, including the padded M=512 planes.
                 float * dst = (float *)spec.last_res_out + (size_t)m_off * 4096;
-                check(xdnn::add<float>(ws.vendor, (const float *)ws.res_buf->data(), (const float *)dn0_ptr, dst, mc * 4096));
-                if (dn_splits >= 2) {
-                    check(xdnn::add<float>(ws.vendor, dst, (const float *)dn1_ptr, dst, mc * 4096));
-                }
+                const auto & last = spec.layers[spec.n_layers - 1];
+                const void * p2 = dn_splits >= 2 ? dn1_ptr : nullptr;
+                const void * p3 = dn_splits >= 3 ? dn2_ptr : nullptr;
+                const void * res = ws.res_buf->data();
+                native_launch(ws.k_rms, {
+                    native_arg(l3_xq8), native_arg(l3_as), native_arg(dst), native_arg(nullp),
+                    native_arg(res), native_arg(dn0_ptr), native_arg(p2), native_arg(p3), native_arg(last.ffn_norm_w),
+                    native_arg(l3_ss), native_arg(mc), native_arg(K4k), native_arg(K4k), native_arg(K4k),
+                    native_arg(dn_ldp2), native_arg(last.ffn_eps), native_arg(mode1)
+                }, 8);
             }
         }
         check(xpu_wait());

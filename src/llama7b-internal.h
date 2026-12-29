@@ -103,6 +103,7 @@ struct M1LayerState {
     void * k_cache = nullptr;
     void * v_cache = nullptr;
     uint64_t seeded_epoch = 0;
+    bool block_ffn = false;
     bool seeded = false;
     M1RopeKvCfgDevice last_cfg{};     bool cfg_valid = false;
     M1Wave60CfgDev last_qkv_cfg{};    bool qkv_valid = false;
@@ -382,6 +383,15 @@ struct __attribute__((visibility("hidden"))) PPPrefillWorkspace::Impl {
     void * fa_k_layer(int l) const { return (char *)persist_k_raw + (size_t)l * kFaLayerBytes; }
     void * fa_v_layer(int l) const { return (char *)persist_v_raw + (size_t)l * kFaLayerBytes; }
 
+    std::unique_ptr<Buffer> prefill_hbm;
+    char * scratch() {
+        constexpr size_t bytes = 14ULL << 20;
+        if (l3->reserve(bytes)) return static_cast<char *>(l3->pointer);
+        // Decode buffers can already own part of L3 when the context is reused.
+        native_reserve(prefill_hbm, id, bytes);
+        return static_cast<char *>(prefill_hbm->data());
+    }
+
     void init(int device) {
         require(id == -1 || id == device);
         if (initialized) return;
@@ -419,7 +429,7 @@ struct __attribute__((visibility("hidden"))) PPPrefillWorkspace::Impl {
             l3 = std::make_shared<NativeL3>(device);
             native_l3[device] = l3;
         }
-        require(l3->reserve(14ULL * 1024ULL * 1024ULL));
+
 
         q_hmd.reset(new Buffer(device, 32ULL * 512 * 128 * 4));
         attn_out_hmd.reset(new Buffer(device, 32ULL * 512 * 128 * 4));

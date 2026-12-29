@@ -5,6 +5,16 @@ __global__ void kunlun_copy_rows(float * dst, const float * src,
     __local__ float tile[256];
     int tid = cluster_id() * core_num() + core_id();
     int threads = cluster_num() * core_num();
+    // Distribute narrow 4 KiB rows over all clusters.
+    if (width == 1024 && rows >= 8) {
+        for (int i = tid; i < 4 * rows; i += threads) {
+            const int row = i >> 2;
+            const int base = (i & 3) << 8;
+            GM2LM(src + i * 256, tile, 1024);
+            LM2GM(tile, dst + row * stride + offset + base, 1024);
+        }
+        return;
+    }
     for (int row = 0; row < rows; ++row) {
         for (int base = tid * 256; base < width; base += threads * 256) {
             int len = width - base;

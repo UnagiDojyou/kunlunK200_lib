@@ -680,7 +680,10 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
     static const bool env_rms = true;
     const void * peer_eff = (partial != nullptr) ? peer : nullptr;
     const bool safe_res = (res_out == nullptr) || (res_out != residual && res_out != partial && res_out != peer_eff);
-    const bool fused = wq->v7_wave60() && safe_res && env_rms;
+    // A sequenced producer must signal its consumer. At the start of a
+    // sequence use block scales only when both transfers are synchronous.
+    const bool block_input = pos_host == 0 && !expect_seq && !out_seq && wq->v7_wave60();
+    const bool fused = !block_input && wq->v7_wave60() && safe_res && env_rms;
     if (!fused) {
         size_t off = 0;
         for (const void * p : {(const void *)&res_out, (const void *)&nullp,
@@ -713,6 +716,7 @@ void m1_submit_attn_group(M1DecodeWorkspace & ws, int id, int layer_idx,
     void * k_tmp = qkv_tmp + 8192;
     void * v_tmp = qkv_tmp + 16384;
     auto & ls = s.layers[layer_idx];
+    ls.block_ffn = block_input;
     const int s_aligned_fast = ((pos_host + 1 + 31) / 32) * 32;
     static const bool env_f16 = true;
     static const bool env_qkv1 = true;
@@ -1227,7 +1231,9 @@ void m1_submit_ffn_group(M1DecodeWorkspace & ws, int id,
     void * as = s.act_s[0]->data();
     void * nullp = nullptr;
     static const bool env_ffn_rms = true;
-    const bool fused = wg->v7_wave60() && env_ffn_rms &&
+    const bool block_ffn = layer_idx >= 0 && layer_idx < 64 && !expect_seq && !out_seq && s.layers[layer_idx].block_ffn;
+    if (block_ffn) s.layers[layer_idx].block_ffn = false;
+    const bool fused = !block_ffn && wg->v7_wave60() && env_ffn_rms &&
         (!res_out || (res_out != residual && res_out != partial && res_out != peer));
     if (!fused) {
         size_t off = 0;
@@ -1589,15 +1595,22 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
         }
         if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_attn_rms += _t - _tp; _tp = _t; }
 
-        {
-            const bool use_qkv1 = m1_qkv1_enabled() && wq->info().n == 4096 && wq->info().k == 4096 && wk->info().n == 4096 && wv->info().n == 4096;
-            if (use_qkv1) {
-                if (!ls.qkv1_w || !ls.qkv1_ws_cl ||
-                    ls.qkv1_generation[0] != wq->generation() || ls.qkv1_generation[1] != wk->generation() || ls.qkv1_generation[2] != wv->generation()) {
-                    m1_flush_pending_w60(s);
-                    m1_ensure_qkv1_wave60(s.k_pack_qkv1, ls, id, *wq, *wk, *wv);
-                }
+        // Prepare the packed QKV on first use, even when this token needs
+        // separate projections. A single scale loses the initial outliers.
+        const bool use_qkv1 = m1_qkv1_enabled() && wq->info().n == 4096 && wq->info().k == 4096 && wk->info().n == 4096 && wv->info().n == 4096;
+        if (use_qkv1) {
+            if (!ls.qkv1_w || !ls.qkv1_ws_cl ||
+                ls.qkv1_generation[0] != wq->generation() || ls.qkv1_generation[1] != wk->generation() || ls.qkv1_generation[2] != wv->generation()) {
+                m1_flush_pending_w60(s);
+                m1_ensure_qkv1_wave60(s.k_pack_qkv1, ls, id, *wq, *wk, *wv);
             }
+        }
+        ls.block_ffn = pos_host == 0 && safe_4cl;
+        if (ls.block_ffn) {
+            m1_sum_res_rms_mul_q8_submit(ws, id, res_out_eff, nullptr, partial_eff, nullptr,
+                                          residual_eff, norm_w, eps, true, 0);
+            m1_tp_wave(s, q_buf, k_buf, v_buf, wq, wk, wv, 3, 0);
+        } else {
             M1Wave60CfgDev cfg{};
             if (use_qkv1) {
                 cfg.y[0] = (uint64_t)(uintptr_t)q_buf;
@@ -1953,6 +1966,8 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
     if ((gu4 || (w_gate_c->v7_wave60() && w_up_c->v7_wave60())) && (down4 || wd->v7_wave60())) {
         auto & ls = s.layers[layer_idx];
         m1_flush_pending_w60(s);
+        // A standalone FFN after prefill starts with external HBM inputs.
+        if (s.partial_buf && partial != s.partial_buf->data()) m1_reset_l3_track(s);
         const bool use_l3_res = m1_l3_res_enabled() && (w_gate_c->info().k <= 4096) && (wd->info().n <= 4096);
         const void * partial_eff  = use_l3_res ? m1_resolve_l3_in(s, partial)  : partial;
         const void * residual_eff = use_l3_res ? m1_resolve_l3_in(s, residual) : residual;
@@ -1962,7 +1977,12 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
             down_out_eff = s.l3_partial->data();
         }
         const bool safe_4cl = !res_out_eff || (res_out_eff != partial_eff && res_out_eff != residual_eff);
-        if (!safe_4cl) {
+        const bool block_ffn = ls.block_ffn && !gu4 && safe_4cl;
+        ls.block_ffn = false;
+        if (block_ffn) {
+            m1_sum_res_rms_mul_q8_submit(ws, id, res_out_eff, nullptr, partial_eff, nullptr,
+                                          residual_eff, norm_w, eps, true, 0);
+        } else if (!safe_4cl) {
             m1_launch_sdnn_rms_pt(s, res_out_eff, s.act_q[0]->data(), s.act_s[0]->data(), partial_eff, residual_eff, norm_w, eps);
         }
         if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_ffn_rms += _t - _tp; _tp = _t; }
@@ -1993,7 +2013,8 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
             gcfg.eps = eps;
             gcfg.n_per_mat = w_gate_c->info().n;
             gcfg.k_val = w_gate_c->info().k;
-            gcfg.rms_enable = safe_4cl ? 1 : 0;
+            gcfg.rms_enable = !block_ffn && safe_4cl ? 1 : 0;
+            gcfg.pad = block_ffn;
             void * cfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 3) * 256ULL;
             if (!ls.gu_valid || std::memcmp(&ls.last_gu_cfg, &gcfg, sizeof(gcfg)) != 0) {
                 check(xpu_memcpy(cfg_dev, &gcfg, sizeof(gcfg), XPU_HOST_TO_DEVICE));
@@ -2001,7 +2022,7 @@ void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,
             }
             check(xpu_launch_argument_set(&cfg_dev, 8, 0));
             check(xpu_launch_config(4, 8));
-            check(xpu_launch_async(gu4 ? s.k_gu_pp4.fn : s.k_gu_swiglu_wave60.fn));
+            check(xpu_launch_async(gu4 ? s.k_gu_pp4.fn : block_ffn ? s.k_tp_gu.fn : s.k_gu_swiglu_wave60.fn));
         }
         if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_gu += _t - _tp; _tp = _t; }
 
