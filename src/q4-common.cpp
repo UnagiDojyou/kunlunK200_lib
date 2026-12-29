@@ -11,7 +11,17 @@ static bool v7_wave60_eligible(const WeightConfig & c, int k, int n) {
     if (c.tp_wave60 &&
         ((k == 4096 && (n == 5504 || n == 2048)) ||
          ((k == 5504 || k == 2048) && n == 4096))) return true;
-    return (k == 4096 || k == 11008) && n >= 4096 && n <= 16384 && (n % 256) == 0;
+    return (k == 4096 && (n == 4096 || n == 11008)) || (k == 11008 && n == 4096);
+}
+static bool v7_wave102_eligible(const WeightConfig & c, int k, int n) {
+    if (!c.v7() || !c.wave102) return false;
+    if (n < 256 || n > 16384 || (n % 256) != 0 || k < 4096 || (k % 32) != 0) return false;
+    const int kb = k / 32;
+    if (kb > 510) return false; // L1D holds act (kb*32) + identity (64) <= 16384 v32i8; lm_act_s[512]
+    const int half_b = (kb + 1) / 2;
+    const int ws_l2_off = half_b * 512;
+    const int port_tail = std::max(1024, (n / 256) * 256);
+    return ws_l2_off + port_tail <= 131072; // 128 KiB per L2 port
 }
 static size_t v7_wave60_bytes(int k, int n) {
     const size_t my_tiles = (size_t)((n + 255) / 256);
@@ -80,10 +90,10 @@ Q4Plan::Q4Plan(const WeightConfig & c, int k, int n, const char * name)
     } else if (v7_wave60_eligible(c,k,n)) {
         layout_ = Q4Layout::wave60;
         size_ = std::max(size_, v7_wave60_bytes(k,n));
-    } else if (c.v7() && c.wave102 && n <= 16384 && n >= 256 && n % 256 == 0 && k >= 4096 && k % 32 == 0) {
+    } else if (v7_wave102_eligible(c, k, n)) {
         layout_ = Q4Layout::wave102;
         size_ = std::max(size_, v7_wave102_bytes(k,n));
-    } else if (c.v7() && n <= 16384 && n >= 64 && n % 64 == 0 && k % 32 == 0) {
+    } else if (c.v7() && n <= 32000 && n >= 64 && n % 64 == 0 && k % 32 == 0) {
         layout_ = Q4Layout::v7;
     }
 }

@@ -68,6 +68,7 @@ struct Kernel::Impl {
     Impl * attention_sm_fast=nullptr,*attention_sm_typed=nullptr;
     Impl * attention_mm=nullptr,*attention_sm=nullptr,*attention_cp=nullptr,*attention_phase=nullptr,*attention_rope=nullptr;
     std::vector<int32_t> rope_pos_cache;
+    std::vector<float> rope_ff_cache;
     int rope_dims_cache = 0;
     float rope_fb_cache = 0.0f, rope_fs_cache = 0.0f, rope_af_cache = 0.0f;
     size_t attention_calls[4]={};

@@ -136,7 +136,7 @@ private:
     friend FlashStatistics flash_statistics(const Kernel &);
     friend FlashInspection flash_inspection(const Kernel &);
     friend bool flash_attention_impl(Kernel &kernel,int id,void *y,size_t yb,const void *q,size_t qb,const void *k,size_t kb,const void *v,size_t vb,const void *mask,size_t mb,const Flash4Layout &p,bool,int);
-    friend bool attention_rope_impl(Kernel &kernel,int id,void *y,size_t yb,const void *x,size_t xb,const int32_t *positions,size_t pb,const Rope4Layout &p,bool);
+    friend bool attention_rope_impl(Kernel &kernel,int id,void *y,size_t yb,const void *x,size_t xb,const int32_t *positions,size_t pb,const Rope4Layout &p,bool,const float *,size_t);
     friend void flash_attention_complete(Kernel &,int);
     friend bool flash_attention_resume(Kernel &,int);
     friend bool flash_attention_prepare(Kernel &,int,void *,size_t,const void *,size_t,const void *,size_t,const void *,size_t,const void *,size_t,const Flash4Layout &);
@@ -147,7 +147,7 @@ private:
     friend bool attention_matmul(Kernel &,int,void *,size_t,const void *,size_t,const void *,size_t,const Matmul4Layout &);
     friend bool attention_softmax(Kernel &,int,void *,size_t,const void *,size_t,const void *,size_t,const Softmax4Layout &);
     friend bool attention_contiguous(Kernel &,int,void *,size_t,const void *,size_t,const Tensor4Layout &);
-    friend bool attention_rope(Kernel &,int,void *,size_t,const void *,size_t,const int32_t *,size_t,const Rope4Layout &);
+    friend bool attention_rope(Kernel &,int,void *,size_t,const void *,size_t,const int32_t *,size_t,const Rope4Layout &,const float *,size_t);
     friend AttentionStatistics attention_statistics(const Kernel &);
     friend void matmul(Kernel &, int, void *, const void *, const void *, int, int, int,
                        WeightType, const float *, const float *, int);
@@ -294,7 +294,7 @@ const char *attention_rope_reason(const Rope4Layout &);
 bool attention_matmul(Kernel &,int device,void *y,size_t y_bytes,const void *a,size_t a_bytes,const void *b,size_t b_bytes,const Matmul4Layout &);
 bool attention_softmax(Kernel &,int device,void *y,size_t y_bytes,const void *x,size_t x_bytes,const void *mask,size_t mask_bytes,const Softmax4Layout &);
 bool attention_contiguous(Kernel &,int device,void *y,size_t y_bytes,const void *x,size_t x_bytes,const Tensor4Layout &);
-bool attention_rope(Kernel &,int device,void *y,size_t y_bytes,const void *x,size_t x_bytes,const int32_t *positions,size_t position_bytes,const Rope4Layout &);
+bool attention_rope(Kernel &,int device,void *y,size_t y_bytes,const void *x,size_t x_bytes,const int32_t *positions,size_t position_bytes,const Rope4Layout &,const float *freq_factors=nullptr,size_t freq_bytes=0);
 AttentionStatistics attention_statistics(const Kernel &);
 
 struct SwiGLULayout {

@@ -228,7 +228,7 @@ __global__ void kunlun_q4_q8_gemv_wave102(
     mats[1] = {y1, W1, ws1};
     mats[2] = {y2, W2, ws2};
 
-    __local__ __attribute__((aligned(64))) float lm_act_s[352];
+    __local__ __attribute__((aligned(64))) float lm_act_s[512];
     const int overlap_act = (kb == 128 && nmat * my_tiles <= 96) ? 1 : 0;
     if (overlap_act) {
         if (cid == 0) {
