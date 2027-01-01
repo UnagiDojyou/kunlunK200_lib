@@ -1,0 +1,157 @@
+#include "q4-q8-common.h"
+
+static inline __device__ __attribute__((always_inline)) void rs_copy_l2(int off, int nvec) {
+    rs_row_cfg_stride(1, 1);
+    for (int i = 0; i < nvec; i += 256) {
+        int c = nvec - i; if (c > 256) c = 256;
+        rs_row_cfg_loop(c);
+        rs_row_batch(&((v16f32 *)0)[off + i][0], &((v16f32 *)0)[off + i][0], NBANKS);
+    }
+}
+
+// Generic M=1 Residual Add + RMSNorm + Mul + Per-Tensor Q8 Quant (and optional F32 norm output).
+// Supports any K multiple of 256 with 256 <= K <= 8192 (V <= 512, 4*V <= 2048 < 3072 -> preserves sig_ktbl!).
+__global__ void kunlun_gen_m1_rms_pt(
+    _global_ptr_ float *res_out,
+    _global_ptr_ int8_t *act_q,
+    _global_ptr_ float *act_s,
+    _global_ptr_ float *norm_f32_out,
+    _global_ptr_ const float *partial,
+    _global_ptr_ const float *residual,
+    _global_ptr_ const float *norm_w,
+    _global_ptr_ float *scratch,
+    int K,
+    float eps)
+{
+    const int cid = core_id();
+    const int cl  = cluster_id();
+    if (cl != 0) return;
+
+    const int V = K >> 4;
+    const int bytes = K << 2;
+
+    if (cid == 0) {
+        xfence_lock(DMAIN_0);
+        dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(residual), 0.f);
+        dma_i((float *)0, lowptr(residual), bytes);
+        if (partial != nullptr) {
+            dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(partial), 0.f);
+            dma_i((float *)bytes, lowptr(partial), bytes);
+        }
+        { xfence_unlock(DMAIN_0); }
+    } else if (cid == 1) {
+        xfence_lock(DMAIN_1);
+        dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(norm_w), 0.f);
+        dma_i((float *)0, lowptr(norm_w), bytes);
+        { xfence_unlock(DMAIN_1); }
+    }
+    sync();
+
+    if (cid == 3) {
+        xfence_lock(DS_0);
+        ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
+        ds_shuffle_coa(V, &((v16f32 *)0)[0][0], (float *)0, DS_L1E);
+        if (partial != nullptr) {
+            ds_shuffle_coa(V, &((v16f32 *)0)[V][0], (float *)bytes, DS_L1E);
+        }
+        { xfence_unlock(DS_0); }
+    } else if (cid == 4) {
+        xfence_lock(DS_1);
+        ds_shuffle_cfg_datatype(DS_FP32); ds_shuffle_cfg_blkx(16); ds_cfg_output_bank(NBANKS);
+        ds_shuffle_coa(V, &((v16f32 *)0)[2 * V][0], (float *)0, DS_L1E);
+        { xfence_unlock(DS_1); }
+    }
+    sync();
+
+    if (cid == 5) {
+        v16f32 *vr = (v16f32 *)0 + 0;
+        v16f32 *vp = (v16f32 *)0 + V;
+        v16f32 *vw = (v16f32 *)0 + 2 * V;
+        v16f32 *vt = (v16f32 *)0 + 3 * V;
+        if (partial != nullptr) {
+            xfence_lock(EW);
+            ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+            ew_cfg_coeff_scalar(1.f, 1.f, 0.f); ew_cfg_stream_size(V);
+            ew_dsmadd(vr, vr, vp, EW_L1E);
+            xfence();
+            if (res_out != nullptr) {
+                ew_cfg_coeff_scalar(1.f, 0.f, 0.f);
+                ew_dsmadd((v16f32 *)0, vr, vr, EW_L2E);
+            }
+            { xfence_unlock(EW); }
+            if (res_out != nullptr) {
+                xfence_lock(RS);
+                rs_copy_l2(0, V);
+                { xfence_unlock(RS); }
+                xfence_lock(DMAOUT);
+                dma_cfg(DMA_GM | DMA_FP32 | highptr(res_out), DMA_L2R | DMA_FP32, 0.f);
+                dma_o(lowptr(res_out), (v16f32 *)0, bytes);
+                { xfence_unlock(DMAOUT); }
+            }
+        }
+        xfence_lock(EW);
+        ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+        ew_cfg_coeff_scalar(0.f, 0.f, 1.f); ew_cfg_stream_size(V);
+        ew_dsmul(vt, vr, vr, EW_L1E);
+        xfence();
+        ew_ssvsum((v16f32 *)0, vt, EW_L2E);
+        ew_cfg_findmax(1, 0.f);
+        if (norm_f32_out != nullptr) {
+            ew_dsmul(vt, vr, vw, EW_L1E);
+            xfence();
+            ew_cfg_coeff_scalar(1.f, 0.f, 0.f);
+            ew_dsmadd((v16f32 *)0 + 1, vt, vt, EW_L2E);
+        } else {
+            ew_dsmul((v16f32 *)0 + 1, vr, vw, EW_L2E);
+        }
+        xfence();
+        float gmax_raw = 0.f; ew_ldmax(gmax_raw);
+        ew_cfg_findmax(0, 0.f);
+        { xfence_unlock(EW); }
+
+        xfence_lock(RS);
+        rs_copy_l2(0, V + 1);
+        { xfence_unlock(RS); }
+
+        xfence_lock(DMAOUT);
+        dma_cfg(DMA_GM | DMA_FP32 | highptr(scratch), DMA_L2R | DMA_FP32, 0.f);
+        dma_o(lowptr(scratch), (v16f32 *)0, 64);
+        if (act_q != nullptr) {
+            float hdr = (gmax_raw > 0.f) ? gmax_raw : 1.f;
+            dma_cfg(DMA_GM | DMA_INT8 | highptr(act_q), DMA_L2R | DMA_FP32, hdr);
+            dma_o(lowptr(act_q), (v16f32 *)64, bytes);
+        }
+        { xfence_unlock(DMAOUT); }
+
+        __local__ __attribute__((aligned(64))) float s16[16];
+        GM2LM(scratch, s16, 64);
+        float total_ss = 0.f;
+        for (int i = 0; i < 16; ++i) total_ss += s16[i];
+        float x = total_ss / (float)K + eps;
+        union { float f; uint32_t u; } ux; ux.f = x;
+        ux.u = 0x5f375a86u - (ux.u >> 1);
+        float r = ux.f;
+        r = r * (1.5f - 0.5f * x * r * r);
+        r = r * (1.5f - 0.5f * x * r * r);
+        r = r * (1.5f - 0.5f * x * r * r);
+        if (act_s != nullptr) {
+            s16[0] = (gmax_raw * r) * (1.0f / 127.0f);
+            LM2GM(s16, act_s, 4);
+        }
+        if (norm_f32_out != nullptr) {
+            xfence_lock(EW);
+            ew_cfg_activation_type(EW_NOACT); ew_cfg_findmax(0, 0.f); ew_cfg_col_size(NBANKS);
+            ew_cfg_coeff_scalar(r, 0.f, 0.f); ew_cfg_stream_size(V);
+            ew_dsmadd((v16f32 *)0, vt, vt, EW_L2E);
+            { xfence_unlock(EW); }
+            xfence_lock(RS);
+            rs_copy_l2(0, V);
+            { xfence_unlock(RS); }
+            xfence_lock(DMAOUT);
+            dma_cfg(DMA_GM | DMA_FP32 | highptr(norm_f32_out), DMA_L2R | DMA_FP32, 0.f);
+            dma_o(lowptr(norm_f32_out), (v16f32 *)0, bytes);
+            { xfence_unlock(DMAOUT); }
+        }
+    }
+    sync();
+}

@@ -21,8 +21,9 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
     const int nt_total = (pack_nk >> 16) & 0xFFFF;
     const int kb = (pack_nk >> 1) & 0x7FFF;
     const int contig_cl = pack_nk & 1;
-    const int k_tile_blks = (pack_kt >> 16) & 0x7FFF;
+    const int k_tile_blks = (pack_kt >> 16) & 0x3FFF;
     const int neox_perm = (pack_kt >> 31) & 1;
+    const int neox_d64  = (pack_kt >> 30) & 1;
     const int n_k = pack_kt & 0xFFFF;
     const int k_tile = k_tile_blks << 5;
     const int my_tiles_total = nt_total >> 2;
@@ -39,6 +40,12 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
     }
     int cur_tgt_cl = contig_cl ? cl : 0;
     int cur_rem_gtile = contig_cl ? 0 : cl;
+    if (!contig_cl) {
+        while (cur_rem_gtile >= my_tiles_total) {
+            cur_rem_gtile -= my_tiles_total;
+            ++cur_tgt_cl;
+        }
+    }
     int cur_half_h = contig_cl ? ((cl * my_tiles_total) & 1) : (cl & 1);
     for (int t = 0; t < lt; ++t) {
         if (contig_cl) {
@@ -46,7 +53,7 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
             cur_half_h ^= 1;
         } else {
             cur_rem_gtile += 4;
-            if (cur_rem_gtile >= my_tiles_total) {
+            while (cur_rem_gtile >= my_tiles_total) {
                 cur_rem_gtile -= my_tiles_total;
                 ++cur_tgt_cl;
             }
@@ -183,7 +190,7 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
                     const int rstr = nb << 1, gstr = rstr << 4, src_bytes = nb << 7;
                     const int k_in_kt_off = k_in_kt_s << 5;
                     const int g_base = port << 1;
-                    if (!neox_perm) {
+                    if (!neox_perm && !neox_d64) {
                         const int pp_tile = (rem_gtile << 1) + port;
                         const int sub_idx = pp_tile * n_k + kt_s;
                         // Largest PPW8 destination is 4096 * 11136 bytes.
@@ -193,6 +200,21 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
                         dma_cfg_2d(32, k_tile, src_bytes);
                         dma_cfg(DMA_GM | DMA_INT8 | highptr(outp0), DMA_L2R | DMA_FP32, 127.0f);
                         dma_o_2d(lowptr(outp0), &e[0], src_bytes);
+                    } else if (neox_d64) {
+                        for (int gi = 0; gi < 2; ++gi) {
+                            const int g = g_base + gi;
+                            const long long row_byte_off = (long long)((g & 1) << 3) * k_tile + k_in_kt_off;
+                            const long long port_term = (long long)(tgt_cl * 2 + (g >> 1));
+                            for (int par = 0; par < 2; ++par) {
+                                const int pp_tile = (rem_gtile << 1) + par;
+                                const int sub_idx = pp_tile * n_k + kt_s;
+                                const long long byte_off = (sub_idx * 8LL + port_term) * half_tile_bytes + row_byte_off;
+                                auto outp = gptr_i8(dst_ppw8, byte_off);
+                                dma_cfg(DMA_GM | DMA_INT8 | highptr(outp), DMA_L2R | DMA_FP32, 127.0f);
+                                dma_cfg_2d(8, k_tile, src_bytes << 1);
+                                dma_o_2d(lowptr(outp), &e[gi * gstr + par * rstr], src_bytes);
+                            }
+                        }
                     } else {
                         const int half_h = cur_half_h;
                         const int base_rem = rem_gtile & ~1;
@@ -234,7 +256,7 @@ static inline __device__ void pipeline(_global_ptr_ int8_t *dst_ppw8, _global_pt
                     cur_half_h ^= 1;
                 } else {
                     cur_rem_gtile += 4;
-                    if (cur_rem_gtile >= my_tiles_total) {
+                    while (cur_rem_gtile >= my_tiles_total) {
                         cur_rem_gtile -= my_tiles_total;
                         ++cur_tgt_cl;
                     }

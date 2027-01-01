@@ -147,7 +147,7 @@ __global__ void kunlun_quant_perrow_sdnn(
                 auto xp = gptr_cf32(x, (unsigned int)(r * k));
                 xfence_lock(DMAIN_0);
                 dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(xp), 0.f);
-                dma_i((float *)(b * 24576), lowptr(xp), half_bytes);
+                dma_i((float *)(b * 32768), lowptr(xp), half_bytes);
                 held = 1;
             } else if (cid == 1 && st < my_rows) {
                 const int r = cl + (st << 2);
@@ -155,25 +155,25 @@ __global__ void kunlun_quant_perrow_sdnn(
                 auto xp = gptr_cf32(x, (unsigned int)(r * k + kh));
                 xfence_lock(DMAIN_1);
                 dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP32 | highptr(xp), 0.f);
-                dma_i((float *)(b * 24576), lowptr(xp), half_bytes);
+                dma_i((float *)(b * 32768), lowptr(xp), half_bytes);
                 held = 1;
             } else if ((cid == 3 || cid == 4) && st >= 1 && st <= my_rows) {
                 const int s = st - 1;
                 const int b = s & 1;
-                const int l1_off = b * 768 + (cid == 4 ? Vh : 0);
+                const int l1_off = b * 1024 + (cid == 4 ? Vh : 0);
                 xfence_lock(my_eng);
                 ds_shuffle_cfg_datatype(DS_FP32);
                 ds_cfg_output_bank(NBANKS);
                 ds_shuffle_cfg_blkx(16);
-                ds_shuffle_coa(Vh, &((v16f32 *)0)[l1_off][0], (float *)(b * 24576), DS_L1E);
+                ds_shuffle_coa(Vh, &((v16f32 *)0)[l1_off][0], (float *)(b * 32768), DS_L1E);
                 held = 1;
             }
             if (st >= 2 && cid == 5) {
                 const int s = st - 2;
                 const int r = cl + (s << 2);
                 const int b = s & 1;
-                v16f32 *xin  = &((v16f32 *)0)[b * 768];
-                v16f32 *qbuf = &((v16f32 *)0)[1536];
+                v16f32 *xin  = &((v16f32 *)0)[b * 1024];
+                v16f32 *qbuf = &((v16f32 *)0)[2048];
                 v16f32 *l2hi = &((v16f32 *)0)[0];
                 v16f32 *l2lo = &((v16f32 *)0)[V];
                 xfence_lock(EW);

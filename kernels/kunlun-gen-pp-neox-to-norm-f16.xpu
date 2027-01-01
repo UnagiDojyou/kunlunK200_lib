@@ -1,0 +1,61 @@
+#include "xpu/kernel/cluster_header.h"
+
+// Generic FP16 K_hsd -> K_cache copy with optional NeoX -> norm de-interleave.
+// Reads K_hsd [S_cap/64][H_kv][64][D] FP16 and writes K_cache [slot0+t][H_kv][D] FP16.
+// Supports H_kv in {4, 8, 16, 32} and D in {64, 128}.
+__global__ void kunlun_gen_pp_neox_to_norm_f16(
+    unsigned short *k_cache, const unsigned short *k_hsd,
+    int slot0, int pos0, int M, int H_kv, int D, int do_perm)
+{
+    const int tid = cluster_id() * core_num() + core_id();
+    const int step = cluster_num() * core_num();
+    __local__ __attribute__((aligned(64))) unsigned int in32[1024];
+    __local__ __attribute__((aligned(64))) unsigned int out32[1024];
+    const unsigned int lo_mask = 0xFFFFu;
+    const unsigned int hi_mask = 0xFFFF0000u;
+
+    const int head_u32 = D >> 1;       // 32 (D=64) or 64 (D=128)
+    const int half_u32 = head_u32 >> 1; // 16 or 32
+    const int head_bytes = D << 1;     // 128 or 256
+    const int max_h_chunk = (D == 128) ? 16 : 32; // <= 4096 B per chunk
+    const int h_chunk = (H_kv < max_h_chunk) ? H_kv : max_h_chunk;
+    const int kv_dim = H_kv * D;
+
+    for (int t = tid; t < M; t += step) {
+        _global_ptr_ unsigned short *row = k_cache + (long long)(slot0 + t) * kv_dim;
+        const int kp = pos0 + t;
+        const int kb = kp >> 6;
+        const int kr = kp & 63;
+        for (int h = 0; h < H_kv; h += h_chunk) {
+            for (int hh = 0; hh < h_chunk; ++hh) {
+                _global_ptr_ const unsigned short *src =
+                    k_hsd + (((long long)kb * H_kv + (long long)(h + hh)) * 64 + (long long)kr) * D;
+                GM2LM(src, in32 + hh * head_u32, head_bytes);
+            }
+            if (do_perm) {
+                for (int hh = 0; hh < h_chunk; ++hh) {
+                    const unsigned int * __restrict__ ep = in32 + hh * head_u32;
+                    const unsigned int * __restrict__ op = ep + half_u32;
+                    unsigned int * __restrict__ dp = out32 + hh * head_u32;
+                    for (int j = 0; j < half_u32; j += 4) {
+                        const unsigned int e0 = ep[j + 0], o0 = op[j + 0];
+                        const unsigned int e1 = ep[j + 1], o1 = op[j + 1];
+                        const unsigned int e2 = ep[j + 2], o2 = op[j + 2];
+                        const unsigned int e3 = ep[j + 3], o3 = op[j + 3];
+                        dp[2 * j + 0] = (e0 & lo_mask) | (o0 << 16);
+                        dp[2 * j + 1] = (e0 >> 16)     | (o0 & hi_mask);
+                        dp[2 * j + 2] = (e1 & lo_mask) | (o1 << 16);
+                        dp[2 * j + 3] = (e1 >> 16)     | (o1 & hi_mask);
+                        dp[2 * j + 4] = (e2 & lo_mask) | (o2 << 16);
+                        dp[2 * j + 5] = (e2 >> 16)     | (o2 & hi_mask);
+                        dp[2 * j + 6] = (e3 & lo_mask) | (o3 << 16);
+                        dp[2 * j + 7] = (e3 >> 16)     | (o3 & hi_mask);
+                    }
+                }
+                LM2GM(out32, row + h * D, h_chunk * head_bytes);
+            } else {
+                LM2GM(in32, row + h * D, h_chunk * head_bytes);
+            }
+        }
+    }
+}

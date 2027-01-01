@@ -15,7 +15,11 @@ static bool v7_wave60_eligible(const WeightConfig & c, int k, int n) {
     if (c.tp_wave60 &&
         ((k == 4096 && (n == 5504 || n == 2048)) ||
          ((k == 5504 || k == 2048) && n == 4096))) return true;
-    return (k == 4096 && (n == 4096 || n == 11008)) || (k == 11008 && n == 4096);
+    if ((k == 4096 && (n == 4096 || n == 11008)) || (k == 11008 && n == 4096)) return true;
+    // Generic Wave60: 60 <= kb <= 510 (fits L1D with identity, <=1 tile boundary/wave),
+    // 256 <= N <= 24576, N % 256 == 0 (excludes 32000+ vocab embedding tables).
+    return k >= 1920 && k <= 16320 && (k % 32) == 0 &&
+           n >= 256 && n <= 24576 && (n % 256) == 0;
 }
 static bool v7_wave102_eligible(const WeightConfig & c, int k, int n) {
     if (!c.v7() || !c.wave102) return false;
@@ -639,7 +643,7 @@ void CommonQ4Weight::upload(const void * raw, size_t bytes, bool neox_rope_perm)
         if (upload_sz > a.payload_bytes) throw std::runtime_error("Insufficient V7 wave capacity");
         std::vector<int8_t> v7buf(upload_sz, 0);
         std::vector<float> ws_cl;
-        const bool w60_contig_cl = use_wave60 && (a.n == 11008 || a.n == 5504);
+        const bool w60_contig_cl = use_wave60 && (a.n == 11008 || a.n == 5504 || a.n > a.k);
         if (use_wave60) {
             std::vector<float> d_rmax(a.n, 0.0f);
             ws.assign(a.n, 0.0f);
@@ -1149,6 +1153,13 @@ void ensure_w8_vendor(CommonQ4Workspace::Impl & s, int id) {
         check(xpu_memcpy(s.w8_i32->data(), eye.data(), eye.size(), XPU_HOST_TO_DEVICE));
         check(xpu_wait());
     }
+    if (!s.w8_tags) {
+        s.w8_tags.reset(new Buffer(id, aligned(2048 * 16 * 4)));
+        std::vector<float> tags(2048 * 16, 0.0f);
+        for (int i = 0; i < 2048; ++i) for (int j = 0; j < 4; ++j) tags[i * 16 + j] = (float)i;
+        check(xpu_memcpy(s.w8_tags->data(), tags.data(), tags.size() * 4, XPU_HOST_TO_DEVICE));
+        check(xpu_wait());
+    }
 }
 void * acquire_w8_scratch(CommonQ4Workspace::Impl & s, int id, size_t min_bytes, size_t & out_bytes) {
     size_t target = std::max(w8_scratch_target_bytes(), aligned(min_bytes));
@@ -1168,7 +1179,7 @@ void * acquire_w8_scratch(CommonQ4Workspace::Impl & s, int id, size_t min_bytes,
     return s.w8_hbm_scratch->data();
 }
 int launch_w8_quant(CommonQ4Workspace::Impl & s, int id, void * q, void * sc_rmax, const void * input, int m, int k, bool per_row) {
-    if (per_row && w8_quant_sdnn_enabled() && k <= 12288 && (k % 32) == 0) {
+    if (per_row && w8_quant_sdnn_enabled() && k <= 16384 && (k % 32) == 0) {
         m1_note_sdnn_clobber(id);
         native_launch(common_program(s, 62, "kunlun-quant-perrow-sdnn", true),
             {native_arg(q), native_arg(sc_rmax), native_arg(input), native_arg(m), native_arg(k)}, 8);
@@ -1204,7 +1215,7 @@ int launch_w8_quant(CommonQ4Workspace::Impl & s, int id, void * q, void * sc_rma
 }
 bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ4Info & a, const CommonQ4Weight::Impl & w,
                     const void * input, int m, InputType type, const CommonQ4ActivationLease::Impl * prepared) {
-    if (m == 1 && w.v7_ready && !w.v7_wave60 && type == InputType::f32 &&
+    if (m == 1 && w.v7_ready && type == InputType::f32 &&
         (!prepared || (prepared->storage && prepared->storage->v7_m1))) {
         select(id);
         void * aq = nullptr, * as = nullptr;
@@ -1222,7 +1233,18 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
         }
         void * z = nullptr; const void * W0 = w.storage;
         const void * ws0 = (w.v7_scales_prescaled && w.w8_scales) ? w.w8_scales->data() : nullptr;
-        if (w.v7_wave102) {
+        if (w.v7_wave60) {
+            ensure_w8_vendor(s, id);
+            const void * eye = s.w8_i32->data();
+            const void * tags = s.w8_tags->data();
+            const void * ws_cl0 = w.v7_ws_cl ? w.v7_ws_cl->data() : nullptr;
+            int pack_flags = 1 | ((w.v7_wave60_contig_cl ? 1 : 0) << 2);
+            native_launch(common_program(s, 68, "kunlun-q4-q8-gemv-wave60-gen", true),
+                {native_arg(y), native_arg(z), native_arg(z), native_arg(W0), native_arg(z), native_arg(z),
+                 native_arg(aq), native_arg(as), native_arg(ws_cl0), native_arg(z), native_arg(z),
+                 native_arg(eye), native_arg(tags),
+                 native_arg(n_val), native_arg(k_val), native_arg(pack_flags)}, 8);
+        } else if (w.v7_wave102) {
             ensure_w8_vendor(s, id);
             const void * eye = s.w8_i32->data();
             native_launch(common_program(s, 64, "kunlun-q4-q8-gemv-wave102", true),
@@ -1253,7 +1275,7 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
         ++s.stats.calls; ++matmuls[id];
         return true;
     }
-    if ((m >= 2 || w.v7_wave60) && type == InputType::f32 && w.w8_ready &&
+    if (m >= 2 && type == InputType::f32 && w.w8_ready &&
         (!prepared || (prepared->storage && prepared->storage->w8_pp))) {
         select(id);
         ensure_w8_vendor(s, id);
@@ -1287,7 +1309,7 @@ bool common_execute(CommonQ4Workspace::Impl & s, int id, void * y, const CommonQ
         if (w.w8_on_the_fly) {
             const int nt = a.n / 64, kb = a.k / 32;
             const int min_tiles = (w.v7_wave60 || w.v7_wave102) ? 4 : (w.v7_super96 ? 2 : 1);
-            const bool full_contig_dq = w.v7_wave60 && w.v7_wave60_contig_cl;
+            const bool full_contig_dq = w.v7_wave60 && w.v7_wave60_contig_cl && ((size_t)a.n * a.k <= 64ULL * 1024 * 1024);
             const size_t min_bytes = full_contig_dq ? ((size_t)a.n * a.k) : ((size_t)min_tiles * 64 * a.k);
             size_t scratch_bytes = 0;
             void * w8_buf = acquire_w8_scratch(s, id, min_bytes, scratch_bytes);

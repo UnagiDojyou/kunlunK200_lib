@@ -90,10 +90,37 @@ int device_count(int * n) {
 }
 void select(int id) { diagnostic_device=id; require(id >= 0 && id < 2); check(xpu_set_device(id)); }
 int wait() { return xpu_wait(); }
+struct F16MaxEntry {
+    uintptr_t base = 0;
+    size_t bytes = 0;
+    int k = 0, n = 0, n_tile = 0;
+    float global_max = 0.0f;
+    std::unique_ptr<Buffer> max_buf;
+};
+static std::vector<F16MaxEntry> f16_max_cache[2];
+static void f16_max_invalidate(int id, const void * ptr, size_t bytes) {
+    if (!ptr || !bytes) return;
+    const uintptr_t lo = (uintptr_t)ptr;
+    const uintptr_t hi = (lo <= UINTPTR_MAX - bytes) ? (lo + bytes) : UINTPTR_MAX;
+    const int d0 = (id >= 0 && id < 2) ? id : 0;
+    const int d1 = (id >= 0 && id < 2) ? id : 1;
+    for (int d = d0; d <= d1; ++d) {
+        auto & vec = f16_max_cache[d];
+        for (size_t i = 0; i < vec.size(); ) {
+            const uintptr_t eb = vec[i].base;
+            const uintptr_t ee = eb + vec[i].bytes;
+            if (lo < ee && eb < hi) {
+                vec.erase(vec.begin() + (ptrdiff_t)i);
+            } else {
+                ++i;
+            }
+        }
+    }
+}
 int copy(void * dst, const void * src, size_t bytes, CopyKind kind) {
     require(kind == host_to_device || kind == device_to_host || kind == device_to_device);
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    if(kind!=device_to_host)kv_copy_notice(dst,bytes);
+    if(kind!=device_to_host) { kv_copy_notice(dst,bytes); f16_max_invalidate(-1, dst, bytes); }
     auto direction = kind == host_to_device ? XPU_HOST_TO_DEVICE : kind == device_to_host ? XPU_DEVICE_TO_HOST : XPU_DEVICE_TO_DEVICE;
     return xpu_memcpy(dst, src, bytes, direction);
 }
@@ -109,7 +136,11 @@ void * allocate(int id, size_t bytes) {
 }
 void release(int id, void * ptr, size_t bytes) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    if (ptr) { select(id); kv_retire(id,ptr,std::max<size_t>(bytes,256)); check(xpu_free(ptr)); allocated[id] -= std::max<size_t>(bytes, 256); }
+    if (ptr) {
+        const size_t sz = std::max<size_t>(bytes, 256);
+        f16_max_invalidate(id, ptr, sz);
+        select(id); kv_retire(id,ptr,sz); check(xpu_free(ptr)); allocated[id] -= sz;
+    }
 }
 size_t allocated_bytes(int id) { require(id >= 0 && id < 2); return allocated[id].load(); }
 void peer(int dst, void * dp, int src, const void * sp, size_t bytes) {
@@ -274,34 +305,71 @@ void launch_mv(Kernel::Impl & fn, int id, void * y, const void * w, const void *
         if (fn.quant_size < x_bytes) { release(id, fn.quant, fn.quant_size); fn.quant = allocate(id, x_bytes); fn.quant_size = x_bytes; }
         require(fn.quant);
         const int n_tile = (n > 32768) ? 32768 : n;
-        const size_t y_tile_elems = (n > 32768) ? (size_t)n_tile : (size_t)batch * (size_t)n;
+        const int b_tile = (n > 32768) ? std::min(batch, 32) : batch;
+        const size_t y_tile_elems = (n > 32768) ? ((size_t)b_tile * (size_t)n_tile) : ((size_t)batch * (size_t)n);
         const size_t y_bytes = aligned(y_tile_elems * sizeof(float16));
         if (fn.correction_size < y_bytes) { release(id, fn.correction, fn.correction_size); fn.correction = allocate(id, y_bytes); fn.correction_size = y_bytes; }
         require(fn.correction);
         auto * x_f16 = (float16 *)fn.quant;
         auto * y_f16 = (float16 *)fn.correction;
         auto * x_max = (float *)fn.input_max;
-        auto * w_max = (float *)((char *)fn.input_max + 256);
         const auto * w_f16 = (const float16 *)w;
+        const size_t w_bytes = (size_t)n * (size_t)k * sizeof(float16);
+        const int n_tiles = (n + n_tile - 1) / n_tile;
+        char * w_max_base = nullptr;
+        float w_global_max = 0.0f;
+        for (auto & e : f16_max_cache[id]) {
+            if (e.base == (uintptr_t)w && e.bytes == w_bytes && e.k == k && e.n == n && e.n_tile == n_tile) {
+                w_max_base = (char *)e.max_buf->data();
+                w_global_max = e.global_max;
+                break;
+            }
+        }
+        if (!w_max_base) {
+            m1_note_sdnn_clobber(id);
+            if (f16_max_cache[id].size() >= 16) f16_max_cache[id].erase(f16_max_cache[id].begin());
+            F16MaxEntry entry;
+            entry.base = (uintptr_t)w; entry.bytes = w_bytes; entry.k = k; entry.n = n; entry.n_tile = n_tile;
+            entry.max_buf.reset(new Buffer(id, (size_t)n_tiles * 256));
+            w_max_base = (char *)entry.max_buf->data();
+            for (int ti = 0; ti < n_tiles; ++ti) {
+                const int n0 = ti * n_tile;
+                const int nc = std::min(n_tile, n - n0);
+                check(xdnn::findmax<float16>(fn.vendor, w_f16 + (size_t)n0 * (size_t)k,
+                                             (float *)(w_max_base + (size_t)ti * 256), (int)((size_t)nc * (size_t)k)));
+            }
+            check(xpu_wait());
+            for (int ti = 0; ti < n_tiles; ++ti) {
+                float tm = 0.0f;
+                check(xpu_memcpy(&tm, w_max_base + (size_t)ti * 256, sizeof(float), XPU_DEVICE_TO_HOST));
+                if (tm > w_global_max) w_global_max = tm;
+            }
+            entry.global_max = w_global_max;
+            f16_max_cache[id].push_back(std::move(entry));
+        }
         m1_note_sdnn_clobber(id);
         check(xdnn::cast<float, float16>(fn.vendor, (const float *)x, x_f16, (int)x_elems));
         if (n <= 32768) {
             check(xdnn::findmax<float16>(fn.vendor, x_f16, x_max, (int)x_elems));
-            check(xdnn::findmax<float16>(fn.vendor, w_f16, w_max, (int)((size_t)n * (size_t)k)));
             check(xdnn::fc<float16, float16, float16, int16_t>(
-                fn.vendor, x_f16, w_f16, y_f16, batch, n, k, false, true, x_max, w_max, nullptr));
+                fn.vendor, x_f16, w_f16, y_f16, batch, n, k, false, true, x_max, (const float *)w_max_base, nullptr));
             check(xdnn::cast<float16, float>(fn.vendor, y_f16, (float *)y, (int)((size_t)batch * (size_t)n)));
         } else {
-            for (int n0 = 0; n0 < n; n0 += n_tile) {
-                const int nc = std::min(n_tile, n - n0);
-                const float16 * w_slice = w_f16 + (size_t)n0 * (size_t)k;
-                check(xdnn::findmax<float16>(fn.vendor, w_slice, w_max, (int)((size_t)nc * (size_t)k)));
-                for (int b0 = 0; b0 < batch; ++b0) {
-                    const float16 * x_row = x_f16 + (size_t)b0 * (size_t)k;
-                    check(xdnn::findmax<float16>(fn.vendor, x_row, x_max, k));
+            for (int b0 = 0; b0 < batch; b0 += b_tile) {
+                const int bc = std::min(b_tile, batch - b0);
+                const float16 * x_chunk = x_f16 + (size_t)b0 * (size_t)k;
+                check(xdnn::findmax<float16>(fn.vendor, x_chunk, x_max, (int)((size_t)bc * (size_t)k)));
+                for (int ti = 0; ti < n_tiles; ++ti) {
+                    const int n0 = ti * n_tile;
+                    const int nc = std::min(n_tile, n - n0);
+                    const float16 * w_slice = w_f16 + (size_t)n0 * (size_t)k;
+                    const float * wm = (const float *)(w_max_base + (size_t)ti * 256);
                     check(xdnn::fc<float16, float16, float16, int16_t>(
-                        fn.vendor, x_row, w_slice, y_f16, 1, nc, k, false, true, x_max, w_max, nullptr));
-                    check(xdnn::cast<float16, float>(fn.vendor, y_f16, (float *)y + (size_t)b0 * (size_t)n + (size_t)n0, nc));
+                        fn.vendor, x_chunk, w_slice, y_f16, bc, nc, k, false, true, x_max, wm, nullptr));
+                    for (int r = 0; r < bc; ++r) {
+                        check(xdnn::cast<float16, float>(fn.vendor, y_f16 + (size_t)r * (size_t)nc,
+                                                         (float *)y + (size_t)(b0 + r) * (size_t)n + (size_t)n0, nc));
+                    }
                 }
             }
         }

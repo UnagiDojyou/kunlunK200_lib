@@ -97,9 +97,9 @@ struct __attribute__((visibility("hidden"))) CommonQ4Workspace::Impl {
     bool crop_only=false,crop_running=false;
     std::function<void()> pending;
     int tp_pair_glu_gate=-1;
-    Kernel::Impl programs[68];
+    Kernel::Impl programs[70];
     xdnn::Context * w8_vendor = nullptr;
-    std::unique_ptr<Buffer> w8_tmp, w8_d127, w8_d1, w8_q16, w8_dmax, w8_abs, w8_inv, w8_norm, w8_i32, w8_hbm_scratch;
+    std::unique_ptr<Buffer> w8_tmp, w8_d127, w8_d1, w8_q16, w8_dmax, w8_abs, w8_inv, w8_norm, w8_i32, w8_tags, w8_hbm_scratch;
     CommonQ4TPStatistics tp_stats{};
     std::unique_ptr<Buffer> tp_peer,tp_status;
     CommonQ4PairStatistics pair_stats{};

@@ -6,8 +6,8 @@ namespace kunlun {
 // Fast M=1 Decode workspace and async submit API for Kunlun K200 (KL1)
 namespace detail __attribute__((visibility("hidden"))) {
 
-static std::atomic<uint64_t> m1_kv_inval_epoch[2]{};
-static std::atomic<uint64_t> m1_sig_epoch[2]{1, 1};
+std::atomic<uint64_t> m1_kv_inval_epoch[2]{};
+std::atomic<uint64_t> m1_sig_epoch[2]{1, 1};
 void m1_note_sdnn_clobber(int id) { if (id >= 0 && id < 2) m1_sig_epoch[id].fetch_add(1, std::memory_order_relaxed); }
 
 void m1_note_kv_invalidation(int id) {

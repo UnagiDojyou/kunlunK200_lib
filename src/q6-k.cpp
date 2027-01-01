@@ -389,7 +389,7 @@ void Q6KWeight::upload(const void *raw, size_t bytes) {
 }
 struct Q6KWorkspace::Impl {
     int id=-1;
-    Kernel::Impl programs[8];
+    Kernel::Impl programs[10];
     xdnn::Context * w8_vendor = nullptr;
     std::unique_ptr<Buffer> quant,scales,partial,shard_output,w8_tmp,w8_d127;
     Q6KStatistics stats{};
@@ -453,18 +453,30 @@ void q6_k_matmul(Q6KWorkspace &workspace, int id, void *y, const Q6KWeight &weig
             check(xpu_wait());
         }
         native_reserve(s.quant, id, aligned((size_t)2 * m * a.k));
-        native_reserve(s.scales, id, aligned((size_t)m * 4 + 256));
+        native_reserve(s.scales, id, aligned((size_t)2 * m * 4 + 256));
         native_reserve(s.w8_tmp, id, aligned((size_t)2 * m * a.n * 4));
-        load_kernel(s.programs[4], "kunlun-quant-2pass-i8", id, false);
-        load_kernel(s.programs[5], "kunlun-combine-2pass", id, false);
         void * q = s.quant->data(), * sc = s.scales->data(), * tmp = s.w8_tmp->data();
         const int8_t * wp = (const int8_t *)weight.impl_->w8_data->data();
         const void * ws = (const float *)weight.impl_->w8_scales->data();
         const float * d127 = (const float *)s.w8_d127->data();
         int m_val = m, n_val = a.n, k_val = a.k;
-        native_launch(s.programs[4], {native_arg(q), native_arg(sc), native_arg(x), native_arg(m_val), native_arg(k_val)}, 16);
-        check(xdnn::fc<int8_t, int8_t, float, int8_t>(s.w8_vendor, (const int8_t *)q, wp, (float *)tmp, 2 * m, a.n, a.k, false, true, d127, d127, nullptr));
-        native_launch(s.programs[5], {native_arg(y), native_arg(tmp), native_arg(sc), native_arg(ws), native_arg(m_val), native_arg(n_val), native_arg(n_val)}, 16);
+        if (a.k <= 16384 && (a.k % 32) == 0) {
+            m1_note_sdnn_clobber(id);
+            load_kernel(s.programs[8], "kunlun-quant-perrow-sdnn", id, true);
+            load_kernel(s.programs[9], "kunlun-combine-2pass-pt-tile", id, false);
+            native_launch(s.programs[8], {native_arg(q), native_arg(sc), native_arg(x), native_arg(m_val), native_arg(k_val)}, 8);
+            check(xdnn::fc<int8_t, int8_t, float, int8_t>(s.w8_vendor, (const int8_t *)q, wp, (float *)tmp, 2 * m, a.n, a.k, false, true, d127, d127, nullptr));
+            int z0 = 0, qmode = 2;
+            native_launch(s.programs[9], {native_arg(y), native_arg(tmp), native_arg(sc), native_arg(ws),
+                                          native_arg(m_val), native_arg(n_val), native_arg(z0), native_arg(n_val),
+                                          native_arg(n_val), native_arg(qmode)}, 16);
+        } else {
+            load_kernel(s.programs[4], "kunlun-quant-2pass-i8", id, false);
+            load_kernel(s.programs[5], "kunlun-combine-2pass", id, false);
+            native_launch(s.programs[4], {native_arg(q), native_arg(sc), native_arg(x), native_arg(m_val), native_arg(k_val)}, 16);
+            check(xdnn::fc<int8_t, int8_t, float, int8_t>(s.w8_vendor, (const int8_t *)q, wp, (float *)tmp, 2 * m, a.n, a.k, false, true, d127, d127, nullptr));
+            native_launch(s.programs[5], {native_arg(y), native_arg(tmp), native_arg(sc), native_arg(ws), native_arg(m_val), native_arg(n_val), native_arg(n_val)}, 16);
+        }
         check(xpu_wait());
         ++s.stats.calls; ++matmuls[id];
         return;

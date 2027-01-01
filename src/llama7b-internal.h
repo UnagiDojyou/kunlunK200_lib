@@ -6,6 +6,9 @@ namespace kunlun {
 
 namespace detail __attribute__((visibility("hidden"))) {
 
+extern std::atomic<uint64_t> m1_kv_inval_epoch[2];
+extern std::atomic<uint64_t> m1_sig_epoch[2];
+
 struct M1RopeKvCfgDevice {
     unsigned long long q_f16;
     unsigned long long q_ranges;

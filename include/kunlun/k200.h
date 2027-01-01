@@ -830,4 +830,115 @@ private:
 };
 
 void pp_prefill_execute(PPPrefillWorkspace & ws, const PPPrefillRunSpec & spec);
+
+struct GenericM1LayerSpec {
+    const void * attn_norm_w = nullptr;
+    float attn_eps = 1e-5f;
+    const CommonQ4Weight * wq = nullptr;
+    const CommonQ4Weight * wk = nullptr;
+    const CommonQ4Weight * wv = nullptr;
+    const CommonQ4Weight * wwo = nullptr;
+    void * k_cache = nullptr;
+    void * v_cache = nullptr;
+    const void * ffn_norm_w = nullptr;
+    float ffn_eps = 1e-5f;
+    const CommonQ4Weight * wg = nullptr;
+    const CommonQ4Weight * wu = nullptr;
+    const CommonQ4Weight * wd = nullptr;
+    bool swap_glu = false;
+};
+
+struct GenericM1RunSpec {
+    int device = 0;
+    int n_embd = 0;
+    int n_ff = 0;
+    int n_head = 32;
+    int n_head_kv = 32;
+    int head_dim = 128;
+    int pos_host = 0;
+    const void * pos_ptr = nullptr;
+    float attn_scale = 0.0883883476f;
+    float rope_freq_base = 10000.0f;
+    float rope_freq_scale = 1.0f;
+    bool rope_neox = false;
+    const float * rope_freq_factors = nullptr;
+    const void * embd_f32 = nullptr;
+    const GenericM1LayerSpec * layers = nullptr;
+    int n_layers = 0;
+    const void * final_norm_w = nullptr;
+    float final_eps = 1e-5f;
+    void * final_norm_f32 = nullptr;
+    void * final_add_out = nullptr;
+};
+
+class GenericM1Workspace {
+public:
+    GenericM1Workspace();
+    ~GenericM1Workspace();
+    GenericM1Workspace(const GenericM1Workspace &) = delete;
+    GenericM1Workspace & operator=(const GenericM1Workspace &) = delete;
+    struct Impl;
+private:
+    Impl * impl_;
+    friend void generic_m1_execute(GenericM1Workspace & ws, const GenericM1RunSpec & spec);
+};
+
+void generic_m1_execute(GenericM1Workspace & ws, const GenericM1RunSpec & spec);
+
+struct GenericPPLayerSpec {
+    const void * attn_norm_w = nullptr;
+    float attn_eps = 1e-5f;
+    const CommonQ4Weight * wq = nullptr;
+    const CommonQ4Weight * wk = nullptr;
+    const CommonQ4Weight * wv = nullptr;
+    const CommonQ4Weight * wwo = nullptr;
+    void * k_cache = nullptr;
+    void * v_cache = nullptr;
+    const void * ffn_norm_w = nullptr;
+    float ffn_eps = 1e-5f;
+    const CommonQ4Weight * wg = nullptr;
+    const CommonQ4Weight * wu = nullptr;
+    const CommonQ4Weight * wd = nullptr;
+    bool swap_glu = false;
+    bool attn_only = false;
+    void * wo_out_f32 = nullptr;
+};
+
+struct GenericPPRunSpec {
+    int device = 0;
+    int M = 0;
+    int n_embd = 0;
+    int n_ff = 0;
+    int n_head = 32;
+    int n_head_kv = 32;
+    int head_dim = 128;
+    int pos0 = 0;
+    int slot0 = 0;
+    float rope_freq_base = 10000.0f;
+    float rope_freq_scale = 1.0f;
+    bool rope_neox = false;
+    const float * rope_freq_factors = nullptr;
+    float attn_scale = 0.0883883476f;
+    const void * embd_f32 = nullptr;
+    const GenericPPLayerSpec * layers = nullptr;
+    int n_layers = 0;
+    const void * final_norm_w = nullptr;
+    float final_eps = 1e-5f;
+    void * final_norm_out = nullptr;
+    void * last_res_out = nullptr;
+};
+
+class GenericPPWorkspace {
+public:
+    GenericPPWorkspace();
+    ~GenericPPWorkspace();
+    GenericPPWorkspace(const GenericPPWorkspace &) = delete;
+    GenericPPWorkspace & operator=(const GenericPPWorkspace &) = delete;
+    struct Impl;
+private:
+    Impl * impl_;
+    friend void generic_pp_prefill_execute(GenericPPWorkspace & ws, const GenericPPRunSpec & spec);
+};
+
+void generic_pp_prefill_execute(GenericPPWorkspace & ws, const GenericPPRunSpec & spec);
 }
