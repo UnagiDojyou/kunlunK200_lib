@@ -25,17 +25,25 @@ __global__ void kunlun_pp_kv_unpack(
         sync();
         if (cid == 0 && st < my_rows) {
             const int r = cl + (st << 2), b = st & 1;
-            auto kp = gptr_cf16(K_cache, (long long)r * 4096);
+            const int blk = r >> 6, br = r & 63;
             xfence_lock(DMAIN_0);
-            dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(kp), 0.f);
-            dma_i((float *)(b * 16384), lowptr(kp), 8192);
+            for (int g = 0; g < 8; ++g) {
+                auto kp = gptr_cf16(K_cache, (long long)blk * 262144LL + (long long)g * 32768LL + (long long)br * 512LL);
+                dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(kp), 0.f);
+                dma_i((float *)(b * 16384 + g * 2048), lowptr(kp), 1024);
+            }
             held = 1;
         } else if (cid == 1 && st < my_rows) {
             const int r = cl + (st << 2), b = st & 1;
-            auto vp = gptr_cf16(V_cache, (long long)r * 4096);
+            const int b128 = r >> 7, pr128 = r & 127;
             xfence_lock(DMAIN_1);
-            dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(vp), 0.f);
-            dma_i((float *)(b * 16384), lowptr(vp), 8192);
+            for (int g = 0; g < 8; ++g) {
+                const int half_g = g & 1, cl_g = g >> 1;
+                auto vp = gptr_cf16(V_cache, (long long)b128 * 524288LL + (long long)half_g * 262144LL + (long long)cl_g * 65536LL + (long long)pr128 * 16LL);
+                dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(vp), 0.f);
+                dma_cfg_2d(32, 64, 4096);
+                dma_i_2d((float *)(b * 16384 + g * 2048), lowptr(vp), 32);
+            }
             held = 1;
         } else if (cid == 3 && st >= 1 && st <= my_rows) {
             const int b = (st - 1) & 1;

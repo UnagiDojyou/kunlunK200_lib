@@ -42,6 +42,10 @@ namespace detail __attribute__((visibility("hidden"))) {
 
 void m1_note_sdnn_clobber(int id);
 void m1_note_kv_invalidation(int id);
+int  m1_get_v_t128_blocks(int id, int layer);
+void m1_set_v_t128_blocks(int id, int layer, int n);
+int  m1_get_v_contig_blk(int id, int layer);
+void m1_set_v_contig_blk(int id, int layer, int blk);
 extern std::recursive_mutex mutex;
 extern std::atomic<size_t> matmuls[2];
 extern std::atomic<size_t> peer_copies;

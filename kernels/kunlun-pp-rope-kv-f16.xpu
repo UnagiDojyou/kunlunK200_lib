@@ -133,63 +133,74 @@ __global__ void kunlun_pp_rope_kv_f16(const void *desc_g) {
             }
         } else if (cid == 6 && st >= 3 && st <= total + 2) {
             const int idx = st - 3, grp = idx & 3, b = idx & 1;
-            v16f32 *l2r = &((v16f32 *)0)[b * 1024];
-            xfence_lock(RS);
-            if (grp < 2) {
-                v16f32 *l2e = &((v16f32 *)0)[b * 1024];
-                rs_col_cfg_stride(1, 32, 1); rs_col_cfg_loop(16);
-                for (int t = 0; t < 4; ++t) for (int k = 0; k < 4; ++k) {
-                    rs_col_batch(&l2r[  0 + t * 8 + k    ][0], &l2e[  0 + t * 64 + k * 16][0], NBANKS);
-                    rs_col_batch(&l2r[  0 + t * 8 + k + 4][0], &l2e[256 + t * 64 + k * 16][0], NBANKS);
-                    rs_col_batch(&l2r[512 + t * 8 + k    ][0], &l2e[512 + t * 64 + k * 16][0], NBANKS);
-                    rs_col_batch(&l2r[512 + t * 8 + k + 4][0], &l2e[768 + t * 64 + k * 16][0], NBANKS);
+            if (grp != 2) {
+                v16f32 *l2r = &((v16f32 *)0)[b * 1024];
+                xfence_lock(RS);
+                if (grp < 2) {
+                    v16f32 *l2e = &((v16f32 *)0)[b * 1024];
+                    rs_col_cfg_stride(1, 32, 1); rs_col_cfg_loop(16);
+                    for (int t = 0; t < 4; ++t) for (int k = 0; k < 4; ++k) {
+                        rs_col_batch(&l2r[  0 + t * 8 + k    ][0], &l2e[  0 + t * 64 + k * 16][0], NBANKS);
+                        rs_col_batch(&l2r[  0 + t * 8 + k + 4][0], &l2e[256 + t * 64 + k * 16][0], NBANKS);
+                        rs_col_batch(&l2r[512 + t * 8 + k    ][0], &l2e[512 + t * 64 + k * 16][0], NBANKS);
+                        rs_col_batch(&l2r[512 + t * 8 + k + 4][0], &l2e[768 + t * 64 + k * 16][0], NBANKS);
+                    }
+                } else {
+                    v16f32 *l2e = &((v16f32 *)0)[0];
+                    rs_row_cfg_stride(1, 4); rs_row_cfg_loop(256);
+                    for (int t = 0; t < 4; ++t) rs_row_batch(&l2r[t][0], &l2e[t * 256][0], NBANKS);
                 }
-            } else if (grp == 2) {
-                v16f32 *l2e = &((v16f32 *)0)[0];
-                rs_row_cfg_stride(1, 1); rs_row_cfg_loop(1024);
-                rs_row_batch(&l2r[0][0], &l2e[0][0], NBANKS);
-            } else {
-                v16f32 *l2e = &((v16f32 *)0)[0];
-                rs_row_cfg_stride(1, 4); rs_row_cfg_loop(256);
-                for (int t = 0; t < 4; ++t) rs_row_batch(&l2r[t][0], &l2e[t * 256][0], NBANKS);
+                held = 1;
             }
-            held = 1;
         } else if (cid == 7 && st >= 4 && st <= total + 3) {
             const int idx = st - 4, s = idx >> 2, grp = idx & 3, r0 = (cl + (s << 2)) << 2, b = idx & 1;
-            const int l2r_base = b * 65536;
-            xfence_lock(DMAOUT);
-            if (grp == 0) {
-                const int qb = r0 >> 6, qr = r0 & 63;
-                auto qp = gptr_f16(d.Q_hmd, ((long long)qb * 32 * 64 + qr) * 128);
-                dma_cfg(DMA_GM | DMA_FP16 | highptr(qp), DMA_L2R | DMA_FP32, 0.f);
-                dma_cfg_2d(32, 64 * 256, 2048);
-                dma_o_2d(lowptr(qp), (v16f32 *)l2r_base, 2048);
-            } else if (grp == 1) {
-                const int kp_pos = d.pos0 + r0;
-                const int kb = kp_pos >> 6, kr = kp_pos & 63;
-                auto kp = gptr_f16(d.K_hsd, ((long long)kb * 32 * 64 + kr) * 128);
-                dma_cfg(DMA_GM | DMA_FP16 | highptr(kp), DMA_L2R | DMA_FP32, 0.f);
-                dma_cfg_2d(32, 64 * 256, 2048);
-                dma_o_2d(lowptr(kp), (v16f32 *)l2r_base, 2048);
-                if (d.K_cache) {
-                    for (int t = 0; t < 4; ++t) {
-                        auto kc = gptr_f16(d.K_cache, (long long)(d.slot0 + r0 + t) * 4096);
-                        dma_cfg(DMA_GM | DMA_FP16 | highptr(kc), DMA_L2R | DMA_FP32, 0.f);
-                        dma_cfg_2d(32, 256, 2048);
-                        dma_o_2d(lowptr(kc), (v16f32 *)(l2r_base + t * 512), 512);
+            if (grp != 2) {
+                const int l2r_base = b * 65536;
+                xfence_lock(DMAOUT);
+                if (grp == 0) {
+                    const int qb = r0 >> 6, qr = r0 & 63;
+                    auto qp = gptr_f16(d.Q_hmd, ((long long)qb * 32 * 64 + qr) * 128);
+                    dma_cfg(DMA_GM | DMA_FP16 | highptr(qp), DMA_L2R | DMA_FP32, 0.f);
+                    dma_cfg_2d(32, 64 * 256, 2048);
+                    dma_o_2d(lowptr(qp), (v16f32 *)l2r_base, 2048);
+                } else if (grp == 1) {
+                    const int kp_pos = d.pos0 + r0;
+                    const int kb = kp_pos >> 6, kr = kp_pos & 63;
+                    auto kp = gptr_f16(d.K_hsd, ((long long)kb * 32 * 64 + kr) * 128);
+                    dma_cfg(DMA_GM | DMA_FP16 | highptr(kp), DMA_L2R | DMA_FP32, 0.f);
+                    dma_cfg_2d(32, 64 * 256, 2048);
+                    dma_o_2d(lowptr(kp), (v16f32 *)l2r_base, 2048);
+                    if (d.K_cache) {
+                        for (int t = 0; t < 4; ++t) {
+                            const int sl = d.slot0 + r0 + t;
+                            const int blk = sl >> 6, br = sl & 63;
+                            for (int g = 0; g < 8; ++g) {
+                                auto kc = gptr_f16(d.K_cache, (long long)blk * 262144LL + (long long)g * 32768LL + (long long)br * 512LL);
+                                dma_cfg(DMA_GM | DMA_FP16 | highptr(kc), DMA_L2R | DMA_FP32, 0.f);
+                                dma_cfg_2d(4, 256, 2048);
+                                dma_o_2d(lowptr(kc), (v16f32 *)(l2r_base + g * 8192 + t * 512), 512);
+                            }
+                        }
+                    }
+                } else {
+                    auto vp = gptr_f16(d.V_htd, (long long)(d.pos0 + r0) * 16);
+                    dma_cfg(DMA_GM | DMA_FP16 | highptr(vp), DMA_L2R | DMA_FP32, 0.f);
+                    dma_cfg_2d(256, d.S_cap * 32, 256);
+                    dma_o_2d(lowptr(vp), (v16f32 *)l2r_base, 256);
+                    if (d.V_cache) {
+                        const int sl0 = d.slot0 + r0;
+                        const int b128 = sl0 >> 7, pr128 = sl0 & 127;
+                        for (int g = 0; g < 8; ++g) {
+                            const int half_g = g & 1, cl_g = g >> 1;
+                            auto vc = gptr_f16(d.V_cache, (long long)b128 * 524288LL + (long long)half_g * 262144LL + (long long)cl_g * 65536LL + (long long)pr128 * 16LL);
+                            dma_cfg(DMA_GM | DMA_FP16 | highptr(vc), DMA_L2R | DMA_FP32, 0.f);
+                            dma_cfg_2d(32, 4096, 256);
+                            dma_o_2d(lowptr(vc), (v16f32 *)(l2r_base + g * 8192), 256);
+                        }
                     }
                 }
-            } else if (grp == 2) {
-                auto vc = gptr_f16(d.V_cache, (long long)(d.slot0 + r0) * 4096);
-                dma_cfg(DMA_GM | DMA_FP16 | highptr(vc), DMA_L2R | DMA_FP32, 0.f);
-                dma_o(lowptr(vc), (v16f32 *)l2r_base, 65536);
-            } else {
-                auto vp = gptr_f16(d.V_htd, (long long)(d.pos0 + r0) * 16);
-                dma_cfg(DMA_GM | DMA_FP16 | highptr(vp), DMA_L2R | DMA_FP32, 0.f);
-                dma_cfg_2d(256, d.S_cap * 32, 256);
-                dma_o_2d(lowptr(vp), (v16f32 *)l2r_base, 256);
+                held = 1;
             }
-            held = 1;
         }
     }
     if (held) { xfence_unlock(my_eng); }

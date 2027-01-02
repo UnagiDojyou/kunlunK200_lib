@@ -90,8 +90,10 @@ struct M1FusedRopeFaCfgDev {
     uint64_t sig_ktbl, sig_btbl, pos_ptr;
     int32_t  pos_arg, s_aligned, kv_stride_elems, reset_peaks;
     float    scale;
-    int32_t  out_f16, pad0;
+    int32_t  out_f16, pad0, pad1;
+    uint64_t tags;
 };
+static_assert(sizeof(M1FusedRopeFaCfgDev) == 160, "M1FusedRopeFaCfgDev layout mismatch");
 struct M1LmHeadW8LfCfgDev {
     uint64_t y, w, ws, act_q, act_s, tags;
     int32_t  my_tiles, pad;
@@ -138,6 +140,7 @@ struct __attribute__((visibility("hidden"))) M1DecodeWorkspace::Impl {
     Kernel::Impl k_gemv_wo_u64;
     Kernel::Impl k_rope_kv_h32;
     Kernel::Impl k_flash_attn_fused_h32;
+    Kernel::Impl k_vcache_t128;
     Kernel::Impl k_gemv_down_k11008;
     Kernel::Impl k_lmhead_w8;
     Kernel::Impl k_gemv_wave102;
@@ -209,7 +212,7 @@ struct __attribute__((visibility("hidden"))) M1DecodeWorkspace::Impl {
     ~Impl() {
         if (vendor) xdnn::destroy_context(vendor);
         for (auto * k : {&k_gemv_s96, &k_gemv_gen, &k_sum_rms, &k_sum_rms_4cl, &k_swiglu, &k_gu_swiglu, &k_quant,
-                         &k_rope_kv, &k_softmax, &k_flash_kq, &k_flash_pv, &k_flash_attn_fused, &k_gemv_down_u86, &k_gemv_wo_u64, &k_rope_kv_h32, &k_flash_attn_fused_h32, &k_gemv_down_k11008, &k_lmhead_w8, &k_gemv_wave102, &k_gu_swiglu_wave102, &k_rope_flash_attn_h32, &k_gemv_wave60, &k_tp_gemv, &k_tp_gu, &k_gu_swiglu_wave60, &k_gu_down_wave60, &k_tp_gu4, &k_tp_gud4, &k_qkv1_rms_wave60, &k_rope_fa_wo_h16, &k_gu_pp4, &k_down_pp4, &k_fused_rope_fa_h32, &k_fused_rope_fa_h16, &k_sdnn_rms_pt, &k_lmhead_w8_lf, &k_pack_lf, &k_pack_qkv1, &k_pack_qkv1_tp}) {
+                         &k_rope_kv, &k_softmax, &k_flash_kq, &k_flash_pv, &k_flash_attn_fused, &k_gemv_down_u86, &k_gemv_wo_u64, &k_rope_kv_h32, &k_flash_attn_fused_h32, &k_vcache_t128, &k_gemv_down_k11008, &k_lmhead_w8, &k_gemv_wave102, &k_gu_swiglu_wave102, &k_rope_flash_attn_h32, &k_gemv_wave60, &k_tp_gemv, &k_tp_gu, &k_gu_swiglu_wave60, &k_gu_down_wave60, &k_tp_gu4, &k_tp_gud4, &k_qkv1_rms_wave60, &k_rope_fa_wo_h16, &k_gu_pp4, &k_down_pp4, &k_fused_rope_fa_h32, &k_fused_rope_fa_h16, &k_sdnn_rms_pt, &k_lmhead_w8_lf, &k_pack_lf, &k_pack_qkv1, &k_pack_qkv1_tp}) {
             if (k->code) xpu_free(k->code);
         }
     }
@@ -322,7 +325,7 @@ struct __attribute__((visibility("hidden"))) PPPrefillWorkspace::Impl {
     int id = -1;
     bool initialized = false;
     Kernel::Impl k_gemm{}, k_gu{}, k_gemm_w4{}, k_gu_w4{}, k_rms{}, k_rope{}, k_unpk{}, k_mask{}, k_aout{}, k_chunk_sm{}, k_fa{}, k_rope_f16{};
-    Kernel::Impl k_dq_ppw8{}, k_dq_ppw8_cdnn{}, k_dq_pair{}, k_deint_qk{}, k_neox2norm{};
+    Kernel::Impl k_dq_ppw8{}, k_dq_ppw8_cdnn{}, k_dq_pair{}, k_deint_qk{}, k_neox2norm{}, k_vcache_t128{};
     XPUStream stream_cdnn = nullptr;
     int cos_cache_mc = -1, cos_cache_pos0 = -1;
     float cos_cache_base = 0.0f, cos_cache_scale = 0.0f;
@@ -353,7 +356,7 @@ struct __attribute__((visibility("hidden"))) PPPrefillWorkspace::Impl {
         if (id >= 0) {
             select(id); xpu_wait();
             if (stream_cdnn) { xpu_wait(stream_cdnn); xpu_stream_destroy(stream_cdnn); stream_cdnn = nullptr; }
-            for (auto * k : {&k_gemm, &k_gu, &k_gemm_w4, &k_gu_w4, &k_rms, &k_rope, &k_unpk, &k_mask, &k_aout, &k_chunk_sm, &k_fa, &k_rope_f16, &k_dq_ppw8, &k_dq_ppw8_cdnn, &k_dq_pair, &k_deint_qk, &k_neox2norm}) {
+            for (auto * k : {&k_gemm, &k_gu, &k_gemm_w4, &k_gu_w4, &k_rms, &k_rope, &k_unpk, &k_mask, &k_aout, &k_chunk_sm, &k_fa, &k_rope_f16, &k_dq_ppw8, &k_dq_ppw8_cdnn, &k_dq_pair, &k_deint_qk, &k_neox2norm, &k_vcache_t128}) {
                 if (k->code) { xpu_free(k->code); k->code = nullptr; }
             }
             if (persist_k_raw) { xpu_free(persist_k_raw); persist_k_raw = nullptr; }
@@ -413,6 +416,7 @@ struct __attribute__((visibility("hidden"))) PPPrefillWorkspace::Impl {
         load_kernel(k_dq_ppw8_cdnn, "kunlun-v7-wave60-dequant-ppw8-cdnn", device, false);
         load_kernel(k_deint_qk, "kunlun-pp-deinterleave-qk",     device, false);
         load_kernel(k_neox2norm,"kunlun-pp-neox-to-norm-f16",    device, false);
+        load_kernel(k_vcache_t128, "kunlun-m1-vcache-t128",       device, true);
         check(xpu_stream_create(&stream_cdnn));
         for (int retry = 0; retry < 2 && pp_same_queue(device); ++retry) {
             check(xpu_stream_destroy(stream_cdnn));

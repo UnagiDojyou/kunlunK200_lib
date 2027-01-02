@@ -166,17 +166,27 @@ __global__ void kunlun_pp_rope_kv(const PPRopeKVDesc *desc_g)
                 dma_cfg(DMA_GM | DMA_FP32 | highptr(kp), DMA_L2R | DMA_FP32, 0.f);
                 dma_cfg_2d(32, d.S * 512, 512);
                 dma_o_2d(lowptr(kp), l2r, 512);
-                auto kc = gptr_f16(d.K_cache, (long long)(d.slot0 + r) * 4096);
-                dma_cfg(DMA_GM | DMA_FP16 | highptr(kc), DMA_L2R | DMA_FP32, 0.f);
-                dma_o(lowptr(kc), l2r, 16384);
+                const int sl = d.slot0 + r;
+                const int blk = sl >> 6, br = sl & 63;
+                for (int g = 0; g < 8; ++g) {
+                    auto kc = gptr_f16(d.K_cache, (long long)blk * 262144LL + (long long)g * 32768LL + (long long)br * 512LL);
+                    dma_cfg(DMA_GM | DMA_FP16 | highptr(kc), DMA_L2R | DMA_FP32, 0.f);
+                    dma_o(lowptr(kc), l2r + g * 32, 2048);
+                }
             } else {
                 auto vp = gptr_f32(d.V_hsd, (long long)(d.pos0 + r) * 128);
                 dma_cfg(DMA_GM | DMA_FP32 | highptr(vp), DMA_L2R | DMA_FP32, 0.f);
                 dma_cfg_2d(32, d.S * 512, 512);
                 dma_o_2d(lowptr(vp), l2r, 512);
-                auto vc = gptr_f16(d.V_cache, (long long)(d.slot0 + r) * 4096);
-                dma_cfg(DMA_GM | DMA_FP16 | highptr(vc), DMA_L2R | DMA_FP32, 0.f);
-                dma_o(lowptr(vc), l2r, 16384);
+                const int sl = d.slot0 + r;
+                const int b128 = sl >> 7, pr128 = sl & 127;
+                for (int g = 0; g < 8; ++g) {
+                    const int half_g = g & 1, cl_g = g >> 1;
+                    auto vc = gptr_f16(d.V_cache, (long long)b128 * 524288LL + (long long)half_g * 262144LL + (long long)cl_g * 65536LL + (long long)pr128 * 16LL);
+                    dma_cfg(DMA_GM | DMA_FP16 | highptr(vc), DMA_L2R | DMA_FP32, 0.f);
+                    dma_cfg_2d(32, 4096, 64);
+                    dma_o_2d(lowptr(vc), l2r + g * 32, 64);
+                }
             }
             held = 1;
         }

@@ -615,6 +615,29 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 mark(t_norm);
             }
 
+            if (pos0 > 0) {
+                const int cur_t128 = m1_get_v_t128_blocks(spec.device, l);
+                if (cur_t128 > 0) {
+                    int b0 = 0, b1 = cur_t128, dir1 = 1, zpos = 0;
+                    void * nullp = nullptr;
+                    native_launch(ws.k_vcache_t128, {
+                        native_arg(L.v_cache), native_arg(nullp), native_arg(nullp), native_arg(nullp),
+                        native_arg(b0), native_arg(b1), native_arg(dir1), native_arg(zpos)
+                    }, 8);
+                    m1_set_v_t128_blocks(spec.device, l, 0);
+                }
+                const int cur_contig = m1_get_v_contig_blk(spec.device, l);
+                if (cur_contig >= 0) {
+                    int b0 = cur_contig, b1 = cur_contig + 1, dir4 = 4, zpos = 0;
+                    void * nullp = nullptr;
+                    native_launch(ws.k_vcache_t128, {
+                        native_arg(L.v_cache), native_arg(nullp), native_arg(nullp), native_arg(nullp),
+                        native_arg(b0), native_arg(b1), native_arg(dir4), native_arg(zpos)
+                    }, 8);
+                    m1_set_v_contig_blk(spec.device, l, -1);
+                }
+            }
+
             auto prefetch_after_rope = [&]() {
                 if (!launch_next_cd_qk) return;
                 const auto & next = spec.layers[l + 1];
