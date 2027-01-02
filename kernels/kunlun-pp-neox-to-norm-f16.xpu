@@ -2,7 +2,7 @@
 
 // FP16 K_cache conversion from NeoX [e0..e63, o0..o63] back to norm [e0, o0, ..., e63, o63].
 // When k_hsd != nullptr, reads directly from K_hsd [M/64][32H][64][128] FP16 and writes K_cache
-// [slot0+t][32H][128] FP16 (eliminating strided K_cache writes from SDNN k_rope_f16).
+// [block64][8][token64][512] FP16 (eliminating strided K_cache writes from SDNN k_rope_f16).
 __global__ void kunlun_pp_neox_to_norm_f16(
     unsigned short *k_cache, const unsigned short *k_hsd, int slot0, int pos0, int M, int do_perm)
 {

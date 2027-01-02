@@ -34,42 +34,37 @@ __global__ void kunlun_m1_vcache_t128(
     const int cl = cluster_id();
     const int cid = core_id();
 
+    float kmax = 0.f, vmax = 0.f;
     if (dir == 2) {
         if (cid == 0 || cid == 1) {
             const int dev = (cid == 0) ? DMAIN_0 : DMAIN_1;
             const int dst_sram = (cid == 0) ? DMA_L2_0 : DMA_L2_1;
             const int g = cl * 2 + cid;
-            const int q_tok = pos_host >> 2;
-            const int k_full_b = q_tok >> 6;
-            const int k_rem = q_tok & 63;
-            const int v_full_b = q_tok >> 7;
-            const int v_rem = q_tok & 127;
-            float kmax = 0.f, vmax = 0.f;
-
-            const int k_chunks = k_full_b * 16;
-            for (int c = g; c < k_chunks; c += 8) {
-                float v = dma_findmax_f16(dev, dst_sram, cid, k_cache + (long long)c * 16384LL, 32768);
-                if (v > kmax) kmax = v;
+            // Full unconverted blocks are scanned by the free DMA port
+            // during transpose. Cover the existing prefix and the exact tail here.
+            const int k_full_b = pos_host >> 6;
+            const int k_rem = pos_host & 63;
+            const int v_full_b = pos_host >> 7;
+            const int v_rem = pos_host & 127;
+            for (int c = g; c < b_start * 16; c += 8) {
+                const long long off = (long long)c * 32768LL;
+                float k = dma_findmax_f16(dev, dst_sram, cid, k_cache + off, 65536);
+                float v = dma_findmax_f16(dev, dst_sram, cid, v_cache + off, 65536);
+                if (k > kmax) kmax = k;
+                if (v > vmax) vmax = v;
+            }
+            if (v_rem >= 64) {
+                const long long off = (long long)v_full_b * 524288LL + (long long)g * 32768LL;
+                float k = dma_findmax_f16(dev, dst_sram, cid, k_cache + off, 65536);
+                if (k > kmax) kmax = k;
             }
             if (k_rem > 0) {
                 _global_ptr_ const unsigned short *kp =
                     k_cache + (long long)k_full_b * 262144LL + (long long)g * 32768LL;
-                int rem = k_rem;
-                if (rem > 32) {
-                    float v = dma_findmax_f16(dev, dst_sram, cid, kp, 32768);
-                    if (v > kmax) kmax = v;
-                    kp += 16384;
-                    rem -= 32;
-                }
-                float v = dma_findmax_f16(dev, dst_sram, cid, kp, rem * 1024);
+                float v = dma_findmax_f16(dev, dst_sram, cid, kp, k_rem * 1024);
                 if (v > kmax) kmax = v;
             }
 
-            const int v_chunks = v_full_b * 32;
-            for (int c = g; c < v_chunks; c += 8) {
-                float v = dma_findmax_f16(dev, dst_sram, cid, v_cache + (long long)c * 16384LL, 32768);
-                if (v > vmax) vmax = v;
-            }
             if (v_rem > 0) {
                 const int v_bytes = v_rem * 32;
                 const long long v_blk_off = (long long)v_full_b * 524288LL;
@@ -79,53 +74,7 @@ __global__ void kunlun_m1_vcache_t128(
                     if (v > vmax) vmax = v;
                 }
             }
-
-            __local__ __attribute__((aligned(64))) float kv[8];
-            kv[0] = kmax;
-            kv[1] = vmax;
-            lm2sm_off(kv, (unsigned int)cid * 32u, 32);
         }
-        sync();
-        if (cid == 0) {
-            __local__ __attribute__((aligned(64))) float all_kv[16];
-            __local__ __attribute__((aligned(64))) int32_t my_b[16], all_b[64];
-            __local__ __attribute__((aligned(64))) float pk_one[16];
-            sm2lm_off(0u, all_kv, 64);
-            float ck = (all_kv[0] > all_kv[8]) ? all_kv[0] : all_kv[8];
-            float cv = (all_kv[1] > all_kv[9]) ? all_kv[1] : all_kv[9];
-            pk_one[0] = ck;
-            LM2GM(pk_one, peaks + cl * 16, 4);
-            pk_one[0] = cv;
-            LM2GM(pk_one, peaks + 64 + cl * 16, 4);
-
-            GM2LM(bar_gm + cl * 16, my_b, 4);
-            int32_t target = my_b[0] + 1;
-            my_b[0] = target;
-            LM2GM(my_b, bar_gm + cl * 16, 4);
-            while (1) {
-                GM2LM(bar_gm, all_b, 256);
-                if (all_b[0] >= target && all_b[16] >= target &&
-                    all_b[32] >= target && all_b[48] >= target) break;
-            }
-            if (cl == 0) {
-                __local__ __attribute__((aligned(64))) float ka[64], va[64];
-                GM2LM(peaks, ka, 256);
-                GM2LM(peaks + 64, va, 256);
-                float km0 = ka[0], vm0 = va[0];
-                for (int c = 1; c < 4; ++c) {
-                    if (ka[c * 16] > km0) km0 = ka[c * 16];
-                    if (va[c * 16] > vm0) vm0 = va[c * 16];
-                }
-                for (int i = 0; i < 64; ++i) { ka[i] = 0.0f; va[i] = 0.0f; }
-                for (int c = 0; c < 4; ++c) {
-                    ka[c * 16] = km0; va[c * 16] = vm0;
-                    ka[c] = km0;      va[c] = vm0;
-                }
-                LM2GM(ka, peaks, 256);
-                LM2GM(va, peaks + 64, 256);
-            }
-        }
-        sync();
     }
 
     if (dir == 3 || dir == 4) {
@@ -224,6 +173,20 @@ __global__ void kunlun_m1_vcache_t128(
                 dma_i((float *)(b * 32768), lowptr(ptr), 16384);
                 { xfence_unlock(DMAIN_0); }
             }
+            // Each cluster owns 256 KiB per tensor. Read V before the
+            // matching DMAOUT (four steps later), alternating with K.
+            if (cid == 1 && dir == 2 && t < n_steps) {
+                const int blk = b_start + (t >> 4);
+                const long long off = (long long)blk * 524288LL + (long long)cl * 131072LL +
+                                      (long long)((t & 15) >> 1) * 16384LL;
+                if ((t & 1) == 0) {
+                    float v = dma_findmax_f16(DMAIN_1, DMA_L2_1, 1, v_cache + off, 32768);
+                    if (v > vmax) vmax = v;
+                } else {
+                    float k = dma_findmax_f16(DMAIN_1, DMA_L2_1, 1, k_cache + off, 32768);
+                    if (k > kmax) kmax = k;
+                }
+            }
             if (cid == 3 && t >= 1 && t - 1 < n_steps) {
                 const int b = (t - 1) & 1;
                 xfence_lock(DS_0);
@@ -283,6 +246,56 @@ __global__ void kunlun_m1_vcache_t128(
             }
             sync();
         }
+    }
+
+    if (dir == 2) {
+        if (cid == 0 || cid == 1) {
+            __local__ __attribute__((aligned(64))) float kv[8];
+            kv[0] = kmax;
+            kv[1] = vmax;
+            lm2sm_off(kv, (unsigned int)cid * 32u, 32);
+        }
+        sync();
+        if (cid == 0) {
+            __local__ __attribute__((aligned(64))) float all_kv[16];
+            __local__ __attribute__((aligned(64))) int32_t my_b[16], all_b[64];
+            __local__ __attribute__((aligned(64))) float pk_one[16];
+            sm2lm_off(0u, all_kv, 64);
+            float ck = (all_kv[0] > all_kv[8]) ? all_kv[0] : all_kv[8];
+            float cv = (all_kv[1] > all_kv[9]) ? all_kv[1] : all_kv[9];
+            pk_one[0] = ck;
+            LM2GM(pk_one, peaks + cl * 16, 4);
+            pk_one[0] = cv;
+            LM2GM(pk_one, peaks + 64 + cl * 16, 4);
+
+            GM2LM(bar_gm + cl * 16, my_b, 4);
+            int32_t target = my_b[0] + 1;
+            my_b[0] = target;
+            LM2GM(my_b, bar_gm + cl * 16, 4);
+            while (1) {
+                GM2LM(bar_gm, all_b, 256);
+                if (all_b[0] >= target && all_b[16] >= target &&
+                    all_b[32] >= target && all_b[48] >= target) break;
+            }
+            if (cl == 0) {
+                __local__ __attribute__((aligned(64))) float ka[64], va[64];
+                GM2LM(peaks, ka, 256);
+                GM2LM(peaks + 64, va, 256);
+                float km0 = ka[0], vm0 = va[0];
+                for (int c = 1; c < 4; ++c) {
+                    if (ka[c * 16] > km0) km0 = ka[c * 16];
+                    if (va[c * 16] > vm0) vm0 = va[c * 16];
+                }
+                for (int i = 0; i < 64; ++i) { ka[i] = 0.0f; va[i] = 0.0f; }
+                for (int c = 0; c < 4; ++c) {
+                    ka[c * 16] = km0; va[c * 16] = vm0;
+                    ka[c] = km0;      va[c] = vm0;
+                }
+                LM2GM(ka, peaks, 256);
+                LM2GM(va, peaks + 64, 256);
+            }
+        }
+        sync();
     }
 
     if (dir == 2 && (pos_host & 127) > 0) {

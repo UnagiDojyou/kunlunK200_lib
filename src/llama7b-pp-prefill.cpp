@@ -108,6 +108,15 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
     std::lock_guard<std::recursive_mutex> lock(mutex);
     require(spec.device >= 0 && spec.device < 2 && spec.M > 0 && spec.n_layers > 0 && spec.n_layers <= 64);
     require(spec.embd_f32 && spec.layers);
+    require(spec.slot0 == spec.pos0 && spec.pos0 >= 0 && spec.M <= 4096 - spec.pos0);
+    const int end = spec.pos0 + spec.M;
+    KVLayout * keys[64], * values[64];
+    for (int l = 0; l < spec.n_layers; ++l) {
+        const auto & layer = spec.layers[l];
+        require(layer.k_cache != layer.v_cache);
+        keys[l] = &kv_1pd_layout(spec.device, layer.k_cache, end);
+        values[l] = &kv_1pd_layout(spec.device, layer.v_cache, end);
+    }
     auto & ws = *workspace.impl_;
     ws.init(spec.device);
     select(spec.device);
@@ -148,6 +157,29 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
     void * l3_ss  = (char *)l3_as + 2048;
     const bool allow_m512 = true;
 
+    // Normalize once before any chunk can overwrite the old decode layout.
+    for (int l = 0; l < spec.n_layers; ++l) {
+        const auto & layer = spec.layers[l];
+        auto & vl = *values[l];
+        kv_1pd_prepare(spec.device, layer.k_cache, *keys[l], spec.pos0, end, false);
+        kv_1pd_prepare(spec.device, layer.v_cache, vl, spec.pos0, end, true);
+        if (l < PPPrefillWorkspace::Impl::kPersistMaxLayers &&
+            (ws.persist_k_version[l] != keys[l]->version || ws.persist_v_version[l] != vl.version)) {
+            ws.persist_valid_end[l] = 0;
+        }
+        auto restore = [&](int start, int stop, int dir) {
+            void * nullp = nullptr;
+            int zero = 0;
+            native_launch(ws.k_vcache_t128, {
+                native_arg(layer.v_cache), native_arg(nullp), native_arg(nullp), native_arg(nullp),
+                native_arg(start), native_arg(stop), native_arg(dir), native_arg(zero)
+            }, 8);
+        };
+        if (vl.transposed) restore(0, vl.transposed, 1);
+        if (vl.contig >= 0) restore(vl.contig, vl.contig + 1, 4);
+        vl.transposed = 0;
+        vl.contig = -1;
+    }
     reset_mark();
     for (int m_off = 0; m_off < spec.M; ) {
         const int pos0 = spec.pos0 + m_off;
@@ -206,6 +238,8 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
         const bool use_scratch_fa = !use_persist_fa && fa_enabled && (pos0 == 0) && (slot0 == 0) &&
                                     ((mc & 63) == 0) && (mc <= PPPrefillWorkspace::Impl::kPersistSCap);
         const bool use_fa = use_persist_fa || use_scratch_fa;
+        // The F16 V writer issues one 2D DMA per four adjacent tokens.
+        require(!use_fa || ((slot0 | mc) & 3) == 0);
         // Flash attention only needs the two half-precision KV tiles.
         // Reserve full FP32 scores and mask lazily on the first fallback
         // chunk. Standalone M=1 matrix workspaces need neither allocation.
@@ -615,29 +649,6 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
                 mark(t_norm);
             }
 
-            if (pos0 > 0) {
-                const int cur_t128 = m1_get_v_t128_blocks(spec.device, l);
-                if (cur_t128 > 0) {
-                    int b0 = 0, b1 = cur_t128, dir1 = 1, zpos = 0;
-                    void * nullp = nullptr;
-                    native_launch(ws.k_vcache_t128, {
-                        native_arg(L.v_cache), native_arg(nullp), native_arg(nullp), native_arg(nullp),
-                        native_arg(b0), native_arg(b1), native_arg(dir1), native_arg(zpos)
-                    }, 8);
-                    m1_set_v_t128_blocks(spec.device, l, 0);
-                }
-                const int cur_contig = m1_get_v_contig_blk(spec.device, l);
-                if (cur_contig >= 0) {
-                    int b0 = cur_contig, b1 = cur_contig + 1, dir4 = 4, zpos = 0;
-                    void * nullp = nullptr;
-                    native_launch(ws.k_vcache_t128, {
-                        native_arg(L.v_cache), native_arg(nullp), native_arg(nullp), native_arg(nullp),
-                        native_arg(b0), native_arg(b1), native_arg(dir4), native_arg(zpos)
-                    }, 8);
-                    m1_set_v_contig_blk(spec.device, l, -1);
-                }
-            }
-
             auto prefetch_after_rope = [&]() {
                 if (!launch_next_cd_qk) return;
                 const auto & next = spec.layers[l + 1];
@@ -881,7 +892,15 @@ void pp_prefill_execute(PPPrefillWorkspace & workspace, const PPPrefillRunSpec &
             t_setup, t_epi, t_rms, t_dq, t_qkv, t_norm, t_rope, t_unpk, t_kq, t_mask, t_sm, t_pv, t_aout, t_wo, t_gu, t_q11, t_dn);
     }
 
-    m1_note_kv_invalidation(spec.device);
+    for (int l = 0; l < spec.n_layers; ++l) {
+        const auto & layer = spec.layers[l];
+        kv_max_invalidate(spec.device, layer.k_cache, size_t(end) * 8192);
+        kv_max_invalidate(spec.device, layer.v_cache, size_t(end) * 8192);
+        if (l < PPPrefillWorkspace::Impl::kPersistMaxLayers) {
+            ws.persist_k_version[l] = keys[l]->version;
+            ws.persist_v_version[l] = values[l]->version;
+        }
+    }
     m1_note_sdnn_clobber(spec.device);
 }
 

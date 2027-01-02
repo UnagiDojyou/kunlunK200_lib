@@ -8,39 +8,12 @@ namespace detail __attribute__((visibility("hidden"))) {
 
 static std::atomic<uint64_t> m1_kv_inval_epoch[2]{};
 static std::atomic<uint64_t> m1_sig_epoch[2]{1, 1};
-static std::atomic<int> m1_v_t128_blocks[2][64]{};
-static std::atomic<int> m1_v_contig_blk_p1[2][64]{};
 void m1_note_sdnn_clobber(int id) { if (id >= 0 && id < 2) m1_sig_epoch[id].fetch_add(1, std::memory_order_relaxed); }
 
 void m1_note_kv_invalidation(int id) {
     if (id >= 0 && id < 2) {
-        for (int l = 0; l < 64; ++l) {
-            m1_v_t128_blocks[id][l].store(0, std::memory_order_relaxed);
-            m1_v_contig_blk_p1[id][l].store(0, std::memory_order_relaxed);
-        }
+        // TP peak epochs do not describe the physical 1PD layout.
         m1_kv_inval_epoch[id].fetch_add(1, std::memory_order_relaxed);
-    }
-}
-
-int m1_get_v_t128_blocks(int id, int layer) {
-    if (id < 0 || id >= 2 || layer < 0 || layer >= 64) return 0;
-    return m1_v_t128_blocks[id][layer].load(std::memory_order_relaxed);
-}
-
-void m1_set_v_t128_blocks(int id, int layer, int n) {
-    if (id >= 0 && id < 2 && layer >= 0 && layer < 64) {
-        m1_v_t128_blocks[id][layer].store(n, std::memory_order_relaxed);
-    }
-}
-
-int m1_get_v_contig_blk(int id, int layer) {
-    if (id < 0 || id >= 2 || layer < 0 || layer >= 64) return -1;
-    return m1_v_contig_blk_p1[id][layer].load(std::memory_order_relaxed) - 1;
-}
-
-void m1_set_v_contig_blk(int id, int layer, int blk) {
-    if (id >= 0 && id < 2 && layer >= 0 && layer < 64) {
-        m1_v_contig_blk_p1[id][layer].store(blk + 1, std::memory_order_relaxed);
     }
 }
 
@@ -49,6 +22,8 @@ static void m1_launch_vcache_t128(
     const void * k_cache = nullptr, void * peaks = nullptr, void * bar_gm = nullptr, int pos_host = 0)
 {
     if (dir != 2 && b_end <= b_start) return;
+    require(b_start >= 0 && b_end <= 32 && b_start <= b_end);
+    require(dir != 2 || (bar_gm && peaks && k_cache && pos_host > 0 && pos_host < 4096));
     check(xpu_launch_argument_set(&v_cache,  8, 0));
     check(xpu_launch_argument_set(&k_cache,  8, 8));
     check(xpu_launch_argument_set(&peaks,    8, 16));
@@ -91,14 +66,12 @@ static void m1_ensure_init(M1DecodeWorkspace::Impl & s, int id) {
     load_kernel(s.k_flash_attn_fused, tp_w60 ? "kunlun-tp-wave60-fa" : "kunlun-m1-flash-attn-fused", id, true);
     load_kernel(s.k_gemv_down_u86, "kunlun-q4-q8-gemv-down-u86", id, true);
     load_kernel(s.k_gemv_wo_u64, "kunlun-q4-q8-gemv-wo-u64", id, true);
-    load_kernel(s.k_rope_kv_h32, "kunlun-m1-rope-kv-qpeak-h32", id, false);
     load_kernel(s.k_flash_attn_fused_h32, "kunlun-m1-flash-attn-fused-h32", id, true);
     load_kernel(s.k_vcache_t128, "kunlun-m1-vcache-t128", id, true);
     load_kernel(s.k_gemv_down_k11008, "kunlun-q4-q8-gemv-down-k11008", id, true);
     load_kernel(s.k_lmhead_w8, "kunlun-lmhead-w8-m1", id, true);
     load_kernel(s.k_gemv_wave102, "kunlun-q4-q8-gemv-wave102", id, true);
     load_kernel(s.k_gu_swiglu_wave102, "kunlun-gu-swiglu-q8-wave102", id, true);
-    load_kernel(s.k_rope_flash_attn_h32, "kunlun-m1-rope-flash-attn-h32", id, true);
     if (tp_w60) {
         load_kernel(s.k_tp_gemv,"kunlun-tp-wave60-gemv",id,true);
         load_kernel(s.k_tp_gu,"kunlun-tp-wave60-gu",id,true);
@@ -1443,9 +1416,6 @@ static inline double m1_now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 }
-static inline bool m1_wo_pt_enabled() {
-    return true;
-}
 static inline bool m1_qkv1_enabled() {
     return true;
 }
@@ -1577,6 +1547,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
     m1_require_q4_weight(wk, id, 4096, 4096);
     m1_require_q4_weight(wv, id, 4096, 4096);
     m1_require_q4_weight(wwo, id, 4096, 4096);
+    require(wq->v7_wave60() && wk->v7_wave60() && wv->v7_wave60() && wwo->v7_wave60());
     m1_require_opt_f32_ptr(res_out);
     m1_require_opt_f32_ptr(partial);
     m1_require_f32_ptr(residual);
@@ -1584,25 +1555,25 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
     m1_require_f32_ptr(k_cache);
     m1_require_f32_ptr(v_cache);
     m1_require_f32_ptr(wo_out);
-    require(pos_ptr && (uintptr_t)pos_ptr % 4 == 0);
-    require(pos_host >= 0 && pos_host < 4096 && kv_stride_elems > 0);
+    (void)pos_ptr;
+    require(pos_host >= 0 && pos_host < 4096 && kv_stride_elems == 4096 && k_cache != v_cache);
+    // The caller holds runtime_mutex() across all layers, pinning the KV roots.
+    auto & kl = kv_1pd_layout(id, k_cache, pos_host + 1);
+    auto & vl = kv_1pd_layout(id, v_cache, pos_host + 1);
     m1_require_eps(eps);
     m1_require_attn_scale(scale, freq_base, freq_scale);
     if (s.id != id) {
-        std::lock_guard<std::recursive_mutex> lock(mutex);
         m1_ensure_init(s, id);
     }
     if (!s.cos_sin_tab || s.cos_sin_max_s < pos_host + 16 ||
         s.cos_sin_freq_base != freq_base || s.cos_sin_freq_scale != freq_scale) {
-        std::lock_guard<std::recursive_mutex> lock(mutex);
         m1_ensure_cos_sin(s, id, pos_host + 16, freq_base, freq_scale);
     }
     check(xpu_set_device(id));
 
     auto & profile = m1_profiler();
     double _tp = profile.enabled ? (xpu_wait(), m1_now_ms()) : 0.0;
-    const bool use_w60 = wq && wk && wv && wwo && wq->v7_wave60() && wk->v7_wave60() && wv->v7_wave60() && wwo->v7_wave60();
-    if (use_w60) {
+    {
         if (layer_idx == 0) {
             m1_flush_pending_w60(s);
             m1_reset_l3_track(s);
@@ -1686,32 +1657,38 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
         if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_qkv += _t - _tp; _tp = _t; }
 
         void * peaks_ptr = (char *)s.kv_peaks->data() + (size_t)layer_idx * 512;
-        const uint64_t cur_epoch = m1_kv_inval_epoch[id].load(std::memory_order_relaxed);
-        int reset_peaks = 0;
-        if (pos_host == 0) {
-            reset_peaks = 1;
-            m1_set_v_t128_blocks(id, layer_idx, 0);
-            m1_set_v_contig_blk(id, layer_idx, 0);
-            ls.k_cache = k_cache; ls.v_cache = v_cache;
-            ls.seeded = true; ls.seeded_epoch = cur_epoch;
-        } else if (!ls.seeded || ls.k_cache != k_cache || ls.v_cache != v_cache || ls.seeded_epoch != cur_epoch) {
-            const int n_full_b128 = pos_host >> 7;
-            const int cur_t128 = m1_get_v_t128_blocks(id, layer_idx);
-            m1_launch_vcache_t128(
-                s.k_vcache_t128, v_cache, cur_t128, n_full_b128, 2,
-                k_cache, peaks_ptr, s.rfa_bar->data(), pos_host);
-            m1_note_sdnn_clobber(id);
-            if (n_full_b128 > cur_t128) {
-                m1_set_v_t128_blocks(id, layer_idx, n_full_b128);
+        const int reset_peaks = pos_host == 0;
+        const int full = pos_host >> 7;
+        if (reset_peaks || !ls.seeded || ls.k_cache != k_cache || ls.v_cache != v_cache ||
+            ls.next_pos != pos_host || ls.k_version != kl.version || ls.v_version != vl.version) {
+            kv_1pd_prepare(id, k_cache, kl, pos_host, pos_host + 1, false);
+            kv_1pd_prepare(id, v_cache, vl, pos_host, pos_host + 1, true);
+            if (pos_host) {
+                // A rewind can put the tail inside a previously completed block.
+                // The peak scan accepts arbitrary full blocks but expects a prefill tail.
+                if (vl.contig >= 0 && (vl.contig != full || (pos_host & 127))) {
+                    m1_launch_vcache_t128(s.k_vcache_t128, v_cache, vl.contig, vl.contig + 1, 4);
+                }
+                if (vl.transposed > full) {
+                    m1_launch_vcache_t128(s.k_vcache_t128, v_cache, full, vl.transposed, 1);
+                }
+                m1_launch_vcache_t128(s.k_vcache_t128, v_cache, std::min(full, vl.transposed),
+                    full, 2, k_cache, peaks_ptr, s.rfa_bar->data(), pos_host);
+                m1_note_sdnn_clobber(id);
             }
-            m1_set_v_contig_blk(id, layer_idx, n_full_b128);
-            ls.k_cache = k_cache; ls.v_cache = v_cache;
-            ls.seeded = true; ls.seeded_epoch = cur_epoch;
+            ls.k_cache = k_cache;
+            ls.v_cache = v_cache;
+            ls.seeded = true;
         }
+        ls.next_pos = pos_host + 1;
+        kl.blocks = std::max(kl.blocks, full + 1);
+        vl.blocks = std::max(vl.blocks, full + 1);
+        ls.k_version = kl.version = kv_next_version();
+        ls.v_version = vl.version = kv_next_version();
 
         const int s_aligned = ((pos_host + 1 + 31) / 32) * 32;
         const int rem = (pos_host + 1) & 31;
-        const bool wo_pt = m1_wo_pt_enabled() || (s_aligned > 512);
+        require(s_aligned <= 4096 && s.rfa_bar && s.rfa_bar->data());
 
         const bool fused_fa = s_aligned <= 512;
         {
@@ -1733,7 +1710,6 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             rcfg.scratch = (uint64_t)(uintptr_t)s.attn_scores->data();
             rcfg.sig_ktbl = (uint64_t)(uintptr_t)s.sig_ktbl->data();
             rcfg.sig_btbl = (uint64_t)(uintptr_t)s.sig_btbl->data();
-            rcfg.pos_ptr = (uint64_t)(uintptr_t)pos_ptr;
             rcfg.kv_stride_elems = kv_stride_elems;
             rcfg.scale = scale;
             rcfg.tags = (uint64_t)(uintptr_t)s.w60_tags->data();
@@ -1742,10 +1718,10 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
                 check(xpu_memcpy(cfg_dev, &rcfg, sizeof(rcfg), XPU_HOST_TO_DEVICE));
                 ls.last_rfa_cfg = rcfg; ls.rfa_valid = true;
             }
-            const int pos_arg_dyn = (pos_ptr != nullptr) ? 0 : pos_host;
-            int pack_pos_sa = (pos_arg_dyn << 16) | (s_aligned & 0xFFFF);
-            int pack_flags  = ((rem & 31) << 8) | (reset_peaks << 2) | ((wo_pt ? 1 : 0) << 1) | load_sig;
-            void * rbar = (wo_pt || !fused_fa) ? s.rfa_bar->data() : nullptr;
+            int pack_pos_sa = (pos_host << 16) | s_aligned;
+            // Both H32 kernels feed WO with one per-tensor INT8 scale.
+            int pack_flags = (rem << 8) | (reset_peaks << 2) | (1 << 1) | load_sig;
+            void * rbar = s.rfa_bar->data();
             check(xpu_launch_argument_set(&cfg_dev, 8, 0));
             check(xpu_launch_argument_set(&rbar, 8, 8));
             check(xpu_launch_argument_set(&pack_pos_sa, 4, 16));
@@ -1756,11 +1732,9 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
                 const int b_done = pos_host >> 7;
                 m1_launch_vcache_t128(s.k_vcache_t128, v_cache, b_done, b_done + 1, 3);
                 m1_note_sdnn_clobber(id);
-                m1_set_v_t128_blocks(id, layer_idx, b_done + 1);
-                m1_set_v_contig_blk(id, layer_idx, -1);
-            } else {
-                m1_set_v_contig_blk(id, layer_idx, pos_host >> 7);
             }
+            vl.transposed = (pos_host + 1) >> 7;
+            vl.contig = (pos_host & 127) == 127 ? -1 : full;
         }
         if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_fa += _t - _tp; _tp = _t; }
 
@@ -1778,7 +1752,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             wcfg.n_per_mat = wwo->info().n;
             wcfg.k_val = wwo->info().k;
             wcfg.nmat = 1;
-            wcfg.act_s_groups = wo_pt ? 1 : 4;
+            wcfg.act_s_groups = 1;
             wcfg.rms_enable = 0;
             void * cfg_dev = (char *)s.w60_cfgs->data() + (size_t)(layer_idx * 5 + 2) * 256ULL;
             if (!ls.wo_valid || std::memcmp(&ls.last_wo_cfg, &wcfg, sizeof(wcfg)) != 0) {
@@ -1789,141 +1763,7 @@ void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
             m1_launch_w60_pair(s, cfg_dev, nullptr);
         }
         if (profile.enabled) { xpu_wait(); profile.t_wo += m1_now_ms() - _tp; }
-        return;
     }
-    // 1. Optional Residual ADD (peer = nullptr!) + RMSNorm + Mul + Q8_0 -> act_q[0]/act_s[0]
-    void * aq = s.act_q[0]->data();
-    void * as = s.act_s[0]->data();
-    void * nullp = nullptr;
-    {
-        size_t off = 0;
-        for (const void * p : {(const void *)&res_out, (const void *)&nullp,
-                               (const void *)&aq, (const void *)&as,
-                               (const void *)&partial, (const void *)&nullp,
-                               (const void *)&residual, (const void *)&norm_w}) {
-            check(xpu_launch_argument_set(p, 8, off)); off += 8;
-        }
-        check(xpu_launch_argument_set(&eps, 4, off));
-        const bool safe_4cl = !res_out || (res_out != partial && res_out != residual);
-        check(xpu_launch_config(4, 16));
-        check(xpu_launch_async(safe_4cl ? s.k_sum_rms_4cl.fn : s.k_sum_rms.fn));
-    }
-
-    if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_attn_rms += _t - _tp; _tp = _t; }
-    // 2. Fused QKV GEMV (3 x 4096 x 4096) -> gate_buf[0] (+0, +16KB, +32KB)
-    void * q_buf = s.gate_buf[0]->data();
-    void * k_buf = (char *)q_buf + 4096 * 4;
-    void * v_buf = (char *)q_buf + 8192 * 4;
-    m1_gemv_launch_unlocked(s, q_buf, k_buf, v_buf, wq, wk, wv, 3, 0);
-
-    if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_qkv += _t - _tp; _tp = _t; }
-    // 3a. RoPE + KV write + Q/K/V peaks (H=32, kv_stride_elems=4096)
-    auto & ls = s.layers[layer_idx];
-    void * peaks_ptr = (char *)s.kv_peaks->data() + (size_t)layer_idx * 512;
-    void * v_peaks_ptr = (char *)peaks_ptr + 256;
-    const uint64_t cur_epoch = m1_kv_inval_epoch[id].load(std::memory_order_relaxed);
-    int reset_peaks = 0;
-    if (pos_host == 0) {
-        reset_peaks = 1;
-        ls.k_cache = k_cache; ls.v_cache = v_cache;
-        ls.seeded = true; ls.seeded_epoch = cur_epoch;
-    } else if (!ls.seeded || ls.k_cache != k_cache || ls.v_cache != v_cache || ls.seeded_epoch != cur_epoch) {
-        std::lock_guard<std::recursive_mutex> lock(mutex);
-        if (!s.vendor) { s.vendor = xdnn::create_context(); require(s.vendor); s.vendor->set_ncluster(4); }
-        const int prefix_elems = pos_host * kv_stride_elems;
-        { float z128[128] = {}; check(xpu_memcpy(peaks_ptr, z128, 512, XPU_HOST_TO_DEVICE)); }
-        check(xdnn::findmax<float16>(s.vendor, (const float16 *)k_cache, (float *)peaks_ptr, prefix_elems));
-        check(xdnn::findmax<float16>(s.vendor, (const float16 *)v_cache, (float *)v_peaks_ptr, prefix_elems));
-        check(xpu_wait());
-        float km0 = 0.f, vm0 = 0.f;
-        check(xpu_memcpy(&km0, peaks_ptr, 4, XPU_DEVICE_TO_HOST));
-        check(xpu_memcpy(&vm0, v_peaks_ptr, 4, XPU_DEVICE_TO_HOST));
-        float km4[4] = {km0, km0, km0, km0}, vm4[4] = {vm0, vm0, vm0, vm0};
-        check(xpu_memcpy(peaks_ptr, km4, 16, XPU_HOST_TO_DEVICE));
-        check(xpu_memcpy(v_peaks_ptr, vm4, 16, XPU_HOST_TO_DEVICE));
-        m1_note_sdnn_clobber(id);
-        ls.k_cache = k_cache; ls.v_cache = v_cache;
-        ls.seeded = true; ls.seeded_epoch = cur_epoch;
-    }
-
-    const int s_aligned = ((pos_host + 1 + 31) / 32) * 32;
-    const int kv_stride_bytes = kv_stride_elems * 2;
-    const int rem = (pos_host + 1) & 31;
-    {
-        M1RopeKvCfgDevice cfg{};
-        cfg.q_f16 = (unsigned long long)(uintptr_t)s.q_f16->data();
-        cfg.q_ranges = (unsigned long long)(uintptr_t)s.q_ranges->data();
-        cfg.k_cache = (unsigned long long)(uintptr_t)k_cache;
-        cfg.v_cache = (unsigned long long)(uintptr_t)v_cache;
-        cfg.peaks = (unsigned long long)(uintptr_t)peaks_ptr;
-        cfg.q_in = (unsigned long long)(uintptr_t)q_buf;
-        cfg.k_in = (unsigned long long)(uintptr_t)k_buf;
-        cfg.v_in = (unsigned long long)(uintptr_t)v_buf;
-        cfg.cos_sin_tab = (unsigned long long)(uintptr_t)s.cos_sin_tab->data();
-        cfg.pos_ptr = (unsigned long long)(uintptr_t)pos_ptr;
-        cfg.pos_arg = (pos_ptr != nullptr) ? 0 : pos_host;
-        cfg.kv_stride_elems = kv_stride_elems;
-        cfg.reset_peaks = reset_peaks;
-        void * cfg_dev = (char *)s.rope_cfgs->data() + (size_t)layer_idx * 128;
-        if (!ls.cfg_valid || std::memcmp(&ls.last_cfg, &cfg, sizeof(cfg)) != 0) {
-            check(xpu_memcpy(cfg_dev, &cfg, sizeof(cfg), XPU_HOST_TO_DEVICE));
-            ls.last_cfg = cfg;
-            ls.cfg_valid = true;
-        }
-        {
-            size_t off = 0;
-            check(xpu_launch_argument_set(&cfg_dev, 8, off));
-            check(xpu_launch_config(4, 16));
-            check(xpu_launch_async(s.k_rope_kv_h32.fn));
-        }
-    }
-    if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_rope += _t - _tp; _tp = _t; }
-    {
-        void * aq_out = s.act_q[0]->data();
-        void * as_out = s.act_s[0]->data();
-        const void * qf = s.q_f16->data();
-        const void * qr = s.q_ranges->data();
-        const void * mrow = (const char *)s.attn_mask_tab->data() + (size_t)rem * 128;
-        void * scr = s.attn_scores->data();
-        const uint64_t se = m1_sig_epoch[id].load(std::memory_order_relaxed);
-        const void * kt_ptr = (!s.sig_loaded || s.sig_loaded_epoch != se) ? s.sig_ktbl->data() : nullptr;
-        const void * bt_ptr = kt_ptr ? s.sig_btbl->data() : nullptr;
-        if (kt_ptr) { s.sig_loaded = true; s.sig_loaded_epoch = se; }
-        size_t off = 0;
-        if (s_aligned <= 512) {
-            for (const void * p : {(const void *)&aq_out, (const void *)&as_out,
-                                   (const void *)&qf,
-                                   (const void *)&k_cache, (const void *)&v_cache,
-                                   (const void *)&qr, (const void *)&peaks_ptr,
-                                   (const void *)&mrow, (const void *)&scr,
-                                   (const void *)&kt_ptr, (const void *)&bt_ptr}) {
-                check(xpu_launch_argument_set(p, 8, off)); off += 8;
-            }
-            check(xpu_launch_argument_set(&s_aligned, 4, off)); off += 4;
-            check(xpu_launch_argument_set(&kv_stride_bytes, 4, off)); off += 4;
-            check(xpu_launch_argument_set(&scale, 4, off));
-            check(xpu_launch_config(4, 8));
-            check(xpu_launch_async(s.k_rope_flash_attn_h32.fn));
-        } else {
-            for (const void * p : {(const void *)&aq_out, (const void *)&as_out,
-                                   (const void *)&k_cache, (const void *)&v_cache,
-                                   (const void *)&qf, (const void *)&peaks_ptr, (const void *)&v_peaks_ptr,
-                                   (const void *)&qr, (const void *)&mrow, (const void *)&scr,
-                                   (const void *)&kt_ptr, (const void *)&bt_ptr}) {
-                check(xpu_launch_argument_set(p, 8, off)); off += 8;
-            }
-            check(xpu_launch_argument_set(&s_aligned, 4, off)); off += 4;
-            check(xpu_launch_argument_set(&kv_stride_bytes, 4, off)); off += 4;
-            check(xpu_launch_argument_set(&scale, 4, off));
-            check(xpu_launch_config(4, 8));
-            check(xpu_launch_async(s.k_flash_attn_fused_h32.fn));
-        }
-    }
-
-    if (profile.enabled) { xpu_wait(); double _t = m1_now_ms(); profile.t_fa += _t - _tp; _tp = _t; }
-    // 4. WO GEMV (4096 x 4096) -> wo_out
-    m1_gemv_launch_unlocked(s, wo_out, nullptr, nullptr, wwo, nullptr, nullptr, 1, 0);
-    if (profile.enabled) { xpu_wait(); profile.t_wo += m1_now_ms() - _tp; }
 }
 
 void m1_submit_1pd_ffn(M1DecodeWorkspace & ws, int id, int layer_idx,

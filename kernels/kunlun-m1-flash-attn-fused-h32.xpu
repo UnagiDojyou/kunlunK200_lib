@@ -77,6 +77,7 @@ static __device__ __attribute__((noinline)) void ring4_32k_dma(
     for (int s = -1; s < total_steps; ++s) {
         if (s >= 0) {
             if (s + 1 < total_steps) {
+                // Match Wave60: keep one completed DMA ahead of the shuffler.
                 float expect = (float)(base_tag + s + 2);
                 while (1) {
                     float cur = 0.0f;
@@ -101,7 +102,7 @@ static __device__ __attribute__((noinline)) void ring4_32k_dma(
                 }
             }
             const int ns = next_enq++;
-            const int off = ((ns >> 1) << shift_even) + ((ns & 1) << 15);
+            const long long off = ((long long)(ns >> 1) << shift_even) + ((ns & 1) << 15);
             _global_ptr_ const unsigned char *p_addr = base_ptr + off;
             dma_cfg(dst_sram | DMA_INT16, DMA_GM | DMA_FP16 | highptr(p_addr), peak);
             dma_i((short *)((ns & 3) * 32768), lowptr(p_addr), 32768);
@@ -113,32 +114,7 @@ static __device__ __attribute__((noinline)) void ring4_32k_dma(
     { xfence_unlock(dev); }
 }
 
-struct FusedRopeFaCfg {
-    uint64_t act_q;
-    uint64_t act_s;
-    uint64_t q_f32;
-    uint64_t q_in;
-    uint64_t k_in;
-    uint64_t v_in;
-    uint64_t k_cache;
-    uint64_t v_cache;
-    uint64_t peaks;
-    uint64_t cos_sin_tab;
-    uint64_t mask_row;
-    uint64_t scratch;
-    uint64_t sig_ktbl;
-    uint64_t sig_btbl;
-    uint64_t pos_ptr;
-    int32_t  pos_arg;
-    int32_t  s_aligned;
-    int32_t  kv_stride_elems;
-    int32_t  reset_peaks;
-    float    scale;
-    int32_t  out_f16;
-    int32_t  pad0;
-    int32_t  pad1;
-    uint64_t tags;
-};
+#include "m1-rope-fa-config.h"
 
 static __device__ __attribute__((noinline)) void phase0_sdnn_rope_kv_peaks(
     const FusedRopeFaCfg &cfg, _global_ptr_ int32_t *bar_gm,
@@ -165,7 +141,7 @@ static __device__ __attribute__((noinline)) void phase0_sdnn_rope_kv_peaks(
         dma_i((float *)4096, lowptr(mask_row), 128);
         { xfence_unlock(DMAIN_1); }
     } else if (cid == 5) {
-        GM2LM((_global_ptr_ const float *)cfg.cos_sin_tab + pos * 128, cs, 512);
+        GM2LM((_global_ptr_ const float *)cfg.cos_sin_tab + (long long)pos * 128LL, cs, 512);
     } else if (cid == 6) {
         __local__ __attribute__((aligned(64))) int32_t zf[16];
         zf[0] = 0; zf[8] = 0;
@@ -191,7 +167,7 @@ static __device__ __attribute__((noinline)) void phase0_sdnn_rope_kv_peaks(
         xfence_lock(EW);
         ew_cfg_activation_type(EW_NOACT); ew_cfg_col_size(16); ew_cfg_stream_size(1);
         ew_cfg_findmax(0, 0.f);
-        #pragma nounroll
+        #pragma unroll 8
         for (int i = 0; i < 64; ++i) {
             float c = cs[2 * i], sv = cs[2 * i + 1];
             v16f32 *e0 = &((v16f32 *)0)[2 * i];
@@ -211,7 +187,7 @@ static __device__ __attribute__((noinline)) void phase0_sdnn_rope_kv_peaks(
         { xfence_unlock(RS); }
 
         const int pblk = pos >> 6, pr = pos & 63;
-        const int kv_off0 = (pblk << 18) + ((cl * 2) << 15) + (pr << 9);
+        const long long kv_off0 = (long long)pblk * 262144LL + ((cl * 2) << 15) + (pr << 9);
         _global_ptr_ float *qd = (_global_ptr_ float *)cfg.q_f32 + h0 * 128;
         _global_ptr_ float *ktmp = (_global_ptr_ float *)my_prob0;
         _global_ptr_ unsigned short *kc0 = (_global_ptr_ unsigned short *)cfg.k_cache + kv_off0;
@@ -266,16 +242,16 @@ static __device__ __attribute__((noinline)) void phase0_sdnn_rope_kv_peaks(
         __local__ __attribute__((aligned(64))) int32_t flg[16];
         __local__ __attribute__((aligned(64))) float k01[16], sm_all[8], ka[64], out_pk[8];
         _global_ptr_ float *peaks = (_global_ptr_ float *)cfg.peaks;
+        // Fetch the previous peak before waiting for both K partitions.
+        if (!reset_peaks && pos > 0) GM2LM(peaks + cl * 16, sm_all, 4);
+        else sm_all[0] = 0.f;
         while (1) {
             sm2lm_poll(64u, flg, 64);
             if (flg[0] >= 1 && flg[8] >= 1) break;
         }
         sm2lm_off(0u, k01, 64);
         float kmax = (k01[0] > k01[8]) ? k01[0] : k01[8];
-        if (reset_peaks == 0 && pos > 0) {
-            GM2LM(peaks + cl * 16, sm_all, 4);
-            if (sm_all[0] > kmax) kmax = sm_all[0];
-        }
+        if (sm_all[0] > kmax) kmax = sm_all[0];
         sm_all[0] = kmax; LM2GM(sm_all, peaks + cl * 16, 4);
         bar_gm_sync(bar_gm, cl);
         GM2LM(peaks, ka, 256);
@@ -496,13 +472,7 @@ __global__ void kunlun_m1_flash_attn_fused_h32(
     const int reset_peaks = (pack_flags >> 2) & 1;
     const int load_sig    = pack_flags & 1;
 
-    int pos = pos_arg_dyn;
-    if (cfg.pos_ptr != 0ULL) {
-        __local__ __attribute__((aligned(64))) int plm[4];
-        GM2LM((_global_ptr_ const int *)cfg.pos_ptr, plm, 4);
-        pos = plm[0];
-    }
-
+    const int pos = pos_arg_dyn;
     _global_ptr_ int8_t *act_q           = (_global_ptr_ int8_t *)cfg.act_q;
     _global_ptr_ float  *act_s           = (_global_ptr_ float  *)cfg.act_s;
     _global_ptr_ const unsigned char *k  = (_global_ptr_ const unsigned char *)cfg.k_cache;
@@ -652,7 +622,7 @@ __global__ void kunlun_m1_flash_attn_fused_h32(
             { xfence_unlock(RS); }
 
             const int b128 = pos >> 7, pr128 = pos & 127;
-            const int v_off0 = (b128 << 19) + (cl << 16) + (pr128 << 9);
+            const long long v_off0 = (long long)b128 * 524288LL + (cl << 16) + (pr128 << 9);
             _global_ptr_ unsigned short *vc0 = (_global_ptr_ unsigned short *)cfg.v_cache + v_off0;
             _global_ptr_ unsigned short *vc1 = vc0 + 262144;
             xfence_lock(DMAOUT);

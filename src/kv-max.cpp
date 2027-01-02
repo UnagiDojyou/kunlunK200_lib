@@ -26,6 +26,7 @@ int kv_min_s(int features){return features>=1024?512:features>=256?8192:INT_MAX;
 }
 struct __attribute__((visibility("hidden"))) KVMaxCache::Impl {
  int id,features,rows,last_s=0;void *data;size_t bytes;std::string name;uint64_t generation,revision=0;bool active=true,poison=false;
+ KVLayout layout;
  bool ever_seeded=false;
  bool extent_invalidated=false;
  std::unique_ptr<Buffer> maxima,partials,global;int pending=-1,cached_start=0,cached_count=0;bool global_valid=false,seed_requested=false;std::shared_ptr<KVMaxEngine> engine;
@@ -55,19 +56,165 @@ void kv_copy_notice(void *dst,size_t n) {if(!n||!kv_tracking_any())return;int id
 }
 KVMaxCache::KVMaxCache(int id,void *data,size_t bytes,int features,int rows,const char *name):impl_(nullptr){
  std::lock_guard<std::recursive_mutex>lock(mutex);require(id>=0&&id<2&&data&&features>=64&&features%64==0&&features<=16384&&rows>0&&rows<=65536&&bytes==(size_t)features*rows*2);
- impl_=new Impl(id,data,bytes,features,rows,name);auto &m=kv_registry();bool overlap=false;
+ impl_=new Impl(id,data,bytes,features,rows,name);impl_->layout.version=++kv_generation;auto &m=kv_registry();bool overlap=false;
  for(auto it=m.begin();it!=m.end();){auto *r=it->second;if(r->id==id&&(uintptr_t)data<(uintptr_t)r->data+r->bytes&&(uintptr_t)r->data<(uintptr_t)data+bytes){r->active=false;overlap=true;it=m.erase(it);}else ++it;}
  if(overlap)impl_->active=false;else m[{id,(uintptr_t)data}]=impl_;
 }
 KVMaxCache::~KVMaxCache(){std::lock_guard<std::recursive_mutex>lock(mutex);auto &m=kv_registry();auto it=m.find({impl_->id,(uintptr_t)impl_->data});if(it!=m.end()&&it->second==impl_)m.erase(it);delete impl_;}
+namespace detail __attribute__((visibility("hidden"))) {
+
+uint64_t kv_next_version() { return ++kv_generation; }
+
+static KVMaxCache::Impl * root_1pd(int id, const void * data) {
+    auto * r = kv_find(id, data, 1);
+    return r && r->data == data && r->features == 4096 && r->rows >= 128 && !(r->rows & 127) ? r : nullptr;
+}
+
+KVLayout & kv_1pd_layout(int id, void * data, int end) {
+    auto * r = root_1pd(id, data);
+    require(r && end > 0 && end <= 4096 && end <= r->rows);
+    return r->layout;
+}
+
+constexpr size_t block_elems = 128 * 4096;
+constexpr size_t block_bytes = block_elems * sizeof(uint16_t);
+
+// At generic and serialization boundaries preserve every F16 bit, including
+// inactive rows in a partially filled block. Never reinterpret a view as a root.
+template<bool pack>
+static void reorder(uint16_t * flat, uint16_t * blocked, const KVLayout & layout, int count) {
+    for (int b = 0; b < count; ++b, flat += block_elems, blocked += block_elems) {
+        for (int g = 0; g < 8; ++g) {
+            auto * group = blocked + ((g & 1) * 4 + g / 2) * 65536;
+            if (layout.value && b < layout.transposed) {
+                // Tile the [token][dim] transpose so each set of 16 rows stays hot.
+                for (int t = 0; t < 128; t += 16) {
+                    for (int sl = 0; sl < 32; ++sl) {
+                        auto * q = flat + t * 4096 + g * 512 + sl * 16;
+                        auto * p = group + sl * 2048 + t;
+                        for (int i = 0; i < 16; ++i) {
+                            for (int d = 0; d < 16; ++d) {
+                                if (pack) p[d * 128 + i] = q[i * 4096 + d];
+                                else q[i * 4096 + d] = p[d * 128 + i];
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            for (int t = 0; t < 128; ++t) {
+                auto * row = flat + t * 4096 + g * 512;
+                if (!layout.value || layout.contig == b) {
+                    auto * p = layout.value ? group + t * 512 :
+                        blocked + (t / 64 * 8 + g) * 32768 + (t % 64) * 512;
+                    std::memcpy(pack ? p : row, pack ? row : p, 1024);
+                } else {
+                    for (int sl = 0; sl < 32; ++sl) {
+                        auto * q = row + sl * 16;
+                        auto * p = group + sl * 2048 + t * 16;
+                        std::memcpy(pack ? p : q, pack ? q : p, 32);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void convert(int id, void * data, KVLayout & layout, int count, bool pack) {
+    if (!count) return;
+    select(id);
+    check(xpu_wait());
+    const size_t size = count * block_bytes;
+    std::vector<uint16_t> src(count * block_elems), dst(count * block_elems);
+    check(xpu_memcpy(src.data(), data, size, XPU_DEVICE_TO_HOST));
+    check(xpu_wait());
+    if (pack) reorder<true>(src.data(), dst.data(), layout, count);
+    else reorder<false>(dst.data(), src.data(), layout, count);
+    check(xpu_memcpy(data, dst.data(), size, XPU_HOST_TO_DEVICE));
+    check(xpu_wait());
+}
+
+void kv_1pd_prepare(int id, void * data, KVLayout & layout, int past, int end, bool value) {
+    if (!past) {
+        layout.blocks = layout.transposed = 0;
+        layout.contig = -1;
+    }
+    require(!layout.blocks || layout.value == value);
+    layout.value = value;
+    const int needed = (past + 127) / 128;
+    if (needed > layout.blocks) {
+        KVLayout prefix{};
+        prefix.value = value;
+        convert(id, (char *)data + layout.blocks * block_bytes, prefix, needed - layout.blocks, true);
+    }
+    layout.blocks = std::max(layout.blocks, (end + 127) / 128);
+}
+
+} // namespace detail
+
+bool kv_1pd_supported(int id, const void * k, const void * v, int rows) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    auto * kr = root_1pd(id, k);
+    auto * vr = root_1pd(id, v);
+    return kr && vr && kr != vr && kr->rows == rows && vr->rows == rows;
+}
+
+void kv_1pd_flatten(int id, const void * address) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    auto * r = kv_find(id, address, 1);
+    if (!r || !r->layout.blocks) return;
+    auto & l = r->layout;
+    convert(id, r->data, l, l.blocks, false);
+    l.blocks = l.transposed = 0;
+    l.contig = -1;
+    kv_max_invalidate(id, r->data, r->bytes);
+}
+
+bool kv_1pd_transfer(int id, void * address, void * host, size_t bytes, bool put) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    auto * r = kv_find(id, address, bytes);
+    if (!r || !r->layout.blocks || !bytes) return false;
+    auto & l = r->layout;
+    if (address != r->data || bytes > l.blocks * block_bytes || (put && bytes % block_bytes) ||
+        (uintptr_t)host % alignof(uint16_t)) {
+        kv_1pd_flatten(id, address);
+        return false;
+    }
+    // A read of an incomplete prefix must not change the live layout or peaks.
+    const int n = int((bytes + block_bytes - 1) / block_bytes);
+    select(id);
+    check(xpu_wait());
+    std::vector<uint16_t> tmp(n * block_elems);
+    if (put) {
+        reorder<true>((uint16_t *)host, tmp.data(), l, n);
+        check(xpu_memcpy(address, tmp.data(), bytes, XPU_HOST_TO_DEVICE));
+        check(xpu_wait());
+        kv_max_invalidate(id, address, bytes);
+    } else {
+        check(xpu_memcpy(tmp.data(), address, n * block_bytes, XPU_DEVICE_TO_HOST));
+        check(xpu_wait());
+        const int full = int(bytes / block_bytes);
+        reorder<false>((uint16_t *)host, tmp.data(), l, full);
+        if (full < n) {
+            std::vector<uint16_t> tail(block_elems);
+            KVLayout last = l;
+            last.transposed -= full;
+            last.contig -= full;
+            reorder<false>(tail.data(), tmp.data() + full * block_elems, last, 1);
+            std::memcpy((char *)host + full * block_bytes, tail.data(), bytes % block_bytes);
+        }
+    }
+    return true;
+}
+
 void kv_max_invalidate(int id,void *ptr,size_t n){
  std::lock_guard<std::recursive_mutex>lock(mutex);if(!n)return;uintptr_t p=(uintptr_t)ptr;
  auto &m=kv_registry();auto it=m.lower_bound({id,p});if(it!=m.begin()){auto prev=it;--prev;if(prev->second->id==id&&(uintptr_t)prev->second->data+prev->second->bytes>p)it=prev;}
- for(;it!=m.end()&&it->first.first==id&&it->first.second<p+n;++it){auto *r=it->second;uintptr_t q=(uintptr_t)r->data;if(p>=q+r->bytes)continue;size_t lo=std::max(p,q)-q,hi=std::min(p+n,q+r->bytes)-q;int rowbytes=r->features*2;int a=lo/rowbytes,b=(hi+rowbytes-1)/rowbytes;if(r->pending>=a&&r->pending<b)r->pending=-1;r->add_dirty(a,b);r->event("write",a,b);++kv_stats[id].invalidations; m1_note_kv_invalidation(id);}
+ for(;it!=m.end()&&it->first.first==id&&it->first.second<p+n;++it){auto *r=it->second;uintptr_t q=(uintptr_t)r->data;if(p>=q+r->bytes)continue;size_t lo=std::max(p,q)-q,hi=std::min(p+n,q+r->bytes)-q;int rowbytes=r->features*2;int a=lo/rowbytes,b=(hi+rowbytes-1)/rowbytes;if(r->pending>=a&&r->pending<b)r->pending=-1;r->add_dirty(a,b);r->event("write",a,b);++kv_stats[id].invalidations; r->layout.version=++kv_generation; m1_note_kv_invalidation(id);}
 }
 void kv_max_zero(int id,void *ptr,size_t n){
  std::lock_guard<std::recursive_mutex>lock(mutex);if(!n)return;kv_max_invalidate(id,ptr,n);uintptr_t p=(uintptr_t)ptr;size_t largest=0;
- for(auto it:kv_registry()){auto *r=it.second;uintptr_t q=(uintptr_t)r->data;if(r->id==id&&p<=q&&n>=r->bytes&&q-p<=n-r->bytes){r->dirty.clear();r->poison=false;r->pending=-1;r->global_valid=false;r->seed_requested=false;r->ever_seeded=false;r->extent_invalidated=false;r->all_finite=true;std::fill(r->zero.begin(),r->zero.end(),1);std::fill(r->finite.begin(),r->finite.end(),1);r->event("zero",0,r->rows);if(r->maxima)largest=std::max(largest,(size_t)r->rows);}}
+ for(auto it:kv_registry()){auto *r=it.second;uintptr_t q=(uintptr_t)r->data;if(r->id==id&&p<=q&&n>=r->bytes&&q-p<=n-r->bytes){r->layout.blocks=r->layout.transposed=0;r->layout.contig=-1;r->dirty.clear();r->poison=false;r->pending=-1;r->global_valid=false;r->seed_requested=false;r->ever_seeded=false;r->extent_invalidated=false;r->all_finite=true;std::fill(r->zero.begin(),r->zero.end(),1);std::fill(r->finite.begin(),r->finite.end(),1);r->event("zero",0,r->rows);if(r->maxima)largest=std::max(largest,(size_t)r->rows);}}
  if(largest){std::vector<unsigned int>zero(largest);select(id);for(auto it:kv_registry()){auto *r=it.second;uintptr_t q=(uintptr_t)r->data;if(r->id==id&&r->maxima&&p<=q&&n>=r->bytes&&q-p<=n-r->bytes){check(xpu_memcpy(r->maxima->data(),zero.data(),r->rows*4,XPU_HOST_TO_DEVICE));kv_stats[id].zero_bytes+=r->rows*4;}}check(xpu_wait());}
 }
 void kv_max_mark_rows(int id,void *data,const int64_t *rows,size_t count){
@@ -99,6 +246,7 @@ static bool kv_max_set_rows_impl(Kernel &kernel,int id,void *dst,size_t db,const
  // Generic KV writes bypass the running peaks maintained by fast M=1.
  // Invalidate before dispatch (cast, scatter or fused) under the KV lock.
  // Do not put this in kv_max_mark_rows: M=1 also marks its own writes there.
+ r->layout.version=++kv_generation;
  m1_note_kv_invalidation(id);
  // A sorted target set alone cannot establish device scatter order.
  if(indices_in_order&&p.rows>=8&&p.source_bytes==4&&

@@ -19,7 +19,7 @@ __global__ void kunlun_pp_rope_kv_f16(const void *desc_g) {
     if (my_g == 0) return;
     const int my_eng = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==3)?DS_0 : (cid==4)?DS_1 :
                        (cid==5)?EW : (cid==6)?RS : (cid==7)?DMAOUT : -1;
-    // 4 steps per 4-token group: 0=Q, 1=K, 2=V_cache(32KB 1D), 3=V_htd(256x128B 2D, reuses V in L2E!)
+    // 4 steps per 4-token group: 0=Q, 1=K, 2=V_cache(T128, slot0 and M divisible by 4), 3=V_htd(256x128B 2D, reuses V in L2E!)
     const int total = my_g * 4;
     int held = 0;
     for (int st = 0; st < total + 4; ++st) {

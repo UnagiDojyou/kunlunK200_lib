@@ -523,6 +523,12 @@ public:
 private:
  Impl *impl_;
 };
+// 1PD attention requires two registered, contiguous [rows][4096] F16 roots.
+// Pass the physical row count, including padding. Generic callers must
+// materialize flat rows before accessing a blocked tensor through a view.
+bool kv_1pd_supported(int device, const void * k, const void * v, int rows);
+void kv_1pd_flatten(int device, const void * address);
+bool kv_1pd_transfer(int device, void * address, void * host, size_t bytes, bool put);
 void kv_max_invalidate(int device,void *data,size_t bytes);
 void kv_max_zero(int device,void *data,size_t bytes);
 void kv_max_mark_rows(int device,void *data,const int64_t *rows,size_t count);
@@ -718,10 +724,13 @@ void m1_attn_submit(M1DecodeWorkspace & ws, int id, int layer_idx,
 // The caller must hold runtime_mutex() across the submit calls and call
 // m1_wait_device(id) before reading outputs or reusing buffers. Weights must
 // be uploaded V7 CommonQ4 weights (4096x4096 attention, 4096x11008 gate/up,
-// 11008x4096 down). norm_w holds 4096 F32 values. F32 activations and caches
+// 11008x4096 down). norm_w holds 4096 F32 values. F32 activations and F16 caches
 // must be 64-byte aligned; logits must be 256-byte aligned. Submission is
 // asynchronous and fail-fast on invalid arguments. The workspace caches
 // combined QKV packs; CommonQ4Weight::generation() invalidates them on upload.
+// The H32 output uses a single scale and requires Wave60 Q/K/V/O weights.
+// Both KV roots must satisfy kv_1pd_supported(). The checked host position
+// controls both the kernel and layout transitions. pos_ptr is retained for ABI.
 void m1_submit_1pd_attn(M1DecodeWorkspace & ws, int id, int layer_idx,
                         void * res_out, const void * partial, const void * residual, const void * norm_w, float eps,
                         const CommonQ4Weight * wq, const CommonQ4Weight * wk, const CommonQ4Weight * wv,
@@ -762,6 +771,7 @@ struct PPPrefillLayerSpec {
     void * wo_out_f32 = nullptr;
 };
 
+// KV roots must satisfy kv_1pd_supported() and slot0 must match pos0.
 struct PPPrefillRunSpec {
     int device = 0;
     int M = 0;

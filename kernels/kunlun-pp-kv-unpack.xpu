@@ -16,6 +16,10 @@ __global__ void kunlun_pp_kv_unpack(
     const int cl  = cluster_id();
     const int my_rows = (n_past > cl) ? (((n_past - 1 - cl) >> 2) + 1) : 0;
     if (my_rows == 0) return;
+    // K is distributed by row. For each complete group of four rows, each
+    // cluster unpacks the same eight V heads for all four rows in one step.
+    // A short final group reverts to one row per cluster.
+    const int groups = n_past >> 2;
 
     const int my_eng = (cid==0)?DMAIN_0 : (cid==1)?DMAIN_1 : (cid==3)?DS_0 : (cid==4)?DS_1 :
                        (cid==5)?EW : (cid==6)?RS : (cid==7)?DMAOUT : -1;
@@ -27,22 +31,31 @@ __global__ void kunlun_pp_kv_unpack(
             const int r = cl + (st << 2), b = st & 1;
             const int blk = r >> 6, br = r & 63;
             xfence_lock(DMAIN_0);
-            for (int g = 0; g < 8; ++g) {
-                auto kp = gptr_cf16(K_cache, (long long)blk * 262144LL + (long long)g * 32768LL + (long long)br * 512LL);
-                dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(kp), 0.f);
-                dma_i((float *)(b * 16384 + g * 2048), lowptr(kp), 1024);
-            }
+            auto kp = gptr_cf16(K_cache, (long long)blk * 262144LL + (long long)br * 512LL);
+            dma_cfg(DMA_L2_0 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(kp), 0.f);
+            dma_cfg_2d(8, 2048, 65536);
+            dma_i_2d((float *)(b * 16384), lowptr(kp), 1024);
             held = 1;
         } else if (cid == 1 && st < my_rows) {
             const int r = cl + (st << 2), b = st & 1;
             const int b128 = r >> 7, pr128 = r & 127;
             xfence_lock(DMAIN_1);
-            for (int g = 0; g < 8; ++g) {
-                const int half_g = g & 1, cl_g = g >> 1;
-                auto vp = gptr_cf16(V_cache, (long long)b128 * 524288LL + (long long)half_g * 262144LL + (long long)cl_g * 65536LL + (long long)pr128 * 16LL);
-                dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(vp), 0.f);
-                dma_cfg_2d(32, 64, 4096);
-                dma_i_2d((float *)(b * 16384 + g * 2048), lowptr(vp), 32);
+            if (st < groups) {
+                for (int half = 0; half < 2; ++half) {
+                    const long long group = (long long)b128 * 8 + half * 4 + cl;
+                    auto vp = gptr_cf16(V_cache, group * 65536 + (pr128 & ~3) * 16);
+                    dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(vp), 0.f);
+                    dma_cfg_2d(32, 256, 4096);
+                    dma_i_2d((float *)(b * 16384 + half * 8192), lowptr(vp), 128);
+                }
+            } else {
+                for (int g = 0; g < 8; ++g) {
+                    const long long group = (long long)b128 * 8 + (g & 1) * 4 + (g >> 1);
+                    auto vp = gptr_cf16(V_cache, group * 65536 + pr128 * 16);
+                    dma_cfg(DMA_L2_1 | DMA_FP32, DMA_GM | DMA_FP16 | highptr(vp), 0.f);
+                    dma_cfg_2d(32, 64, 4096);
+                    dma_i_2d((float *)(b * 16384 + g * 2048), lowptr(vp), 32);
+                }
             }
             held = 1;
         } else if (cid == 3 && st >= 1 && st <= my_rows) {
@@ -84,24 +97,41 @@ __global__ void kunlun_pp_kv_unpack(
                     rs_col_batch(&l2r[128 + k    ][0], &l2e[128 + k * 32 + 0][0], NBANKS);
                     rs_col_batch(&l2r[128 + k + 4][0], &l2e[128 + k * 32 + 1][0], NBANKS);
                 }
+            } else {
+                rs_row_cfg_stride(1, 1); rs_row_cfg_loop(256);
+                rs_row_batch(&l2r[0][0], &l2e[0][0], NBANKS);
+            }
+            if (st - 3 < groups) {
+                // [slice][token][16] -> [token][head][128].
+                rs_row_cfg_stride(4, 1); rs_row_cfg_loop(64);
+                for (int t = 0; t < 4; ++t)
+                    rs_row_batch(&l2r[256 + t * 64][0], &l2e[256 + t][0], NBANKS);
+            } else {
                 rs_row_cfg_stride(1, 1); rs_row_cfg_loop(256);
                 rs_row_batch(&l2r[256][0], &l2e[256][0], NBANKS);
-            } else {
-                rs_row_cfg_stride(1, 1); rs_row_cfg_loop(512);
-                rs_row_batch(&l2r[0][0], &l2e[0][0], NBANKS);
             }
             held = 1;
         } else if (cid == 7 && st >= 4 && st <= my_rows + 3) {
             const int s = st - 4, r = cl + (s << 2), b = s & 1;
             auto kp = gptr_f32(K_hsd, (long long)r * 128);
-            auto vp = gptr_f32(V_hsd, (long long)r * 128);
             xfence_lock(DMAOUT);
             dma_cfg(DMA_GM | DMA_FP32 | highptr(kp), DMA_L2R | DMA_FP32, 0.f);
             dma_cfg_2d(32, S * 512, 512);
             dma_o_2d(lowptr(kp), (v16f32 *)(b * 512 * 64), 512);
-            dma_cfg(DMA_GM | DMA_FP32 | highptr(vp), DMA_L2R | DMA_FP32, 0.f);
-            dma_cfg_2d(32, S * 512, 512);
-            dma_o_2d(lowptr(vp), (v16f32 *)((b * 512 + 256) * 64), 512);
+            const int base = (b * 512 + 256) * 64;
+            if (s < groups) {
+                for (int t = 0; t < 4; ++t) {
+                    auto vp = gptr_f32(V_hsd, ((long long)cl * 8 * S + s * 4 + t) * 128);
+                    dma_cfg(DMA_GM | DMA_FP32 | highptr(vp), DMA_L2R | DMA_FP32, 0.f);
+                    dma_cfg_2d(8, S * 512, 512);
+                    dma_o_2d(lowptr(vp), (v16f32 *)(base + t * 4096), 512);
+                }
+            } else {
+                auto vp = gptr_f32(V_hsd, (long long)r * 128);
+                dma_cfg(DMA_GM | DMA_FP32 | highptr(vp), DMA_L2R | DMA_FP32, 0.f);
+                dma_cfg_2d(32, S * 512, 512);
+                dma_o_2d(lowptr(vp), (v16f32 *)base, 512);
+            }
             held = 1;
         }
     }

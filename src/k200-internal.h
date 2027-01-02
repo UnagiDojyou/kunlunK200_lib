@@ -42,10 +42,16 @@ namespace detail __attribute__((visibility("hidden"))) {
 
 void m1_note_sdnn_clobber(int id);
 void m1_note_kv_invalidation(int id);
-int  m1_get_v_t128_blocks(int id, int layer);
-void m1_set_v_t128_blocks(int id, int layer, int n);
-int  m1_get_v_contig_blk(int id, int layer);
-void m1_set_v_contig_blk(int id, int layer, int blk);
+struct KVLayout {
+    int blocks = 0;  // Number of blocked 128-row units. The rest is flat.
+    int transposed = 0;
+    int contig = -1;
+    bool value = false;
+    uint64_t version = 0;
+};
+uint64_t kv_next_version();
+KVLayout & kv_1pd_layout(int id, void * data, int end);
+void kv_1pd_prepare(int id, void * data, KVLayout & layout, int past, int end, bool value);
 extern std::recursive_mutex mutex;
 extern std::atomic<size_t> matmuls[2];
 extern std::atomic<size_t> peer_copies;

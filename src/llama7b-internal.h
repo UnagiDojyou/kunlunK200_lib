@@ -84,16 +84,8 @@ struct M1RopeFaWoCfgDev {
     int32_t  kv_stride_elems;
     float    scale;
 };
-struct M1FusedRopeFaCfgDev {
-    uint64_t act_q, act_s, q_f32, q_in, k_in, v_in;
-    uint64_t k_cache, v_cache, peaks, cos_sin_tab, mask_row, scratch;
-    uint64_t sig_ktbl, sig_btbl, pos_ptr;
-    int32_t  pos_arg, s_aligned, kv_stride_elems, reset_peaks;
-    float    scale;
-    int32_t  out_f16, pad0, pad1;
-    uint64_t tags;
-};
-static_assert(sizeof(M1FusedRopeFaCfgDev) == 160, "M1FusedRopeFaCfgDev layout mismatch");
+#include "../kernels/m1-rope-fa-config.h"
+using M1FusedRopeFaCfgDev = FusedRopeFaCfg;
 struct M1LmHeadW8LfCfgDev {
     uint64_t y, w, ws, act_q, act_s, tags;
     int32_t  my_tiles, pad;
@@ -105,6 +97,8 @@ struct M1LayerState {
     void * k_cache = nullptr;
     void * v_cache = nullptr;
     uint64_t seeded_epoch = 0;
+    uint64_t k_version = 0, v_version = 0;
+    int next_pos = -1;
     bool block_ffn = false;
     bool seeded = false;
     M1RopeKvCfgDevice last_cfg{};     bool cfg_valid = false;
@@ -138,14 +132,12 @@ struct __attribute__((visibility("hidden"))) M1DecodeWorkspace::Impl {
     Kernel::Impl k_flash_attn_fused;
     Kernel::Impl k_gemv_down_u86;
     Kernel::Impl k_gemv_wo_u64;
-    Kernel::Impl k_rope_kv_h32;
     Kernel::Impl k_flash_attn_fused_h32;
     Kernel::Impl k_vcache_t128;
     Kernel::Impl k_gemv_down_k11008;
     Kernel::Impl k_lmhead_w8;
     Kernel::Impl k_gemv_wave102;
     Kernel::Impl k_gu_swiglu_wave102;
-    Kernel::Impl k_rope_flash_attn_h32;
     Kernel::Impl k_gemv_wave60, k_tp_gemv, k_tp_gu;
     std::unique_ptr<M1L3Buf> tp_cfgs;
     struct TpCfg { unsigned char bytes[256]; };
@@ -212,7 +204,7 @@ struct __attribute__((visibility("hidden"))) M1DecodeWorkspace::Impl {
     ~Impl() {
         if (vendor) xdnn::destroy_context(vendor);
         for (auto * k : {&k_gemv_s96, &k_gemv_gen, &k_sum_rms, &k_sum_rms_4cl, &k_swiglu, &k_gu_swiglu, &k_quant,
-                         &k_rope_kv, &k_softmax, &k_flash_kq, &k_flash_pv, &k_flash_attn_fused, &k_gemv_down_u86, &k_gemv_wo_u64, &k_rope_kv_h32, &k_flash_attn_fused_h32, &k_vcache_t128, &k_gemv_down_k11008, &k_lmhead_w8, &k_gemv_wave102, &k_gu_swiglu_wave102, &k_rope_flash_attn_h32, &k_gemv_wave60, &k_tp_gemv, &k_tp_gu, &k_gu_swiglu_wave60, &k_gu_down_wave60, &k_tp_gu4, &k_tp_gud4, &k_qkv1_rms_wave60, &k_rope_fa_wo_h16, &k_gu_pp4, &k_down_pp4, &k_fused_rope_fa_h32, &k_fused_rope_fa_h16, &k_sdnn_rms_pt, &k_lmhead_w8_lf, &k_pack_lf, &k_pack_qkv1, &k_pack_qkv1_tp}) {
+                         &k_rope_kv, &k_softmax, &k_flash_kq, &k_flash_pv, &k_flash_attn_fused, &k_gemv_down_u86, &k_gemv_wo_u64, &k_flash_attn_fused_h32, &k_vcache_t128, &k_gemv_down_k11008, &k_lmhead_w8, &k_gemv_wave102, &k_gu_swiglu_wave102, &k_gemv_wave60, &k_tp_gemv, &k_tp_gu, &k_gu_swiglu_wave60, &k_gu_down_wave60, &k_tp_gu4, &k_tp_gud4, &k_qkv1_rms_wave60, &k_rope_fa_wo_h16, &k_gu_pp4, &k_down_pp4, &k_fused_rope_fa_h32, &k_fused_rope_fa_h16, &k_sdnn_rms_pt, &k_lmhead_w8_lf, &k_pack_lf, &k_pack_qkv1, &k_pack_qkv1_tp}) {
             if (k->code) xpu_free(k->code);
         }
     }
@@ -349,6 +341,7 @@ struct __attribute__((visibility("hidden"))) PPPrefillWorkspace::Impl {
     bool persist_tried = false;
     bool persist_ready = false;
     const void * persist_kc_ptr[kPersistMaxLayers] = {};
+    uint64_t persist_k_version[kPersistMaxLayers] = {}, persist_v_version[kPersistMaxLayers] = {};
     int persist_valid_end[kPersistMaxLayers] = {};
 
     ~Impl() {

@@ -7,30 +7,7 @@ static inline __device__ void sm2lm_off(unsigned int sm_off, void* dstptr, int s
     __asm__ volatile("l_sm2lm %0, %1, 0(%2) \t\n mfence" :: "r"(size), "r"(dstptr), "r"(sm_off) : "memory");
 }
 
-struct FusedRopeFaCfg {
-    uint64_t act_q;       // [4096] int8 out (L3)
-    uint64_t act_s;       // [16] float out: act_s[cl] = cmax/127 (L3)
-    uint64_t q_f32;       // [4096] float scratch for rotated Q (L3)
-    uint64_t q_in;        // [4096] float raw Q from QKV1 (L3)
-    uint64_t k_in;        // [4096] float raw K from QKV1 (L3, overwritten in-place with K_rot)
-    uint64_t v_in;        // [4096] float raw V from QKV1 (L3)
-    uint64_t k_cache;     // FP16 K cache
-    uint64_t v_cache;     // FP16 V cache
-    uint64_t peaks;       // [128] float: peaks[0..3]=k_peak, peaks[64..67]=v_peak (L3)
-    uint64_t cos_sin_tab; // [max_s * 128] float interleaved (cos, sin)
-    uint64_t mask_row;    // [32] float causal mask for last 32-token chunk
-    uint64_t scratch;     // [4 * 32768] uint8_t per-cluster FA scratch (L3)
-    uint64_t sig_ktbl;    // optional [512*16] float (nullptr when persistent in L1E[3072..4095])
-    uint64_t sig_btbl;
-    uint64_t pos_ptr;     // optional device int* pos (nullptr -> use pos_arg)
-    int32_t  pos_arg;
-    int32_t  s_aligned;
-    int32_t  kv_stride_elems;
-    int32_t  reset_peaks;
-    float    scale;
-    int32_t  out_f16;
-    int32_t  pad0;
-};
+#include "m1-rope-fa-config.h"
 
 __global__ void kunlun_m1_fused_rope_fa_h32(_global_ptr_ const FusedRopeFaCfg *cfg_gm, _global_ptr_ int32_t *bar_gm, int pack_pos_sa, int pack_flags)
 {
@@ -46,7 +23,7 @@ __global__ void kunlun_m1_fused_rope_fa_h32(_global_ptr_ const FusedRopeFaCfg *c
     const int s_aligned   = pack_pos_sa & 0xFFFF;
     const int rem_idx     = (pack_flags >> 8) & 31;
     const int reset_peaks = (pack_flags >> 2) & 1;
-    const int out_f16     = (pack_flags >> 1) & 1;
+    const int wo_pt       = (pack_flags >> 1) & 1;
     const int load_sig    = pack_flags & 1;
 
     _global_ptr_ int8_t *act_q           = (_global_ptr_ int8_t *)cfg.act_q;
@@ -61,20 +38,10 @@ __global__ void kunlun_m1_fused_rope_fa_h32(_global_ptr_ const FusedRopeFaCfg *c
     _global_ptr_ const float *sig_ktbl   = (_global_ptr_ const float *)cfg.sig_ktbl;
     _global_ptr_ const float *sig_btbl   = (_global_ptr_ const float *)cfg.sig_btbl;
 
-    int pos = pos_arg_dyn;
-    if (cfg.pos_ptr != 0ULL) {
-        __local__ __attribute__((aligned(64))) int plm[4];
-        GM2LM((_global_ptr_ const int *)cfg.pos_ptr, plm, 4);
-        pos = plm[0];
-    }
-    const int kv_stride_bytes = cfg.kv_stride_elems * 2;
+    const int pos = pos_arg_dyn;
     const float scale = cfg.scale;
-    // Up to 512 tokens K and V coexist in L1W. Above that, each uses
-    // both halves of L1W in turn. The first V shuffle follows the KQ fence.
-    const int reuse_k = s_aligned > 512;
-    const int k_hi = reuse_k ? 32768 : 16384;
-    const int v_lo = reuse_k ? 0 : 32768;
-    const int v_hi = reuse_k ? 32768 : 49152;
+    // K and V coexist in L1W for this kernel (up to 512 tokens).
+    const int v_lo = 32768;
     const int vecs = s_aligned >> 4;
     const int nchunks = (s_aligned + 63) >> 6;
 
@@ -135,6 +102,7 @@ __global__ void kunlun_m1_fused_rope_fa_h32(_global_ptr_ const FusedRopeFaCfg *c
     }
     sync();
 
+    __local__ __attribute__((aligned(64))) float pk0[8], pk1[8];
     if (cid == 3) {
         xfence_lock(DS_0);
         ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(16); ds_shuffle_cfg_blkx(128);
@@ -145,20 +113,23 @@ __global__ void kunlun_m1_fused_rope_fa_h32(_global_ptr_ const FusedRopeFaCfg *c
         ds_shuffle_cfg_datatype(DS_FP32); ds_cfg_output_bank(16); ds_shuffle_cfg_blkx(16);
         ds_shuffle_coa(64, &((v16f32 *)0)[128][0], (float *)0, DS_L1E);
         xfence_unlock(DS_1);
-    }
-    sync();
-
-    if (cid == 5) {
-        __local__ __attribute__((aligned(64))) float pk0[8], pk1[8], pkboth[8];
+    } else if (cid == 5) {
+        // Read the old peaks while DS prepares the new Q/K/V.
         if (!reset_peaks) {
             GM2LM(peaks + cl * 16, pk0, 4);
             GM2LM(peaks + 64 + cl * 16, pk1, 4);
         } else {
             pk0[0] = 0.0f; pk1[0] = 0.0f;
         }
+    }
+    sync();
+
+    if (cid == 5) {
+        __local__ __attribute__((aligned(64))) float pkboth[8];
         xfence_lock(EW);
         ew_cfg_activation_type(EW_NOACT); ew_cfg_col_size(16); ew_cfg_stream_size(1);
         ew_cfg_findmax(1, 0.f);
+        #pragma unroll 8
         for (int i = 0; i < 64; ++i) {
             float c = cs[2 * i], sv = cs[2 * i + 1];
             v16f32 *e0 = &((v16f32 *)0)[2 * i];
@@ -315,7 +286,7 @@ __global__ void kunlun_m1_fused_rope_fa_h32(_global_ptr_ const FusedRopeFaCfg *c
     {
         const int n_b128 = (s_aligned + 127) >> 7;
         const int v_steps = n_b128 * 2;
-        const int p2_steps = ((v_steps + 1 > 3) ? (v_steps + 1) : 3) + reuse_k;
+        const int p2_steps = ((v_steps + 1 > 3) ? (v_steps + 1) : 3);
         const int n_t128 = pos >> 7;
         int held = 0;
         for (int step = 0; step < p2_steps; ++step) {
@@ -328,7 +299,7 @@ __global__ void kunlun_m1_fused_rope_fa_h32(_global_ptr_ const FusedRopeFaCfg *c
                 held = 0;
             }
             sync();
-            const int vs_step = step - reuse_k;
+            const int vs_step = step;
             if ((cid == 0 || cid == 1) && vs_step >= 0 && vs_step < v_steps) {
                 const int buf = (vbuf0 + vs_step) & 1;
                 const int vb = vs_step >> 1;
@@ -337,19 +308,14 @@ __global__ void kunlun_m1_fused_rope_fa_h32(_global_ptr_ const FusedRopeFaCfg *c
                 _global_ptr_ const unsigned char *vp = (_global_ptr_ const unsigned char *)v_cache +
                     (long long)vb * 1048576LL + (long long)vhalf * 524288LL +
                     (long long)cl * 131072LL + (long long)cid * 65536LL;
-                xfence_lock((cid == 0) ? DMAIN_0 : DMAIN_1);
-                dma_cfg(((cid == 0) ? DMA_L2_0 : DMA_L2_1) | DMA_INT16, DMA_GM | DMA_FP16 | highptr(vp), v_peak);
-                if (vb < n_t128) {
-                    dma_i((short *)(buf * 65536), lowptr(vp), 65536);
-                } else {
-                    const int t_base = cid * 64;
-                    int t_cnt = kk - t_base;
-                    if (t_cnt > 64) t_cnt = 64;
-                    if (t_cnt > 0) {
-                        dma_i((short *)(buf * 65536), lowptr(vp), t_cnt * 1024);
-                    }
+                int count = vb < n_t128 ? 64 : kk - cid * 64;
+                if (count > 64) count = 64;
+                if (count > 0) {
+                    xfence_lock((cid == 0) ? DMAIN_0 : DMAIN_1);
+                    dma_cfg(((cid == 0) ? DMA_L2_0 : DMA_L2_1) | DMA_INT16, DMA_GM | DMA_FP16 | highptr(vp), v_peak);
+                    dma_i((short *)(buf * 65536), lowptr(vp), count * 1024);
+                    held = 1;
                 }
-                held = 1;
             } else if (cid == 3 && step == 0) {
                 xfence_lock(DS_0);
                 ds_shuffle_cfg_datatype(DS_INT16); ds_shuffle_cfg_blkx(128); ds_cfg_output_bank(16);
@@ -551,7 +517,7 @@ __global__ void kunlun_m1_fused_rope_fa_h32(_global_ptr_ const FusedRopeFaCfg *c
         rs_row_cfg_stride(1, 1); rs_row_cfg_loop(64);
         rs_row_batch(&((v16f32 *)0)[0][0], &((v16f32 *)0)[0][0], 16);
         xfence_unlock(RS);
-        if (out_f16 && bar_gm != nullptr) {
+        if (wo_pt && bar_gm != nullptr) {
             // 4-cluster L3 global max -> Per-Tensor INT8 direct! WO runs with rms_enable=0, g1!
             __local__ __attribute__((aligned(64))) int32_t my_b[16], all_b[64];
             __local__ __attribute__((aligned(64))) float my_m[16], all_m[64];
